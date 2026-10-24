@@ -17,6 +17,7 @@ from services.deploy_rules import (
     DEPLOY_TYPE_STARDEW_VALLEY,
     DEPLOY_TYPE_STELLARIS,
     DEPLOY_TYPE_WARHAMMER3,
+    DEPLOY_TYPE_STELLAR_BLADE,
     get_strategy,
     supported_deploy_types,
 )
@@ -75,6 +76,7 @@ def test_all_strategies_registered() -> None:
         DEPLOY_TYPE_STARDEW_VALLEY,
         DEPLOY_TYPE_DUCKOV,
         DEPLOY_TYPE_WARHAMMER3,
+        DEPLOY_TYPE_STELLAR_BLADE,
         DEPLOY_TYPE_PARADOX_LAUNCHER,
         DEPLOY_TYPE_STELLARIS,
     ):

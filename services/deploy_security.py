@@ -69,6 +69,16 @@ def collect_allowed_target_roots(ctx: DeployContext) -> list[Path]:
             roots.append(_resolve(stamps.parent))
         except OSError:
             pass
+    try:
+        from services.deploy_rules.stellar_blade import (
+            stellar_blade_game_root_for_context,
+        )
+
+        game_root = stellar_blade_game_root_for_context(ctx)
+        if game_root is not None:
+            roots.append(_resolve(game_root))
+    except OSError:
+        pass
 
     out: list[Path] = []
     seen: set[str] = set()
@@ -143,6 +153,19 @@ def collect_protected_roots(ctx: DeployContext) -> list[Path]:
             protected.append(stamps.parent)
         except OSError:
             pass
+    try:
+        from services.deploy_rules.stellar_blade import (
+            stellar_blade_game_root_for_context,
+            stellar_blade_prune_stops,
+        )
+
+        game_root = stellar_blade_game_root_for_context(ctx)
+        if game_root is not None:
+            protected.append(_resolve(game_root))
+        for stop in stellar_blade_prune_stops(ctx):
+            protected.append(_resolve(stop))
+    except OSError:
+        pass
     for p in list(protected):
         try:
             if p.anchor:

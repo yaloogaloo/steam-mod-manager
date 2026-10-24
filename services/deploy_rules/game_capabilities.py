@@ -25,6 +25,7 @@ CAPABILITY_PARADOX_LAUNCHER_ACTIVATION = "paradox_launcher_activation"
 CAPABILITY_NATIVE_MODSETTINGS_ORDER = "native_modsettings_order"
 CAPABILITY_FLAT_PAK_LAYOUT = "flat_pak_layout"
 CAPABILITY_KCD2_MOD_MANIFEST_ROOT = "kcd2_mod_manifest_root"
+CAPABILITY_STELLAR_BLADE_LAYOUT = "stellar_blade_layout"
 
 _CACHED: dict[str, Mapping[str, Any]] | None = None
 _CONFIG_PATH: Path | None = None
@@ -132,6 +133,7 @@ __all__ = [
     "CAPABILITY_PARADOX_LAUNCHER_ACTIVATION",
     "CAPABILITY_FLAT_PAK_LAYOUT",
     "CAPABILITY_KCD2_MOD_MANIFEST_ROOT",
+    "CAPABILITY_STELLAR_BLADE_LAYOUT",
     "CAPABILITY_NATIVE_MODSETTINGS_ORDER",
     "game_capabilities_config_path",
     "reset_game_capabilities_cache",

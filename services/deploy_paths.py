@@ -144,6 +144,16 @@ def iter_typed_allowed_roots(ctx: DeployContext) -> list[tuple[str, Path]]:
             _add(ROOT_KIND_STAMPS, stamps)
         except OSError:
             pass
+    try:
+        from services.deploy_rules.stellar_blade import (
+            stellar_blade_game_root_for_context,
+        )
+
+        game_root = stellar_blade_game_root_for_context(ctx)
+        if game_root is not None:
+            _add(ROOT_KIND_INSTALL, game_root)
+    except OSError:
+        pass
 
     # Longest path wins (game_mods over install).
     typed.sort(key=lambda item: len(str(item[1])), reverse=True)

@@ -53,6 +53,10 @@ from services.deploy_rules.stellaris import (
     STELLARIS_APP_ID,
     StellarisStrategy,
 )
+from services.deploy_rules.stellar_blade import (
+    STELLAR_BLADE_APP_ID,
+    StellarBladeStrategy,
+)
 from services.deploy_rules.warhammer3 import (
     WARHAMMER3_APP_ID,
     Warhammer3Strategy,
@@ -70,6 +74,7 @@ DEPLOY_TYPE_DUCKOV = DuckovStrategy.deploy_type
 DEPLOY_TYPE_KCD2 = KingdomCome2Strategy.deploy_type
 DEPLOY_TYPE_PAK_MOD_PATH = PakModPathStrategy.deploy_type
 DEPLOY_TYPE_WARHAMMER3 = Warhammer3Strategy.deploy_type
+DEPLOY_TYPE_STELLAR_BLADE = StellarBladeStrategy.deploy_type
 
 # Steam AppID — always use enhanced PalworldStrategy (pak rules + folder_copy fallback).
 PALWORLD_APP_ID = 1623730
@@ -86,6 +91,7 @@ _STRATEGIES: dict[str, DeployStrategy] = {
     DEPLOY_TYPE_DUCKOV: DuckovStrategy(),
     DEPLOY_TYPE_KCD2: KingdomCome2Strategy(),
     DEPLOY_TYPE_WARHAMMER3: Warhammer3Strategy(),
+    DEPLOY_TYPE_STELLAR_BLADE: StellarBladeStrategy(),
     DEPLOY_TYPE_PARADOX_LAUNCHER: _PARADOX_LAUNCHER_STRATEGY,
     DEPLOY_TYPE_STELLARIS: _PARADOX_LAUNCHER_STRATEGY,
     DEPLOY_TYPE_CUSTOM_PATH: CustomPathStrategy(),
@@ -114,6 +120,8 @@ def resolve_deploy_type(app_id: int | str, deploy_type: str | None) -> str:
     Paradox Launcher games (Stellaris, CK3) always use enable/order sync
     (``paradox_launcher``; ``stellaris_launcher`` remains a compatibility
     alias): never copy Workshop content.
+    Stellar Blade (3489700, capability ``stellar_blade_layout``) maps content
+    onto the configured mod directory and verified game-root targets.
     Other games keep configured type.
     """
     try:
@@ -132,11 +140,14 @@ def resolve_deploy_type(app_id: int | str, deploy_type: str | None) -> str:
         return DEPLOY_TYPE_DUCKOV
     from services.deploy_rules.game_capabilities import (
         CAPABILITY_KCD2_MOD_MANIFEST_ROOT,
+        CAPABILITY_STELLAR_BLADE_LAYOUT,
         supports_game_capability,
     )
 
     if supports_game_capability(aid, CAPABILITY_KCD2_MOD_MANIFEST_ROOT):
         return DEPLOY_TYPE_KCD2
+    if supports_game_capability(aid, CAPABILITY_STELLAR_BLADE_LAYOUT):
+        return DEPLOY_TYPE_STELLAR_BLADE
     if aid == CIVILIZATION_VI_APP_ID:
         return DEPLOY_TYPE_FOLDER_COPY
     if aid == WARHAMMER3_APP_ID:
@@ -215,6 +226,8 @@ __all__ = [
     "DEPLOY_TYPE_PARADOX_LAUNCHER",
     "DEPLOY_TYPE_STELLARIS",
     "DEPLOY_TYPE_WARHAMMER3",
+    "DEPLOY_TYPE_STELLAR_BLADE",
+    "STELLAR_BLADE_APP_ID",
     "DUCKOV_APP_ID",
     "STELLARIS_APP_ID",
     "ParadoxLauncherStrategy",
@@ -241,6 +254,7 @@ __all__ = [
     "SlayTheSpireStrategy",
     "StardewValleyStrategy",
     "Warhammer3Strategy",
+    "StellarBladeStrategy",
     "StrategyResult",
     "delete_manifest",
     "content_has_pak_files",

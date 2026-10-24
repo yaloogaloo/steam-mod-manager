@@ -36,16 +36,22 @@ def execute(bridge,action,args):
         files=ModFilesJsonManager(db)
         if action in ('file-select','file-role','file-category','file-description'):
             fid=args.get('file_id')
-            if not isinstance(fid,str) or db.get_mod_files(pk).find(fid) is None:raise ValueError('文件记录不存在')
+            current_file=db.get_mod_files(pk).find(fid) if isinstance(fid,str) else None
+            if current_file is None:raise ValueError('文件记录不存在')
+            keep_selection=current_file.is_selected
             if action=='file-select':
                 if type(args.get('value')) is not bool:raise ValueError('文件选择必须为布尔值')
                 files.set_file_selection(pk,fid,args['value'])
             elif action=='file-role':
                 if args.get('value') not in ('main','source','other'):raise ValueError('无效文件角色')
                 files.set_file_badge_role(pk,fid,args['value'],platform=info.platform)
+                # Role setters also rewrite the checkbox. Restore it before the sidecar
+                # so type and deploy selection stay independent in one metadata write.
+                files.set_file_selection(pk,fid,keep_selection)
             elif action=='file-category':
                 if info.platform.lower()!='nexus' or args.get('value') not in ('Main','Optional','Miscellaneous','汉化','Other'):raise ValueError('无效 Nexus 文件分类')
                 files.set_nexus_file_category(pk,fid,args['value'])
+                files.set_file_selection(pk,fid,keep_selection)
             else:
                 value=args.get('value')
                 if not isinstance(value,str) or len(value)>10000:raise ValueError('文件描述须为文本，最多 10000 字符')
@@ -99,5 +105,7 @@ def execute(bridge,action,args):
             if Path(asset.managed_path).is_dir():
                 path=bridge.adapter.folder(asset)
                 from services.info_sidecar import write_sidecar_for_mod
-                if write_sidecar_for_mod(path,pk,db=db) is None:raise RuntimeError('数据库已保存，但文件信息侧车未保存；请重新读取并重试')
+                # File role, category, selection and note are metadata. Do not run the
+                # synchronous backup snapshot (cover, offline closure, hash) on this path.
+                if write_sidecar_for_mod(path,pk,db=db,sync_backup=False) is None:raise RuntimeError('数据库已保存，但文件信息侧车未保存；请重新读取并重试')
         return {'success':True,'message':'已按原业务规则保存',**state(bridge,args)}

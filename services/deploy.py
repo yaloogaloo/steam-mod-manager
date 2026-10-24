@@ -68,6 +68,7 @@ from services.deploy_rules import (
     DEPLOY_TYPE_PARADOX_LAUNCHER,
     DEPLOY_TYPE_STELLARIS,
     DEPLOY_TYPE_WARHAMMER3,
+    DEPLOY_TYPE_STELLAR_BLADE,
     PALWORLD_APP_ID,
     STARDEW_VALLEY_APP_ID,
     DeployContext,
@@ -399,25 +400,82 @@ def collect_deploy_archives(
     return archives
 
 
+def _mod_app_id(
+    internal_id: int | str,
+    db: DatabaseManager | None,
+) -> int:
+    try:
+        mid = str(internal_id).strip()
+        database = db if db is not None else get_db()
+        meta = database.get_mod(mid) if mid.isdigit() else None
+        return int(getattr(meta, "app_id", 0) or 0) if meta else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _stellar_blade_app(app_id: int) -> bool:
+    from services.deploy_rules.game_capabilities import (
+        CAPABILITY_STELLAR_BLADE_LAYOUT,
+        supports_game_capability,
+    )
+
+    return supports_game_capability(app_id, CAPABILITY_STELLAR_BLADE_LAYOUT)
+
+
 def _preserve_extract_layout_for_mod(
     internal_id: int | str,
     *,
     db: DatabaseManager | None = None,
 ) -> bool:
     """
-    True when archive extract must keep wrapper folders (Stardew SMAPI).
+    True when archive extract must keep wrapper folders.
 
-    Generic ``find_mod_root`` strips a single outer folder, which would break
-    Stardew case-2 / multi-mod layout detection via ``manifest.json``.
+    Generic ``find_mod_root`` strips a single outer folder. Stardew needs the
+    original tree for ``manifest.json``. Stellar Blade needs ``SB/Content``
+    and ``Binaries`` markers to survive.
     """
-    try:
-        mid = str(internal_id).strip()
-        database = db if db is not None else get_db()
-        meta = database.get_mod(mid) if mid.isdigit() else None
-        app_id = int(getattr(meta, "app_id", 0) or 0) if meta else 0
-    except Exception:  # noqa: BLE001
-        return False
-    return app_id == STARDEW_VALLEY_APP_ID
+    app_id = _mod_app_id(internal_id, db)
+    if app_id == STARDEW_VALLEY_APP_ID:
+        return True
+    return _stellar_blade_app(app_id)
+
+
+def _namespace_extracts_for_mod(
+    internal_id: int | str,
+    *,
+    db: DatabaseManager | None = None,
+) -> bool:
+    """Keep each selected archive under its own stem when several are deployed."""
+    return _stellar_blade_app(_mod_app_id(internal_id, db))
+
+
+def _unique_child_name(stem: str, used: set[str]) -> str:
+    cleaned = "".join(
+        "_" if ch in '<>:"/\\|?*' or ord(ch) < 32 else ch for ch in str(stem or "")
+    ).strip(" .")
+    base = cleaned or "archive"
+    name = base
+    index = 2
+    while name.casefold() in used:
+        name = f"{base}_{index}"
+        index += 1
+    used.add(name.casefold())
+    return name
+
+
+def _namespace_archive_roots(
+    stage: Path,
+    archives: list[Path],
+    roots: list[Path],
+) -> Path:
+    """Place each extract under ``stage/content/<archive stem>/``."""
+    content = stage / "content"
+    content.mkdir(parents=True, exist_ok=True)
+    used: set[str] = set()
+    for archive, root in zip(archives, roots):
+        dest = content / _unique_child_name(Path(archive).stem, used)
+        _merge_tree(root, dest)
+    return content
 
 
 def _top_level_dir_names(root: Path) -> set[str]:
@@ -601,6 +659,7 @@ def _build_extracted_deploy_content(
     *,
     include_other_plain: bool,
     preserve_extract_layout: bool = False,
+    namespace_extracts: bool = False,
     custom_deploy_path: str = "",
 ) -> tuple[Path, Path, tuple[Path, ...], int]:
     """Extract archives into a temp stage. Never copy the outer managed tree.
@@ -643,6 +702,11 @@ def _build_extracted_deploy_content(
                 find_mod_root_fn=find_mod_root,
             )
             extracted_roots.append(root)
+
+        if namespace_extracts and len(extracted_roots) > 1:
+            extracted_roots = [
+                _namespace_archive_roots(stage, archive_paths, extracted_roots)
+            ]
 
         from services.deploy_fs import safe_iter_files
 
@@ -748,6 +812,7 @@ def prepare_deploy_content(
     database = db if db is not None else get_db()
     managed = Path(managed_source)
     preserve_layout = _preserve_extract_layout_for_mod(mod_pk, db=database)
+    namespace_extracts = _namespace_extracts_for_mod(mod_pk, db=database)
 
     custom_path = str(custom_deploy_path or "").strip()
     if not custom_path:
@@ -792,6 +857,7 @@ def prepare_deploy_content(
             archive_paths,
             include_other_plain=True,
             preserve_extract_layout=preserve_layout,
+            namespace_extracts=namespace_extracts,
             custom_deploy_path=custom_path,
         )
         return content, None, stage, overlay
@@ -1263,9 +1329,10 @@ class ModDeployer:
                 }, None
 
             deploy_type = resolve_deploy_type(app_id, cfg.deploy_type)
-            if deploy_type == DEPLOY_TYPE_FOLDER_COPY and not str(
-                cfg.mod_path or ""
-            ).strip():
+            if deploy_type in {
+                DEPLOY_TYPE_FOLDER_COPY,
+                DEPLOY_TYPE_STELLAR_BLADE,
+            } and not str(cfg.mod_path or "").strip():
                 return None, {
                     "success": False,
                     "error": (
@@ -1350,7 +1417,10 @@ class ModDeployer:
                     }, None
             if (
                 require_target_exists
-                and deploy_type == DEPLOY_TYPE_FOLDER_COPY
+                and deploy_type in {
+                    DEPLOY_TYPE_FOLDER_COPY,
+                    DEPLOY_TYPE_STELLAR_BLADE,
+                }
             ):
                 mod_raw = str(cfg.mod_path or "").strip()
                 mod_err = validate_game_mod_path(mod_raw, app_id=app_id)
@@ -3946,8 +4016,21 @@ class ModDeployer:
                         **ids,
                     }
 
+        manifest_for_fs = manifest
+        if manifest is not None and (
+            str(manifest.deploy_type or "") == DEPLOY_TYPE_STELLAR_BLADE
+            or str(ctx.deploy_type or "") == DEPLOY_TYPE_STELLAR_BLADE
+        ):
+            from services.deploy_ownership import release_superseded_deploy_files
+
+            manifest_for_fs = release_superseded_deploy_files(
+                library_root=self.library_root,
+                manifest=manifest,
+                managed=manifest_root,
+            )
+
         with prune_protection(collect_protected_roots(ctx)):
-            result = strategy.undeploy(ctx, manifest)
+            result = strategy.undeploy(ctx, manifest_for_fs)
         if not result.success:
             logger.warning("%s result=fail error=%s", log_prefix, result.error)
             return {
@@ -3957,9 +4040,9 @@ class ModDeployer:
             }
 
         # After strategy removes Mod files, restore any pre-overwrite originals.
-        if manifest is not None:
+        if manifest_for_fs is not None:
             try:
-                restored = backup_mgr.restore_from_manifest(manifest)
+                restored = backup_mgr.restore_from_manifest(manifest_for_fs)
                 if restored:
                     logger.info(
                         "%s restored_originals=%s", log_prefix, restored
