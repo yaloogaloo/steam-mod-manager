@@ -95,8 +95,9 @@ def test_real_paradox_deploy_worker_reports_partial_projection_failure(tmp_path,
         monkeypatch.setattr(paradox_activation,'_write_json_object',lambda *a:(_ for _ in ()).throw(OSError('controlled projection failure')))
         failure=run('deploy')
         assert not failure['success'] and failure['error_code']=='projection_failed'
-        assert db.get_mod_deploy_info(pk).deploy_status=='deployed'
-        assert '状态已保存' in failure['error']
+        assert db.get_mod_deploy_info(pk).deploy_status=='not_deployed'
+        assert 'dlc_load.json' in failure['error']
+        assert '状态已保存' not in failure['error']
     finally:db.close()
 
 
@@ -128,7 +129,8 @@ def test_paradox_redeploy_retains_membership_on_partial_failure(tmp_path, monkey
             result=deployer.redeploy_mod(ids[0][1])
             assert not result['success']
             assert all(db.get_mod_deploy_info(pk).deploy_status=='deployed' for pk,iid in ids)
-            assert result['error_code']=='projection_failed' and result['partial_state_saved']
+            expected = {'inactive': 'preflight_blocked', 'descriptor': 'identity_unresolved', 'write': 'projection_failed'}[failure]
+            assert result['error_code']==expected and result['partial_state_saved'] is False
         if failure=='inactive':
             with sqlite3.connect(docs/'launcher-v2.sqlite') as con:
                 con.execute('UPDATE playsets SET isActive=1')

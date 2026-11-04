@@ -751,7 +751,13 @@ def apply_sidecar_to_db(
                 entry.selected_for_deploy = old.selected_for_deploy
                 entry.enabled = old.enabled
             merged.append(entry)
-        bundle = ModFilesBundle(files=merged)
+        if merged:
+            bundle = ModFilesBundle(files=merged)
+        else:
+            from services.importers.source_files import is_directory_content_unit
+
+            kept = [entry for entry in bundle.files if is_directory_content_unit(entry)]
+            bundle = ModFilesBundle(files=kept)
 
     if sidecar.file_roles:
         plat = sidecar.source_type or normalize_platform(
@@ -796,7 +802,7 @@ def merge_archive_scan_with_existing(
     """
     Rescan archives under *managed_path* and merge roles/notes by filename.
 
-    Pure-directory Mods (no archives) → empty bundle.
+    No archives keeps an existing directory content unit. An empty bundle stays empty.
     """
     from services.importers.local_scanner import scan_mod_directory
 
@@ -823,7 +829,15 @@ def merge_archive_scan_with_existing(
             entry.enabled = old.enabled
             entry.type = old.type or entry.type
         merged.append(entry)
-    return ModFilesBundle(files=merged)
+    if merged:
+        return ModFilesBundle(files=merged)
+    from services.importers.source_files import is_directory_content_unit
+
+    kept = [
+        entry for entry in (existing.files if existing is not None else [])
+        if is_directory_content_unit(entry)
+    ]
+    return ModFilesBundle(files=kept)
 
 
 def rescan_mod_folder(

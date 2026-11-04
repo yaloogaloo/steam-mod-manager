@@ -2,6 +2,15 @@
 
 These invariants are enforced by tests, not by the editor you use.
 
+## Permanent engineering contract
+
+- Always-on process: `.cursor/rules/00-smm-core.mdc`
+- UI freeze (loads on Web/Qt UI files): `.cursor/rules/10-smm-ui.mdc`
+- Product invariants: `docs/contracts/SMM_PRODUCT_CONTRACT.md`
+- Domain details stay in `docs/SMM_PRODUCT_CONTRACTS.md`, `docs/SMM_CHANGE_GATES.md`, `docs/SMM_REGRESSION_CASES.md`
+
+Do not create a second product authority. Per-task analysis belongs in the agent reply (goal, current path, invariants, conflicts, scope, acceptance). Do not add audit markdown for routine changes. Layout helpers: `tests/helpers/ui_layout_contract.py`.
+
 ## UI SAFETY / COVER OWNERSHIP REGRESSION GATE
 
 If you touch any of:

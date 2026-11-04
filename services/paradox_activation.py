@@ -1067,6 +1067,40 @@ def _projection_is_effective(
     return all(item in present for item in intended_ids)
 
 
+def projection_missing_ids(
+    intended_ids: list[str],
+    effective_ids: list[str],
+    *,
+    active_playset_id: str | None,
+) -> set[str]:
+    """Launcher ids that should be enabled but are absent from this playset.
+
+    No active playset means every intended id is missing from the active set.
+    """
+    intended = {item for item in intended_ids if item}
+    if not active_playset_id:
+        return intended
+    return intended - {item for item in effective_ids if item}
+
+
+@dataclass(frozen=True)
+class ParadoxProjectionSnapshot:
+    """Read-only intended set and the active playset's enabled set."""
+
+    active_playset_id: str | None = None
+    intended_ids: tuple[str, ...] = ()
+    effective_ids: tuple[str, ...] = ()
+    unresolved: tuple[str, ...] = ()
+    read_error: str = ""
+
+    def missing_ids(self) -> set[str]:
+        return projection_missing_ids(
+            list(self.intended_ids),
+            list(self.effective_ids),
+            active_playset_id=self.active_playset_id,
+        )
+
+
 def paradox_playset_notice_path() -> Path:
     """SMM-owned prompt marker. Never the Launcher database."""
     override = os.environ.get("SMM_PARADOX_PLAYSET_NOTICE", "").strip()
@@ -1221,11 +1255,350 @@ def _sync_playsets_mods(
         con.close()
 
 
+@dataclass(frozen=True)
+class LauncherCheckpoint:
+    """Bytes and active-playset rows needed to undo one Stellaris projection."""
+
+    playset_id: str
+    dlc_path: str
+    dlc_existed: bool
+    dlc_bytes: bytes
+    rows: tuple[tuple[str, int, int | None], ...] = ()
+
+
+def capture_launcher_checkpoint(
+    user_dir: str | Path,
+    playset_id: str,
+) -> LauncherCheckpoint:
+    docs = Path(user_dir)
+    dlc_path = docs / DLC_LOAD_FILENAME
+    existed = dlc_path.is_file()
+    payload = dlc_path.read_bytes() if existed else b""
+    rows: list[tuple[str, int, int | None]] = []
+    sqlite_path = docs / LAUNCHER_DB_FILENAME
+    if playset_id and sqlite_path.is_file():
+        con = sqlite3.connect(str(sqlite_path))
+        try:
+            fetched = con.execute(
+                "SELECT modId, enabled, position FROM playsets_mods WHERE playsetId=?",
+                (playset_id,),
+            ).fetchall()
+        finally:
+            con.close()
+        for mod_id, enabled, position in fetched:
+            rows.append((str(mod_id), int(enabled or 0), None if position is None else int(position)))
+    return LauncherCheckpoint(
+        playset_id=playset_id,
+        dlc_path=str(dlc_path),
+        dlc_existed=existed,
+        dlc_bytes=payload,
+        rows=tuple(rows),
+    )
+
+
+def restore_launcher_checkpoint(
+    checkpoint: LauncherCheckpoint,
+    *,
+    sqlite_path: str | Path,
+    inserted_mod_ids: list[str] | None = None,
+    inserted_member_ids: list[str] | None = None,
+) -> None:
+    """Put one active playset and dlc_load.json back. Does not touch other playsets."""
+    dlc_path = Path(checkpoint.dlc_path)
+    if checkpoint.dlc_existed:
+        dlc_path.write_bytes(checkpoint.dlc_bytes)
+    elif dlc_path.exists():
+        dlc_path.unlink()
+    path = Path(sqlite_path)
+    if not checkpoint.playset_id or not path.is_file():
+        return
+    inserted_members = set(inserted_member_ids or [])
+    inserted_mods = set(inserted_mod_ids or [])
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        for mod_id in inserted_members:
+            con.execute(
+                "DELETE FROM playsets_mods WHERE playsetId=? AND modId=?",
+                (checkpoint.playset_id, mod_id),
+            )
+        for mod_id, enabled, position in checkpoint.rows:
+            if mod_id in inserted_members:
+                continue
+            con.execute(
+                """
+                UPDATE playsets_mods
+                SET enabled=?, position=?
+                WHERE playsetId=? AND modId=?
+                """,
+                (enabled, position, checkpoint.playset_id, mod_id),
+            )
+        for mod_id in inserted_mods:
+            still = con.execute(
+                "SELECT 1 FROM playsets_mods WHERE modId=? LIMIT 1",
+                (mod_id,),
+            ).fetchone()
+            if still is None:
+                con.execute("DELETE FROM mods WHERE id=?", (mod_id,))
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def playset_registry_ids(sqlite_path: str | Path, playset_id: str) -> set[str]:
+    """Launcher ids that already have a row on one playset, enabled or not."""
+    path = Path(sqlite_path)
+    if not playset_id or not path.is_file():
+        return set()
+    con = sqlite3.connect(str(path))
+    try:
+        rows = con.execute(
+            """
+            SELECT m.gameRegistryId
+            FROM playsets_mods pm
+            JOIN mods m ON m.id = pm.modId
+            WHERE pm.playsetId=?
+            """,
+            (playset_id,),
+        ).fetchall()
+    finally:
+        con.close()
+    return {normalize_launcher_id(row[0]) for row in rows if normalize_launcher_id(row[0])}
+
+
+def ensure_active_playset_member(
+    sqlite_path: str | Path,
+    *,
+    playset_id: str,
+    launcher_id: str,
+    steam_id: str = "",
+    display_name: str = "",
+) -> tuple[str, bool, bool]:
+    """Insert the target into the active playset when that row is absent.
+
+    Returns ``(mod_id, inserted_mod_row, inserted_member_row)``.
+    An existing pair is left unchanged. Other playsets are not written.
+    """
+    registry = normalize_launcher_id(launcher_id)
+    if not registry or not playset_id:
+        raise ValueError("缺少可写入的 Launcher 身份或激活 Playset")
+    path = Path(sqlite_path)
+    if not path.is_file():
+        raise FileNotFoundError(str(path))
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        active = con.execute(
+            "SELECT id FROM playsets WHERE id=? AND isActive=1",
+            (playset_id,),
+        ).fetchone()
+        if active is None:
+            raise RuntimeError("当前激活 Playset 在操作期间发生变化")
+        mod_id = ""
+        for row in con.execute("SELECT id, gameRegistryId FROM mods"):
+            if normalize_launcher_id(row[1]) == registry:
+                mod_id = str(row[0])
+                break
+        inserted_mod = False
+        if not mod_id:
+            columns = {str(item[1]) for item in con.execute("PRAGMA table_info(mods)")}
+            stem = str(steam_id or registry).replace("/", "_").replace("\\", "_")
+            mod_id = f"mod-{stem}"
+            taken = con.execute("SELECT 1 FROM mods WHERE id=?", (mod_id,)).fetchone()
+            if taken is not None:
+                mod_id = f"{mod_id}-member"
+            values: dict[str, object] = {
+                "id": mod_id,
+                "status": "ready_to_play",
+                "source": "steam" if steam_id else "local",
+            }
+            if "steamId" in columns:
+                values["steamId"] = steam_id or None
+            if "gameRegistryId" in columns:
+                values["gameRegistryId"] = registry
+            if "displayName" in columns:
+                values["displayName"] = display_name or steam_id or registry
+            if "name" in columns:
+                values["name"] = display_name or steam_id or registry
+            keys = [key for key in values if key in columns]
+            con.execute(
+                f"INSERT INTO mods ({', '.join(keys)}) VALUES ({', '.join('?' for _ in keys)})",
+                [values[key] for key in keys],
+            )
+            inserted_mod = True
+        exists = con.execute(
+            "SELECT 1 FROM playsets_mods WHERE playsetId=? AND modId=? LIMIT 1",
+            (playset_id, mod_id),
+        ).fetchone()
+        inserted_member = False
+        if exists is None:
+            con.execute(
+                """
+                INSERT INTO playsets_mods(playsetId, modId, enabled, position)
+                VALUES (?, ?, 0, 0)
+                """,
+                (playset_id, mod_id),
+            )
+            inserted_member = True
+        con.commit()
+        return mod_id, inserted_mod, inserted_member
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def enable_active_member_only(
+    sqlite_path: str | Path,
+    *,
+    playset_id: str,
+    launcher_id: str,
+) -> None:
+    """Enable one member of the active playset. Other rows are not updated."""
+    registry = normalize_launcher_id(launcher_id)
+    if not registry or not playset_id:
+        raise ValueError("缺少可启用的 Launcher 身份或激活 Playset")
+    path = Path(sqlite_path)
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        active = con.execute(
+            "SELECT id FROM playsets WHERE id=? AND isActive=1",
+            (playset_id,),
+        ).fetchone()
+        if active is None:
+            raise RuntimeError("当前激活 Playset 在操作期间发生变化")
+        mod_id = ""
+        for row in con.execute("SELECT id, gameRegistryId FROM mods"):
+            if normalize_launcher_id(row[1]) == registry:
+                mod_id = str(row[0])
+                break
+        if not mod_id:
+            raise RuntimeError("目标 Mod 无法加入当前 Playset")
+        cur = con.execute(
+            "UPDATE playsets_mods SET enabled=1 WHERE playsetId=? AND modId=?",
+            (playset_id, mod_id),
+        )
+        if cur.rowcount <= 0:
+            raise RuntimeError("目标 Mod 无法加入当前 Playset")
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def disable_active_member_only(
+    sqlite_path: str | Path,
+    *,
+    playset_id: str,
+    launcher_id: str,
+) -> None:
+    """Disable one member of the active playset. Other rows and positions stay."""
+    registry = normalize_launcher_id(launcher_id)
+    if not registry or not playset_id:
+        raise ValueError("缺少可停用的 Launcher 身份或激活 Playset")
+    path = Path(sqlite_path)
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        active = con.execute(
+            "SELECT id FROM playsets WHERE id=? AND isActive=1",
+            (playset_id,),
+        ).fetchone()
+        if active is None:
+            raise RuntimeError("当前激活 Playset 在操作期间发生变化")
+        mod_id = ""
+        for row in con.execute("SELECT id, gameRegistryId FROM mods"):
+            if normalize_launcher_id(row[1]) == registry:
+                mod_id = str(row[0])
+                break
+        if mod_id:
+            con.execute(
+                "UPDATE playsets_mods SET enabled=0 WHERE playsetId=? AND modId=?",
+                (playset_id, mod_id),
+            )
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def read_paradox_projection_snapshot(
+    db: DatabaseManager | None = None,
+    *,
+    app_id: int | str,
+    user_dir: str | Path | None = None,
+) -> ParadoxProjectionSnapshot:
+    """Read the deployed launcher ids and the active playset. Does not write."""
+    game = paradox_game_for_app_id(app_id)
+    if game is None:
+        return ParadoxProjectionSnapshot()
+    database = db if db is not None else get_db()
+    docs = resolve_paradox_user_dir(database, app_id=game.app_id, user_dir=user_dir)
+    installed = list_installed_paradox_mods(database, app_id=game.app_id)
+    refs = {ref.internal_id: ref for ref in installed if ref.internal_id}
+    order = merge_deployed_order(
+        load_saved_order(app_id=game.app_id),
+        _deployed_order_tokens(database, app_id=game.app_id),
+    )
+    intended: list[str] = []
+    unresolved: list[str] = []
+    for token in order:
+        ref = refs.get(token)
+        if ref is None or not ref.deployed:
+            continue
+        mapping = map_to_launcher_id(ref, user_dir=docs)
+        if not mapping.available:
+            unresolved.append(token)
+            continue
+        intended.append(mapping.launcher_id)
+    state = get_paradox_effective_state(database, app_id=game.app_id, user_dir=docs)
+    return ParadoxProjectionSnapshot(
+        active_playset_id=state.active_playset_id,
+        intended_ids=tuple(intended),
+        effective_ids=tuple(state.effective_launcher_ids),
+        unresolved=tuple(unresolved),
+        read_error=state.read_error,
+    )
+
+
+def launcher_id_for_installed_mod(
+    db: DatabaseManager | None,
+    *,
+    app_id: int | str,
+    internal_id: str,
+    user_dir: str | Path | None = None,
+) -> str:
+    """Stable launcher id for one installed Mod. Empty when it cannot be mapped."""
+    game = paradox_game_for_app_id(app_id)
+    if game is None:
+        return ""
+    database = db if db is not None else get_db()
+    docs = resolve_paradox_user_dir(database, app_id=game.app_id, user_dir=user_dir)
+    wanted = str(internal_id or "").strip()
+    for ref in list_installed_paradox_mods(database, app_id=game.app_id):
+        if ref.internal_id != wanted:
+            continue
+        return normalize_launcher_id(_launcher_id_for_ref(ref, user_dir=docs))
+    return ""
+
+
 def sync_paradox_launcher(
     db: DatabaseManager | None = None,
     *,
     app_id: int | str,
     user_dir: str | Path | None = None,
+    deployed_internal_ids: set[str] | None = None,
+    required_playset_id: str | None = None,
+    update_playset: bool = True,
 ) -> ParadoxSyncReport:
     """Write the Direct EXE list, then project onto the active playset only.
 
@@ -1257,12 +1630,29 @@ def sync_paradox_launcher(
         owned_id = normalize_launcher_id(_launcher_id_for_ref(ref, user_dir=docs))
         if owned_id:
             managed_ids.add(owned_id)
+    selected = None if deployed_internal_ids is None else {str(item) for item in deployed_internal_ids}
+
+    def _member(ref: ParadoxModRef) -> bool:
+        if selected is None:
+            return bool(ref.deployed)
+        return ref.internal_id in selected
+
+    membership_order: list[str] = []
+    for token in order:
+        ref = refs.get(token)
+        if ref is None or not _member(ref) or ref.internal_id in membership_order:
+            continue
+        membership_order.append(ref.internal_id)
+    if selected is not None:
+        for ref in installed:
+            if ref.internal_id in selected and ref.internal_id not in membership_order:
+                membership_order.append(ref.internal_id)
     enabled_ordered: list[str] = []
     deployed_count = 0
     deployed_unresolved: list[str] = []
-    for token in order:
+    for token in membership_order:
         ref = refs.get(token)
-        if ref is None or not ref.deployed:
+        if ref is None or not _member(ref):
             continue
         deployed_count += 1
         mapping = map_to_launcher_id(ref, user_dir=docs)
@@ -1294,6 +1684,10 @@ def sync_paradox_launcher(
     before = get_paradox_effective_state(
         database, app_id=game.app_id, user_dir=docs
     )
+    if required_playset_id is not None and before.active_playset_id != required_playset_id:
+        report.errors.append("当前激活 Playset 在操作期间发生变化")
+        report.enabled_launcher_ids = list(enabled_ordered)
+        return _finish(before)
     dlc_path = docs / DLC_LOAD_FILENAME
     payload = _load_json_object(dlc_path)
     current_enabled = payload.get("enabled_mods")
@@ -1318,21 +1712,22 @@ def sync_paradox_launcher(
             exc_info=True,
         )
     if before.active_playset_id and not before.read_error:
-        try:
-            _sync_playsets_mods(
-                docs / LAUNCHER_DB_FILENAME,
-                playset_id=before.active_playset_id,
-                enabled_ordered=enabled_ordered,
-                managed_ids=managed_ids,
-            )
-            report.playset_written = True
-        except sqlite3.Error as exc:
-            report.errors.append(f"launcher-v2.sqlite: {exc}")
-            logger.warning(
-                "Paradox playsets_mods sync failed game_id=%s",
-                game.game_id,
-                exc_info=True,
-            )
+        if update_playset:
+            try:
+                _sync_playsets_mods(
+                    docs / LAUNCHER_DB_FILENAME,
+                    playset_id=before.active_playset_id,
+                    enabled_ordered=enabled_ordered,
+                    managed_ids=managed_ids,
+                )
+                report.playset_written = True
+            except sqlite3.Error as exc:
+                report.errors.append(f"launcher-v2.sqlite: {exc}")
+                logger.warning(
+                    "Paradox playsets_mods sync failed game_id=%s",
+                    game.game_id,
+                    exc_info=True,
+                )
         after = get_paradox_effective_state(
             database, app_id=game.app_id, user_dir=docs
         )

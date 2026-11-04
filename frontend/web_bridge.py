@@ -2,6 +2,7 @@
 import base64
 import json
 import hashlib
+import logging
 from dataclasses import asdict
 from pathlib import Path
 from secrets import token_urlsafe
@@ -27,6 +28,35 @@ from .asset_management import ACTIONS as ASSET_ACTIONS, state as asset_state, ex
 from .asset_management import conflict_report
 from .deregistration import state as removal_state,execute as deregister_mod
 from .batch_management import ACTIONS as BATCH_ACTIONS, state as batch_state, execute as execute_batch
+
+logger = logging.getLogger(__name__)
+
+
+def ensure_other_file_list(bridge, asset) -> None:
+    """Ensure managed content-unit rows match disk via the public list helper.
+
+    Empty lists are indexed. Incomplete historical lists gain only missing
+    archive rows; existing ids, checkboxes, notes and roles stay as stored.
+    Idempotent when the disk set is unchanged. Discovery for Other archives
+    remains the source adapter inside ``persist_reconciled_managed_files``.
+    """
+    if not bridge.adapter.writable:
+        return
+    folder = Path(str(getattr(asset, 'managed_path', '') or ''))
+    if not folder.is_dir():
+        return
+    from services.importers.source_files import persist_reconciled_managed_files
+
+    try:
+        persist_reconciled_managed_files(
+            bridge.adapter.db,
+            asset.mod_pk,
+            folder,
+            platform=getattr(asset, 'platform', ''),
+            sync_sidecar=True,
+        )
+    except Exception:
+        logger.warning('Managed file list reconcile skipped', exc_info=True)
 
 
 ORGANIZE_ACTIONS = {'tag-add', 'tag-remove', 'collection-create', 'collection-rename', 'collection-delete', 'collection-add', 'collection-remove','collection-cover-pick','collection-cover-member','collection-move'}
@@ -139,7 +169,7 @@ class LibraryBridge(QObject):
         if self._closed:
             return
         try:
-            if operation not in {'bootstrap', 'library', 'detail', 'cover', 'tags', 'acquisition','deployment','deployment-snapshots','registration-preview','workshop-scan','offline-preview','game-config','app-settings','game-path-check','mod-types','asset-management','conflict-report','batch-management','deregister-preview'}:
+            if operation not in {'bootstrap', 'library', 'detail', 'cover', 'tags', 'acquisition','deployment','deployment-snapshots','registration-preview','workshop-scan','offline-preview','game-config','app-settings','game-path-check','mod-types','asset-management','conflict-report','batch-management','deregister-preview','archive-state'}:
                 raise PermissionError('Unsupported read capability')
             if len(arguments) > (400000 if operation in ('offline-preview','batch-management') else 2048) or len(request_id) > 100:
                 raise ValueError('Request too large')
@@ -192,7 +222,8 @@ class LibraryBridge(QObject):
             if self._closed:
                 raise RuntimeError('窗口正在关闭')
             self.adapter._write()
-            if action not in MOD_ACTIONS | ASSET_ACTIONS | BATCH_ACTIONS | TYPE_ACTIONS | GAME_ACTIONS | {'settings-save'} | ORGANIZE_ACTIONS | ACQUISITION_ACTIONS | ORDER_ACTIONS | SNAPSHOT_ACTIONS | REGISTRATION_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | {'favorite-set', 'metadata-save', 'deploy', 'redeploy', 'undeploy','mod-deregister'}:
+            from frontend.custom_archive import ARCHIVE_ACTIONS, archive_command
+            if action not in MOD_ACTIONS | ASSET_ACTIONS | BATCH_ACTIONS | TYPE_ACTIONS | GAME_ACTIONS | {'settings-save'} | ORGANIZE_ACTIONS | ACQUISITION_ACTIONS | ORDER_ACTIONS | SNAPSHOT_ACTIONS | REGISTRATION_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | {'favorite-set', 'metadata-save', 'deploy', 'redeploy', 'undeploy','mod-deregister'} | ARCHIVE_ACTIONS:
                 raise PermissionError('Unsupported business command')
             if len(arguments) > (400000 if action in ORDER_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | BATCH_ACTIONS else 70000) or len(request_id) > 100:
                 raise ValueError('Request too large')
@@ -210,6 +241,10 @@ class LibraryBridge(QObject):
                 if cancel is None:raise RuntimeError('没有可取消的补齐任务')
                 cancel.set()
                 self.response.emit(json.dumps({'request':request_id,'result':{'success':True,'message':'已请求取消；当前解包结束后安全撤回'}}))
+                return
+            if action in ARCHIVE_ACTIONS:
+                result = archive_command(self, action, args)
+                self.response.emit(json.dumps({'request': request_id, 'result': result}, ensure_ascii=False))
                 return
             with self._lock:
                 if action in BATCH_ACTIONS | (TYPE_ACTIONS-{'type-set'}) | GAME_ACTIONS | {'settings-save'} | ORGANIZE_ACTIONS | ACQUISITION_ACTIONS | ORDER_ACTIONS | SNAPSHOT_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | {'registration-save'}:
@@ -319,8 +354,24 @@ class LibraryBridge(QObject):
             success = bool(payload.get('success')) and payload.get('status') == 'SUCCESS'
             message = {'request': request_id}
             if success:
-                message['result'] = {'internal_id': args['internal_id'], 'game': str(args['game']),
+                result = {'internal_id': args['internal_id'], 'game': str(args['game']),
                     'snapshot': args['snapshot'], 'action': action, 'success': True, 'deployment': payload}
+                # Undeploy may restore pre-deploy originals; tell the UI so leftover
+                # disk files are not mistaken for a failed removal.
+                if action == 'undeploy':
+                    restored = int(payload.get('restored_files') or 0)
+                    removed = int(payload.get('removed_files') or 0)
+                    if restored > 0:
+                        result['message'] = (
+                            f'取消部署成功：已移除 {removed} 个托管文件，'
+                            f'并恢复 {restored} 个安装前已存在的原文件'
+                        )
+                warnings = [str(item) for item in (payload.get('warnings') or []) if str(item).strip()]
+                if warnings:
+                    prefix = result.get('message')
+                    result['message'] = (str(prefix) + ' ' if prefix else '') + ' '.join(warnings)
+                    result['warnings'] = warnings
+                message['result'] = result
             else:
                 message['error'] = str(payload.get('error') or '部署未成功')
             self.response.emit(json.dumps(message, ensure_ascii=False))
@@ -648,6 +699,9 @@ class LibraryBridge(QObject):
                 ]}
 
     def execute(self, operation, args):
+        if operation == 'archive-state':
+            from frontend.custom_archive import archive_state
+            return archive_state(self, args)
         if operation=='deregister-preview':
             with self._lock,self.adapter.db._lock:return removal_state(self,args)
         if operation=='conflict-report':
@@ -773,6 +827,7 @@ class LibraryBridge(QObject):
             self._command_asset(args)
             return self.tag_state(asset)
         if operation == 'detail':
+            ensure_other_file_list(self, asset)
             info = self.adapter.detail(asset)
             from services.deployment_inspection import inspect_deployment
             evidence=inspect_deployment(self.adapter.db,asset.mod_pk)
@@ -823,8 +878,12 @@ class LibraryBridge(QObject):
 
     def shutdown(self):
         self._closed = True
+        archive = getattr(self, '_archive_controller', None)
+        if archive is not None:
+            archive.stop()
         self.pool.clear()
         # Do not kill a deployment thread midway through copy/restore. Refuse
         # the close while it finishes against its original frozen identity.
         jobs_idle = all(worker.wait(50) for worker in list(self._jobs.values()))
-        return self.pool.waitForDone(5000) and jobs_idle
+        archive_idle = archive.idle(3) if archive is not None else True
+        return self.pool.waitForDone(5000) and jobs_idle and archive_idle

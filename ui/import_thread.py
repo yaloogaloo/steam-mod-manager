@@ -281,8 +281,35 @@ class ImportWorker(QThread):
             offline_html=offline_html,
         )
 
+        # Batch Nexus: each child Mod owns its offline identity. Never reuse a
+        # parent-root scan or a sibling folder's Nexus ID/URL.
+        folder_nexus_url = ""
+        if (
+            batch
+            and self.platform == PLATFORM_NEXUS
+            and self.resources is not None
+            and not str(params.get("nexus_url") or "").strip()
+        ):
+            from services.importers.offline_admission import (
+                resolve_directory_nexus_identity,
+            )
+
+            try:
+                discovered = resolve_directory_nexus_identity(self.resources, folder)
+            except ValueError as exc:
+                return ImportResult(
+                    success=False,
+                    error=str(exc) or "Nexus identity conflict",
+                    platform=PLATFORM_NEXUS,
+                )
+            if discovered:
+                folder_nexus_url = str(discovered.get("url") or "").strip()
+                if not offline and discovered.get("path") is not None:
+                    offline = str(discovered["path"])
+
         prepared = self._prepare_identity(
             offline_html=offline,
+            nexus_url=folder_nexus_url,
             # Official identity required when an offline page is the identity source.
             # Folder-only / batch / 其它 may use local placeholders.
             allow_local_fallback=(
@@ -291,6 +318,7 @@ class ImportWorker(QThread):
                 or (
                     self.platform == PLATFORM_NEXUS
                     and not str(offline or "").strip()
+                    and not folder_nexus_url
                 )
             ),
         )
@@ -420,8 +448,11 @@ class ImportWorker(QThread):
             return result
 
         # Nexus — unified identity (official URL/id, else local/…).
+        # Batch keeps per-folder prepared URL/id; do not blank a resolved Nexus URL.
         nexus_id = str(prepared.external_id or "").strip()
-        nexus_url = "" if batch else str(prepared.source_url or "").strip()
+        nexus_url = str(prepared.source_url or "").strip()
+        if batch and nexus_url and "nexusmods.com" not in nexus_url.lower():
+            nexus_url = ""
         result = NexusImporter(db=db).import_mod(
             source_folder=str(folder),
             title=folder_title or prepared.title,

@@ -184,6 +184,20 @@ def reconcile_local_state(
         logger.debug("local rescan failed for %s: %s", mid, exc)
 
     try:
+        # Align managed content-unit index with disk before path/hash reconcile.
+        # Same helper as content-rescan / Inspector detail — not a second Other path.
+        from services.importers.source_files import persist_reconciled_managed_files
+
+        row_plat = normalize_platform(str(row.get("platform") or ""))
+        if persist_reconciled_managed_files(
+            database, mid, folder, platform=row_plat, sync_sidecar=True
+        ):
+            notes.append("managed_file_list_reconciled")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("managed file list reconcile failed for %s: %s", mid, exc)
+        notes.append("managed_file_list_reconcile_failed")
+
+    try:
         from services.local_file_index import reconcile_local_files
 
         recon = reconcile_local_files(mid, managed_path=folder, db=database)

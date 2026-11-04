@@ -260,6 +260,20 @@ def build_modio_mod_files(
     return apply_modio_file_semantics(scan_mod_directory(root))
 
 
+# One managed directory is a single content unit. This is source-Other
+# representation, not the Nexus/GitHub file-type label "Other".
+META_CONTENT_UNIT = "content_unit"
+CONTENT_UNIT_DIRECTORY = "directory"
+
+
+def is_directory_content_unit(entry: Any) -> bool:
+    """True when the entry stands for the whole managed directory."""
+    meta = getattr(entry, "metadata", None)
+    return isinstance(meta, dict) and str(meta.get(META_CONTENT_UNIT) or "") == (
+        CONTENT_UNIT_DIRECTORY
+    )
+
+
 def apply_other_file_semantics(bundle: ModFilesBundle) -> ModFilesBundle:
     """Annotate scanned entries as free-form「其它」sources."""
     for entry in bundle.files:
@@ -305,6 +319,137 @@ def build_other_mod_files(
     if not root.is_dir():
         return ModFilesBundle()
     return apply_other_file_semantics(scan_mod_directory(root))
+
+
+def manageable_other_bundle(folder: str | Path) -> ModFilesBundle:
+    """Index an Other folder that has no stored file list yet.
+
+    Independent archives stay one entry each. A directory of ordinary files
+    becomes one directory content unit. Metadata-only folders stay empty.
+    Does not copy, extract, or rewrite an existing bundle.
+    """
+    root = Path(folder)
+    scanned = build_other_mod_files(root)
+    if scanned.files:
+        return scanned
+    if not root.is_dir():
+        return ModFilesBundle()
+    from services.deploy_verifier import has_legal_deploy_content
+
+    if not has_legal_deploy_content(root):
+        return ModFilesBundle()
+    name = root.name or "Mod"
+    return ModFilesBundle(
+        files=[
+            ModFileEntry(
+                filename=name,
+                path="",
+                name=name,
+                display_name=name,
+                source_type=SOURCE_TYPE_OTHER,
+                file_role=FILE_ROLE_UNKNOWN,
+                selected_for_deploy=True,
+                enabled=True,
+                metadata={META_CONTENT_UNIT: CONTENT_UNIT_DIRECTORY},
+            )
+        ]
+    )
+
+
+def _other_entry_match_keys(entry: ModFileEntry) -> set[str]:
+    """Stable path/filename keys for Other file-list merge (not display names)."""
+    keys: set[str] = set()
+    meta = entry.metadata if isinstance(entry.metadata, dict) else {}
+    for raw in (
+        entry.path,
+        entry.filename,
+        meta.get(META_ARCHIVE_NAME),
+    ):
+        text = str(raw or "").replace("\\", "/").strip().lstrip("./")
+        if not text:
+            continue
+        keys.add(text.casefold())
+        name = Path(text).name
+        if name:
+            keys.add(name.casefold())
+    return keys
+
+
+def reconcile_other_managed_files(
+    existing: ModFilesBundle | None,
+    folder: str | Path,
+) -> tuple[ModFilesBundle, bool]:
+    """Merge disk archives into an Other file list without rewriting known rows.
+
+    Keeps every existing entry (id, checkbox, notes, roles). Appends only
+    archive rows that are missing by relative path / filename. Pure-directory
+    assets without archives stay a single directory unit when the list is empty.
+    Returns ``(bundle, changed)``; ``changed`` is False when nothing was added.
+    """
+    root = Path(folder)
+    current = ModFilesBundle(files=list(existing.files)) if existing is not None else ModFilesBundle()
+    scanned = build_other_mod_files(root)
+    if not scanned.files:
+        if current.files:
+            return current, False
+        filled = manageable_other_bundle(root)
+        return filled, bool(filled.files)
+
+    if not current.files:
+        return scanned, True
+
+    known: set[str] = set()
+    for entry in current.files:
+        known |= _other_entry_match_keys(entry)
+
+    merged = list(current.files)
+    changed = False
+    for entry in scanned.files:
+        keys = _other_entry_match_keys(entry)
+        if not keys or keys & known:
+            continue
+        merged.append(entry)
+        known |= keys
+        changed = True
+    if not changed:
+        return current, False
+    return ModFilesBundle(files=merged), True
+
+
+def persist_reconciled_managed_files(
+    db,
+    mod_pk: int | str,
+    folder: str | Path,
+    *,
+    platform: str = "",
+    sync_sidecar: bool = True,
+) -> bool:
+    """Public list-maintenance entry: fill missing content units for a Mod.
+
+    Other archives use :func:`reconcile_other_managed_files` (discovery adapter).
+    Other sources keep their existing lists here — Nexus/GitHub already index at
+    import. Returns True when ``mods.mod_files`` changed.
+    """
+    from core.mod_platform import PLATFORM_OTHER, normalize_platform
+
+    if normalize_platform(platform) != PLATFORM_OTHER:
+        return False
+    root = Path(folder)
+    if not root.is_dir():
+        return False
+    existing = db.get_mod_files(mod_pk)
+    bundle, changed = reconcile_other_managed_files(existing, root)
+    if not changed:
+        return False
+    db.set_mod_files(mod_pk, bundle)
+    if sync_sidecar:
+        try:
+            from services.info_sidecar import write_sidecar_for_mod
+
+            write_sidecar_for_mod(root, mod_pk, db=db, sync_backup=False)
+        except Exception:
+            pass
+    return True
 
 
 def apply_github_file_semantics(bundle: ModFilesBundle) -> ModFilesBundle:

@@ -349,11 +349,16 @@ def _maybe_relativize_source(
 
 def remap_manifest_targets(manifest: DeployManifest, ctx: DeployContext) -> None:
     """
-    Project every entry onto the current allowed root.
+    Resolve every entry onto a current allowed root for undeploy.
 
-    New manifests use stored root_kind + relative.
-    Legacy absolute-only entries may derive relative from the current root suffix.
-    Failure refuses the whole manifest — no allowed-root expansion, no deletes.
+    Prefer the historical absolute ``target`` when it still sits under a
+    current allowed root — undeploy must not reproject via a changed
+    ``mod_path`` and delete a different path while leaving the live file
+    behind. ``root_kind`` + ``relative`` (or legacy absolute derivation)
+    apply only when the historical target is gone or no longer under an
+    allowed root (for example the game folder moved to a new drive).
+    Failure refuses the whole manifest — no allowed-root expansion, no
+    deletes.
     """
     typed = iter_typed_allowed_roots(ctx)
     if not typed:
@@ -374,7 +379,38 @@ def remap_entry_target(
     kind = str(entry.root_kind or "").strip()
     relative = str(entry.relative or "").replace("\\", "/").strip().lstrip("/")
     typed = typed_roots if typed_roots is not None else iter_typed_allowed_roots(ctx)
+    raw = str(entry.target or "").strip()
 
+    # 1) Historical absolute target still under a current allowed root — keep it.
+    #    Do not reproject via stored root_kind+relative onto a changed mod_path;
+    #    that leaves the live file behind and reports a false undeploy success.
+    classified = classify_absolute_target(entry.target, ctx)
+    if classified is not None:
+        # Still refuse traversal stamped in relative (security); never use that
+        # relative to relocate the delete target when the absolute path is kept.
+        if kind and relative:
+            stamped_root = root_for_kind(ctx, kind)
+            if stamped_root is not None:
+                project_relative(stamped_root, relative)
+            elif ".." in Path(relative).parts:
+                raise DeployPathError(
+                    f"relative path traversal rejected: {relative}"
+                )
+        found_kind, found_rel, resolved = classified
+        return ManifestFileEntry(
+            source=entry.source,
+            target=str(resolved),
+            type=entry.type,
+            backup=entry.backup,
+            source_hash=entry.source_hash,
+            root_kind=found_kind,
+            relative=found_rel,
+            source_relative=entry.source_relative,
+        )
+
+    # 2) Historical absolute is outside current allowed roots (drive / root
+    #    migration) or missing — project stored root_kind + relative onto the
+    #    current root. Orphan files on the old root are left alone by design.
     if kind and relative:
         root = root_for_kind(ctx, kind)
         if root is None:
@@ -393,21 +429,6 @@ def remap_entry_target(
             source_relative=entry.source_relative,
         )
 
-    classified = classify_absolute_target(entry.target, ctx)
-    if classified is not None:
-        found_kind, found_rel, resolved = classified
-        return ManifestFileEntry(
-            source=entry.source,
-            target=str(resolved),
-            type=entry.type,
-            backup=entry.backup,
-            source_hash=entry.source_hash,
-            root_kind=found_kind,
-            relative=found_rel,
-            source_relative=entry.source_relative,
-        )
-
-    raw = str(entry.target or "").strip()
     if not raw:
         raise DeployPathError("manifest entry has empty target")
     if ".." in Path(raw).parts:

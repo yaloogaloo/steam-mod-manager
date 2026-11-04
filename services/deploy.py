@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -69,6 +70,7 @@ from services.deploy_rules import (
     DEPLOY_TYPE_STELLARIS,
     DEPLOY_TYPE_WARHAMMER3,
     DEPLOY_TYPE_STELLAR_BLADE,
+    DEPLOY_TYPE_CYBERPUNK_2077,
     PALWORLD_APP_ID,
     STARDEW_VALLEY_APP_ID,
     DeployContext,
@@ -123,6 +125,13 @@ _conflict_scan_thread: threading.Thread | None = None
 _conflict_scan_shutdown = False
 
 MISSING_CONTENT_DEPLOY_ERROR = DEPLOY_BLOCKED_CONTENT_MISSING
+
+# Games whose strategy may map several Mods onto one shared target file.
+# Undeploy of an older Mod must not delete or restore over a later owner's
+# file (services.deploy_ownership, one shared mechanism for every game here).
+_SHARED_TARGET_OWNERSHIP_DEPLOY_TYPES = frozenset(
+    {DEPLOY_TYPE_STELLAR_BLADE, DEPLOY_TYPE_CYBERPUNK_2077}
+)
 
 
 def _sql_pk(ctx: DeployContext) -> str:
@@ -422,6 +431,15 @@ def _stellar_blade_app(app_id: int) -> bool:
     return supports_game_capability(app_id, CAPABILITY_STELLAR_BLADE_LAYOUT)
 
 
+def _cyberpunk_2077_app(app_id: int) -> bool:
+    from services.deploy_rules.game_capabilities import (
+        CAPABILITY_CYBERPUNK_2077_LAYOUT,
+        supports_game_capability,
+    )
+
+    return supports_game_capability(app_id, CAPABILITY_CYBERPUNK_2077_LAYOUT)
+
+
 def _preserve_extract_layout_for_mod(
     internal_id: int | str,
     *,
@@ -432,12 +450,13 @@ def _preserve_extract_layout_for_mod(
 
     Generic ``find_mod_root`` strips a single outer folder. Stardew needs the
     original tree for ``manifest.json``. Stellar Blade needs ``SB/Content``
-    and ``Binaries`` markers to survive.
+    and ``Binaries`` markers to survive. Cyberpunk 2077 needs
+    ``archive/pc/mod`` / ``r6`` / ``bin/x64`` anchors to survive.
     """
     app_id = _mod_app_id(internal_id, db)
     if app_id == STARDEW_VALLEY_APP_ID:
         return True
-    return _stellar_blade_app(app_id)
+    return _stellar_blade_app(app_id) or _cyberpunk_2077_app(app_id)
 
 
 def _namespace_extracts_for_mod(
@@ -446,7 +465,8 @@ def _namespace_extracts_for_mod(
     db: DatabaseManager | None = None,
 ) -> bool:
     """Keep each selected archive under its own stem when several are deployed."""
-    return _stellar_blade_app(_mod_app_id(internal_id, db))
+    app_id = _mod_app_id(internal_id, db)
+    return _stellar_blade_app(app_id) or _cyberpunk_2077_app(app_id)
 
 
 def _unique_child_name(stem: str, used: set[str]) -> str:
@@ -862,8 +882,27 @@ def prepare_deploy_content(
         )
         return content, None, stage, overlay
 
+    # Keep Other archive index complete before selection semantics (same helper
+    # as Inspector / content-rescan / metadata refresh).
+    try:
+        info = database.get_mod_display_info(mod_pk)
+        platform = str(getattr(info, "platform", "") or "") if info is not None else ""
+        from services.importers.source_files import persist_reconciled_managed_files
+
+        persist_reconciled_managed_files(
+            database,
+            mod_pk,
+            managed,
+            platform=platform,
+            sync_sidecar=False,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
     bundle = database.get_mod_files(mod_pk)
-    if not bundle.files:
+    # N <= 1: multi-file UI is hidden — deploy is asset-scoped (legacy whole-mod /
+    # single archive extract). Do not trap users behind a hidden unchecked box.
+    if len(bundle.files) <= 1:
         sniffed = _sniff_managed_archives(managed)
         if sniffed:
             return _from_extract(sniffed)
@@ -881,12 +920,15 @@ def prepare_deploy_content(
         != FILE_ROLE_GITHUB_SOURCE_ARCHIVE
     ]
     if not selected:
-        sniffed = _sniff_managed_archives(managed)
-        if sniffed:
-            return _from_extract(sniffed)
+        # Multi-unit assets: never sniff-deploy everything when nothing is checked.
+        raise DeploySourceError("没有勾选要部署的文件")
+
+    from services.importers.source_files import is_directory_content_unit
+
+    if selected and all(is_directory_content_unit(entry) for entry in selected):
         if not has_legal_deploy_content(managed):
             raise DeploySourceError(
-                "部署源没有可部署的内容：无选中文件且 managed 非法"
+                "部署源没有可部署的内容：managed 目录为空或仅有压缩包"
             )
         return managed, None, None, ()
 
@@ -1332,6 +1374,7 @@ class ModDeployer:
             if deploy_type in {
                 DEPLOY_TYPE_FOLDER_COPY,
                 DEPLOY_TYPE_STELLAR_BLADE,
+                DEPLOY_TYPE_CYBERPUNK_2077,
             } and not str(cfg.mod_path or "").strip():
                 return None, {
                     "success": False,
@@ -1420,6 +1463,7 @@ class ModDeployer:
                 and deploy_type in {
                     DEPLOY_TYPE_FOLDER_COPY,
                     DEPLOY_TYPE_STELLAR_BLADE,
+                    DEPLOY_TYPE_CYBERPUNK_2077,
                 }
             ):
                 mod_raw = str(cfg.mod_path or "").strip()
@@ -2522,8 +2566,17 @@ class ModDeployer:
             and not str(ctx.custom_deploy_path or "").strip()
             and is_paradox_launcher_deploy_type(ctx.deploy_type)
         ):
-            from services.paradox_activation import is_paradox_activation_app
+            from services.paradox_activation import (
+                is_paradox_activation_app,
+                is_stellaris_activation_app,
+            )
 
+            if is_stellaris_activation_app(ctx.app_id):
+                return self._finish_stellaris_activation_deploy(
+                    ctx,
+                    relationship_warnings,
+                    log_prefix,
+                )
             if is_paradox_activation_app(ctx.app_id):
                 return self._finish_paradox_activation_deploy(
                     ctx,
@@ -3643,7 +3696,11 @@ class ModDeployer:
         app_id: int,
         report: object,
     ) -> None:
-        """Report incomplete projection without erasing canonical membership."""
+        """Report incomplete projection without erasing canonical membership.
+
+        Stellaris does not use this judge. Other Paradox games keep the full
+        active-playset check after their existing status write.
+        """
         out['projection_errors']=list(getattr(report,'errors',[]) or []) if report is not None else ['游戏投影未完成；部署成员状态可能已经保存']
         unresolved=list(getattr(report,'unresolved',[]) or []) if report is not None else []
         out['projection_unresolved']=unresolved
@@ -3660,7 +3717,6 @@ class ModDeployer:
         if out['projection_errors']:
             out.update(success=False,partial_state_saved=out.get('warning')!='database_update_failed',error_code='projection_failed',
                        error='部署或撤出只完成部分步骤：'+'；'.join(out['projection_errors']))
-
         if report is not None:
             direct_written = bool(getattr(report, "direct_dlc_load_written", False))
             out["direct_dlc_load_written"] = direct_written
@@ -3683,10 +3739,23 @@ class ModDeployer:
         relationship_warnings: list[dict[str, Any]],
         log_prefix: str,
     ) -> dict[str, Any]:
-        """Compatibility alias for ``_finish_paradox_activation_deploy``."""
-        return self._finish_paradox_activation_deploy(
-            ctx, relationship_warnings, log_prefix
+        """Stellaris-only membership coordinator. Other Paradox games stay on the shared path."""
+        from services.stellaris_activation import execute_stellaris_membership
+
+        out = execute_stellaris_membership(
+            self._database(),
+            action="deploy",
+            internal_id=str(ctx.internal_id),
+            mod_pk=str(ctx.mod_pk),
+            library_folder=ctx.library_folder(),
         )
+        if relationship_warnings:
+            out["relationship_warnings"] = relationship_warnings
+        logger.info(
+            "%s stellaris deploy success=%s error_code=%s",
+            log_prefix, out.get("success"), out.get("error_code") or "",
+        )
+        return out
 
     def _undeploy_paradox_activation(
         self,
@@ -3695,8 +3764,8 @@ class ModDeployer:
     ) -> dict[str, Any]:
         """Clear Paradox deploy status without deleting Workshop or library files."""
         from services.paradox_activation import (
-            persist_load_order,
             load_saved_order,
+            persist_load_order,
             sync_paradox_launcher,
         )
 
@@ -3752,8 +3821,21 @@ class ModDeployer:
         ctx: DeployContext,
         log_prefix: str,
     ) -> dict[str, Any]:
-        """Compatibility alias for ``_undeploy_paradox_activation``."""
-        return self._undeploy_paradox_activation(ctx, log_prefix)
+        """Stellaris-only withdrawal. Does not delete Workshop files or other playsets."""
+        from services.stellaris_activation import execute_stellaris_membership
+
+        out = execute_stellaris_membership(
+            self._database(),
+            action="undeploy",
+            internal_id=str(ctx.internal_id),
+            mod_pk=str(ctx.mod_pk),
+            library_folder=ctx.library_folder(),
+        )
+        logger.info(
+            "%s stellaris undeploy success=%s error_code=%s",
+            log_prefix, out.get("success"), out.get("error_code") or "",
+        )
+        return out
 
     def deployment_status(self, internal_id: int | str) -> str:
         """Phase 8 runtime deployment_status (not content_status)."""
@@ -3895,8 +3977,13 @@ class ModDeployer:
             not str(ctx.custom_deploy_path or "").strip()
             and is_paradox_launcher_deploy_type(ctx.deploy_type)
         ):
-            from services.paradox_activation import is_paradox_activation_app
+            from services.paradox_activation import (
+                is_paradox_activation_app,
+                is_stellaris_activation_app,
+            )
 
+            if is_stellaris_activation_app(ctx.app_id):
+                return self._undeploy_stellaris_activation(ctx, log_prefix)
             if is_paradox_activation_app(ctx.app_id):
                 return self._undeploy_paradox_activation(ctx, log_prefix)
 
@@ -4018,8 +4105,8 @@ class ModDeployer:
 
         manifest_for_fs = manifest
         if manifest is not None and (
-            str(manifest.deploy_type or "") == DEPLOY_TYPE_STELLAR_BLADE
-            or str(ctx.deploy_type or "") == DEPLOY_TYPE_STELLAR_BLADE
+            str(manifest.deploy_type or "") in _SHARED_TARGET_OWNERSHIP_DEPLOY_TYPES
+            or str(ctx.deploy_type or "") in _SHARED_TARGET_OWNERSHIP_DEPLOY_TYPES
         ):
             from services.deploy_ownership import release_superseded_deploy_files
 
@@ -4040,12 +4127,15 @@ class ModDeployer:
             }
 
         # After strategy removes Mod files, restore any pre-overwrite originals.
+        restored_count = 0
         if manifest_for_fs is not None:
             try:
-                restored = backup_mgr.restore_from_manifest(manifest_for_fs)
-                if restored:
+                restored_count = int(
+                    backup_mgr.restore_from_manifest(manifest_for_fs) or 0
+                )
+                if restored_count:
                     logger.info(
-                        "%s restored_originals=%s", log_prefix, restored
+                        "%s restored_originals=%s", log_prefix, restored_count
                     )
             except BackupRestoreError as exc:
                 logger.error("%s restore failed: %s", log_prefix, exc)
@@ -4112,15 +4202,19 @@ class ModDeployer:
         )
 
         logger.info(
-            "%s source=%s result=ok removed=%s",
+            "%s source=%s result=ok removed=%s restored=%s",
             log_prefix,
             ctx.source,
             result.copied_files,
+            restored_count,
         )
         return {
             "success": True,
             "mod_id": ctx.internal_id,
             "removed_files": result.copied_files,
+            # Pre-deploy originals put back on purpose — callers must not treat
+            # remaining disk files as a failed unlink when this count is > 0.
+            "restored_files": restored_count,
             "deploy_type": result.deploy_type or ctx.deploy_type,
         }
 

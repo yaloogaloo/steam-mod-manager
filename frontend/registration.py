@@ -45,7 +45,7 @@ def preview(bridge,args):
     if r is None:raise PermissionError('缺少明确的隔离资源上下文')
     with r.bind():
         kind=args.get('kind');platform=args.get('platform');title=str(args.get('title') or '').strip()
-        candidates=None;source=None;source_hash='';url=str(args.get('url') or '').strip();ext=''
+        candidates=None;source=None;source_hash='';url=str(args.get('url') or '').strip();ext='';preview_title=title
         if kind=='local':
             from .acquisition import validate_import
             args=dict(args);args['_zip']=args.get('format')=='zip'
@@ -63,13 +63,22 @@ def preview(bridge,args):
                     from services.importers.offline_admission import inspect_page
                     page=inspect_page(r,incoming(r,args['offline_html_path']),int(args['game']))
                     url=page['url'];ext=page['external_id']
+                elif platform=='Nexus' and not url and source is not None and Path(source).is_dir() and args.get('format')!='batch':
+                    # Single-Mod only: scan this folder. Batch roots are containers —
+                    # each child Mod resolves identity independently below.
+                    from services.importers.offline_admission import resolve_directory_nexus_identity
+                    discovered=resolve_directory_nexus_identity(r,source)
+                    if discovered:
+                        url=discovered['url'];ext=discovered['external_id']
+                        if not preview_title and discovered.get('title'):
+                            preview_title=discovered['title']
             source_hash=local_fingerprint(r,source,args.get('archive_paths'))
         elif kind=='offline':
             source=incoming(r,args.get('source',''))
             from services.importers.offline_admission import inspect_page,page_candidates
             page=inspect_page(r,source,int(args['game']))
             candidates=page_candidates(r,source)
-            platform='Nexus';url=candidates.source_url;ext=candidates.external_id;title=title or candidates.title
+            platform='Nexus';url=candidates.source_url;ext=candidates.external_id;title=title or candidates.title;preview_title=title
             # Page parsing never installs arbitrary captured images or requests remote URLs.
             candidates.cover_asset_path=None
             source_hash=page['fingerprint']
@@ -120,7 +129,7 @@ def preview(bridge,args):
                 parts=urlsplit(url).path.strip('/').split('/')
                 if len(parts)!=4 or parts[0]!='g' or parts[2]!='m' or not all(fullmatch(r'[a-zA-Z0-9_-]+',p) for p in (parts[1],parts[3])):
                     raise ValueError('请输入完整的 mod.io Mod 链接或数字 ID')
-        draft={'kind':kind,'platform':platform,'title':title,'url':url,'external_id':ext,'source':str(source or ''),'fingerprint':source_hash,
+        draft={'kind':kind,'platform':platform,'title':title,'preview_title':preview_title,'url':url,'external_id':ext,'source':str(source or ''),'fingerprint':source_hash,
                'identity_confirmation':confirmation,
                'game':str(args['game']),'snapshot':args['snapshot'],'created':time.monotonic(),'candidates':candidates,'format':args.get('format')}
         draft['archive_paths']=args.get('archive_paths') or []
@@ -129,12 +138,30 @@ def preview(bridge,args):
         candidates_batch=[]
         if kind=='local' and args.get('format')=='batch':
             from services.importers.directory_batch import discover_mod_directories
-            candidates_batch=[{'name':p.name,'path':str(p)} for p in discover_mod_directories(source)]
+            # Batch root is only an enumeration container. Nexus identity is per child Mod.
+            from services.importers.offline_admission import resolve_directory_nexus_identity
+            for path in discover_mod_directories(source):
+                item={'name':path.name,'path':str(path)}
+                if platform=='Nexus' and not url:
+                    try:
+                        discovered=resolve_directory_nexus_identity(r,path)
+                    except ValueError as exc:
+                        item['identity_error']=str(exc)
+                    else:
+                        if discovered:
+                            item['source_url']=discovered['url']
+                            item['external_id']=discovered['external_id']
+                            if discovered.get('title'):
+                                item['title']=discovered['title']
+                        else:
+                            item['identity_error']='请提供 Nexus Mod 链接或数字 ID，也可附加包含身份的离线网页'
+                candidates_batch.append(item)
             if not candidates_batch:raise ValueError('未发现可导入的 Mod 子目录')
+            draft['batch_candidates']=candidates_batch
         token=token_urlsafe(24)
         if len(bridge._registration)>=20:bridge._registration.pop(next(iter(bridge._registration)))
         bridge._registration[token]=draft
-        return {'draft':token,'game':draft['game'],'platform':platform,'identity_confirmation':confirmation,'title':title or (f'{len(candidates_batch)} 个 Mod · 使用各目录名称' if candidates_batch else ''),'source_url':url,'external_id':ext,
+        return {'draft':token,'game':draft['game'],'platform':platform,'identity_confirmation':confirmation,'title':preview_title or (f'{len(candidates_batch)} 个 Mod · 使用各目录名称' if candidates_batch else ''),'source_url':url,'external_id':ext,
             'batch_candidates':candidates_batch,
             'attachments':{field:Path(value['path']).name for field,value in draft['attachments'].items()},
             'description':candidates.description if candidates else '', 'has_content':kind=='local',
@@ -158,15 +185,20 @@ def managed(bridge,args):
 def rescan(bridge,asset,path):
     from services.local_file_index import reconcile_local_files
     from services.content_status_eval import persist_evaluated_content_status
+    from core.mod_platform import normalize_platform
+    plat=normalize_platform(asset.platform)
     if not bridge.adapter.db.get_mod_files(asset.mod_pk).files:
-        from core.mod_platform import normalize_platform
         from services.importers.source_files import (build_nexus_mod_files,build_modio_mod_files,
             build_other_mod_files,build_github_mod_files,build_steam_workshop_bundle)
         build={'nexus':build_nexus_mod_files,'modio':build_modio_mod_files,
             'other':build_other_mod_files,'github':build_github_mod_files,
-            'steam':build_steam_workshop_bundle}.get(normalize_platform(asset.platform))
+            'steam':build_steam_workshop_bundle}.get(plat)
         if build is None:raise ValueError('该来源没有现有内容索引服务')
         bridge.adapter.db.set_mod_files(asset.mod_pk,build(path))
+    # Incomplete historical lists must be filled here too — not only on detail open
+    # or metadata refresh. Same public helper as Inspector / local reconcile.
+    from services.importers.source_files import persist_reconciled_managed_files
+    persist_reconciled_managed_files(bridge.adapter.db,asset.mod_pk,path,platform=plat,sync_sidecar=True)
     result=reconcile_local_files(asset.mod_pk,managed_path=path,db=bridge.adapter.db)
     if result.replacement_candidates:raise ValueError('存在内容替换冲突，未自动替换已有资源')
     status=persist_evaluated_content_status(asset.mod_pk,path,db=bridge.adapter.db,notify_projection=False)

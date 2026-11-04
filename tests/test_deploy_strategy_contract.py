@@ -18,6 +18,7 @@ from services.deploy_rules import (
     DEPLOY_TYPE_STELLARIS,
     DEPLOY_TYPE_WARHAMMER3,
     DEPLOY_TYPE_STELLAR_BLADE,
+    DEPLOY_TYPE_CYBERPUNK_2077,
     get_strategy,
     supported_deploy_types,
 )
@@ -77,6 +78,7 @@ def test_all_strategies_registered() -> None:
         DEPLOY_TYPE_DUCKOV,
         DEPLOY_TYPE_WARHAMMER3,
         DEPLOY_TYPE_STELLAR_BLADE,
+        DEPLOY_TYPE_CYBERPUNK_2077,
         DEPLOY_TYPE_PARADOX_LAUNCHER,
         DEPLOY_TYPE_STELLARIS,
     ):
@@ -278,3 +280,38 @@ def test_plan_fails_fast_on_missing_source(tmp_path: Path, db: DatabaseManager) 
     result = FolderCopyStrategy().plan(ctx)
     # Missing source yields empty/failed plan; Core never calls Strategy.deploy.
     assert result.success is False or not (result.files or [])
+
+
+def test_cyberpunk_2077_plan_and_deploy(
+    tmp_path: Path, db: DatabaseManager
+) -> None:
+    install = tmp_path / "CP2077"
+    (install / "archive" / "pc" / "mod").mkdir(parents=True)
+    (install / "bin" / "x64").mkdir(parents=True)
+    mods = install / "archive" / "pc" / "mod"
+    src = tmp_path / "lib" / "CP Body"
+    src.mkdir(parents=True)
+    (src / "Body.archive").write_bytes(b"archive")
+    (src / "r6.txt").write_text("x", encoding="utf-8")
+    ctx = _make_ctx(
+        tmp_path,
+        db,
+        app_id=1091500,
+        deploy_type=DEPLOY_TYPE_CYBERPUNK_2077,
+        source=src,
+        install_path=str(install),
+        mod_path=str(mods),
+    )
+    strategy = get_strategy(DEPLOY_TYPE_CYBERPUNK_2077, app_id=1091500)
+    assert strategy is not None
+    plan = strategy.plan(ctx)
+    assert plan.success is True
+    assert plan.deploy_type == DEPLOY_TYPE_CYBERPUNK_2077
+    result = execute_strategy_fileplan(strategy, ctx)
+    assert result.success is True, result.error
+    # Plain .archive: no extra Mod wrapper directory under the configured dir.
+    assert (mods / "Body.archive").read_bytes() == b"archive"
+    assert not (mods / "CP Body").exists()
+    und = strategy.undeploy(ctx, result.manifest)
+    assert und.success is True
+    assert not (mods / "Body.archive").exists()

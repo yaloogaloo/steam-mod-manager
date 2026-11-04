@@ -13,6 +13,7 @@ from core.db_manager import DatabaseManager
 from frontend.library_adapter import LibraryAdapter
 from frontend.web_window import WebLibraryWindow
 from services.business_resources import BusinessResources
+from services.mod_type_catalog import ModTypeCatalog
 
 COUNT = 24
 
@@ -73,7 +74,15 @@ def _seed(path: Path):
         identities.append(identity)
         if index == 12:
             middle = identity
+    db._conn.execute(
+        """INSERT INTO mod_tags(mod_id, tag_type, tag_value, created_at, updated_at)
+           VALUES(1000,'user','保留标签','2024-01-01','2024-01-01')"""
+    )
     db._conn.commit()
+    catalog = ModTypeCatalog(path.parent / 'mod_types.json')
+    catalog.reload()
+    catalog.add_type(42, '服装')
+    catalog.add_type(43, '另一游戏类型')
     return db, identities, middle
 
 
@@ -122,25 +131,29 @@ def test_registration_joins_the_open_library_without_reordering_it(tmp_path):
         first = _sample(window)
         assert first['assets'] == COUNT + 1
         assert first['all'] == str(COUNT + 1)
-        assert first['order'][:-1] == before['order']
-        assert first['order'][-1] not in identities
-        assert first['names'][-1] == '新注册甲'
+        assert first['names'][0] == '新注册甲'
+        assert first['order'][1:] == before['order']
         assert first['current'] == middle
         assert first['scroll'] == before['scroll']
-        assert abs(first['order'].index(middle) - before_index) == 0
-        _js(window, "$('viewport').scrollTop=$('viewport').scrollHeight;renderGrid()")
-        assert _js(window, "document.querySelector('.card.current')===null||document.querySelector('.card.current').dataset.internalId===" + json.dumps(middle))
-        assert _js(window, "[...document.querySelectorAll('.card')].some(card=>card.querySelector('.card-title').textContent==='新注册甲')")
-        _js(window, "$('viewport').scrollTop=%s;renderGrid()" % before['scroll'])
-        created = first['order'][-1]
+        assert first['order'].index(middle) == before_index + 1
+        _js(window, """
+          const saved = $('viewport').scrollTop;
+          $('viewport').scrollTop = 0;
+          renderGrid();
+          globalThis.topShowsNew = [...document.querySelectorAll('.card-title')].some(node => node.textContent === '新注册甲');
+          $('viewport').scrollTop = saved;
+          renderGrid();
+        """)
+        assert _js(window, 'globalThis.topShowsNew')
+        assert _sample(window)['scroll'] == before['scroll']
+        created = first['order'][0]
         assert db.find_mod_by_internal_id(created)
 
         _register(window, '新注册乙', 'https://example.org/mods/fresh-b')
         second = _sample(window)
         assert second['assets'] == COUNT + 2
-        assert second['order'][:-2] == before['order']
-        assert second['order'][-2:] != [created, created]
-        assert second['names'][-2:] == ['新注册甲', '新注册乙']
+        assert second['names'][:2] == ['新注册乙', '新注册甲']
+        assert second['order'][2:] == before['order']
         assert len(set(second['order'])) == COUNT + 2
         assert second['current'] == middle
         assert second['scroll'] == before['scroll']
@@ -154,6 +167,39 @@ def test_registration_joins_the_open_library_without_reordering_it(tmp_path):
         assert edited['current'] == middle
         assert edited['scroll'] == before['scroll']
         assert edited['names'][edited['order'].index(middle)] == '已编辑卡片'
+
+        _js(window, """
+          for (const asset of S.rows.filter(row => row.name.startsWith('稳定卡片')).slice(0, 3)) {
+            const box = document.querySelector('.card[data-internal-id="' + asset.internal_id + '"] .check');
+            if (box) box.click();
+            else toggleSelection(asset.token);
+          }
+        """)
+        _wait(window, "$('batch-type') && !$('selection-tools').hidden && S.selected.size===3")
+        picked = json.loads(_js(window, "JSON.stringify(S.assets.filter(a=>S.selected.has(a.token)).map(a=>a.internal_id))"))
+        assert len(picked) == 3
+        assert created not in picked
+        assert all(name.startswith('稳定卡片') for name in json.loads(_js(window, "JSON.stringify(S.assets.filter(a=>S.selected.has(a.token)).map(a=>a.name))")))
+        _js(window, "$('batch-type').click()")
+        _wait(window, "$('batch-type-menu').matches(':popover-open')")
+        labels = _js(window, "[...$('batch-type-menu').querySelectorAll('[role=option] span:first-child')].map(node=>node.textContent).join('|')")
+        assert labels == '未设置类型|服装'
+        _js(window, "document.querySelector('#batch-type-menu [data-value=\"1\"]').click()")
+        _wait(window, "!$('batch-type-menu').matches(':popover-open')&&!S.busy&&S.assets.filter(a=>%s.includes(a.internal_id)).every(a=>a.type==='服装')" % json.dumps(picked))
+        typed = _sample(window)
+        assert typed['order'] == edited['order']
+        assert typed['scroll'] == before['scroll']
+        assert typed['current'] == middle
+        assert _js(window, 'S.selected.size') == 3
+        assert set(_js(window, "JSON.stringify(S.assets.filter(a=>a.type==='服装').map(a=>a.internal_id))") and json.loads(_js(window, "JSON.stringify(S.assets.filter(a=>a.type==='服装').map(a=>a.internal_id))"))) == set(picked)
+        for identity in identities:
+            pk = db.find_mod_by_internal_id(identity)
+            info = db.get_mod_display_info(pk)
+            assert info.type_id == (1 if identity in picked else None)
+            assert info.favorite is False
+            assert db._conn.execute('SELECT deploy_status FROM mods WHERE internal_id=?', (identity,)).fetchone()[0] == 'not_deployed'
+        assert db._conn.execute("SELECT tag_value FROM mod_tags WHERE mod_id=1000").fetchone()[0] == '保留标签'
+        assert db.get_mod_files(db.find_mod_by_internal_id(picked[0])).files == []
 
         _js(window, "$('search').value='新注册乙';filter()")
         filtered = _sample(window)
@@ -176,6 +222,7 @@ def test_registration_joins_the_open_library_without_reordering_it(tmp_path):
         assert created in switched['order']
         assert '新注册乙' in switched['names']
         assert switched['assets'] == COUNT + 2
+        assert set(json.loads(_js(window, "JSON.stringify(S.assets.filter(a=>a.type==='服装').map(a=>a.internal_id))"))) == set(picked)
     finally:
         window.bridge.shutdown()
         window.close()

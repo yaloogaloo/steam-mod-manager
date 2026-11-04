@@ -62,7 +62,7 @@ class WebLibraryWindow(QMainWindow):
         root = Path(__file__).parent / 'web'
         html = (root / 'index.html').read_text('utf-8')
         html = html.replace('/*STYLE*/', (root / 'style.css').read_text('utf-8'))
-        html = html.replace('/*SCRIPT*/', '\n'.join((root / name).read_text('utf-8') for name in ('app.js', 'organization.js', 'acquisition.js', 'deployment.js', 'snapshots.js', 'registration.js', 'workshop.js', 'offline_registration.js', 'game_configuration.js', 'mod_operations.js', 'app_settings.js', 'type_management.js', 'asset_management.js', 'advanced_editor.js', 'batch_management.js')))
+        html = html.replace('/*SCRIPT*/', '\n'.join((root / name).read_text('utf-8') for name in ('app.js', 'organization.js', 'acquisition.js', 'deployment.js', 'snapshots.js', 'registration.js', 'workshop.js', 'offline_registration.js', 'game_configuration.js', 'mod_operations.js', 'app_settings.js', 'type_management.js', 'asset_management.js', 'advanced_editor.js', 'batch_management.js', 'custom_features.js')))
         self.view.setHtml(html, QUrl('about:blank'))
 
     def closeEvent(self, event):

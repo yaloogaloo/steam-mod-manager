@@ -261,6 +261,10 @@ def _sync_sidecar(mod_id: int | str, managed: Path, db: DatabaseManager) -> None
 
 def _report_missing_for_entry(entry: ModFileEntry) -> bool:
     """Local index missing-file reports skip explicitly unselected DB rows."""
+    from services.importers.source_files import is_directory_content_unit
+
+    if is_directory_content_unit(entry):
+        return False
     sel = getattr(entry, "selected_for_deploy", None)
     if sel is False:
         return False

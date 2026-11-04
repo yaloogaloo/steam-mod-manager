@@ -17,6 +17,55 @@ import sys
 _scope = ContextVar('smm_business_resources', default=None)
 _guard_installed = False
 _decoder_grant = ContextVar('smm_archive_decoder', default=None)
+_tool_grant = ContextVar('smm_archive_tool_grant', default=None)
+
+# Windows reserves these names for the NUL device; no user file can shadow them.
+_NT_NULL_DEVICE_NAMES = frozenset({'nul', 'nul:'})
+
+
+def _is_nt_null_device(path) -> bool:
+    """True for the Windows NUL device name (``os.devnull``), not a real path.
+
+    ``open('nul')`` (CPython ``subprocess._get_devnull``, ``platform`` probes)
+    opens a device that discards data and has no directory identity, so there
+    is no business file access for the resource boundary to admit. Restricted to
+    the exact reserved device name; every other path keeps full validation.
+    """
+    if os.name != 'nt':
+        return False
+    try:
+        name = os.fsdecode(path)
+    except (TypeError, ValueError):
+        return False
+    return name.strip().casefold() in _NT_NULL_DEVICE_NAMES
+
+
+def _descriptor_is_not_a_file(fd) -> bool:
+    """True when *fd* is a pipe or character device, not an open file handle.
+
+    ``open(<fd>)`` re-wraps an ALREADY OPEN descriptor: no filesystem path is
+    opened. CPython builds its subprocess stdout/stderr pipes that way, which
+    made every ``subprocess.run(capture_output=True)`` look like an unadmitted
+    path access. The handle type comes from the OS, so a disk-file descriptor
+    still resolves to a path and keeps full validation.
+    """
+    if os.name != 'nt' or not isinstance(fd, int):
+        return False
+    try:
+        import ctypes
+        import msvcrt
+
+        get_file_type = ctypes.windll.kernel32.GetFileType
+        get_file_type.argtypes = [ctypes.c_void_p]
+        get_file_type.restype = ctypes.c_uint32
+        handle = msvcrt.get_osfhandle(fd)
+        if handle == -1:
+            return False
+        kind = get_file_type(ctypes.c_void_p(handle))
+    except Exception:  # noqa: BLE001
+        return False
+    # 2 = FILE_TYPE_PIPE, 3 = FILE_TYPE_CHAR
+    return kind in (2, 3)
 
 
 @contextmanager
@@ -41,6 +90,98 @@ def archive_decoder(command, source):
     token=_decoder_grant.set((str(Path(executable).resolve()),expected))
     try:yield
     finally:_decoder_grant.reset(token)
+
+
+@contextmanager
+def archive_tool_runner(command, source):
+    """Admit exactly one whole-archive extraction command line.
+
+    Full-archive extraction (RAR via UnRAR, 7z via the 7z CLI) must spawn the
+    archive tool the extractor itself resolved. The audit denies external
+    execution by default, so this grant names that single executable and that
+    exact argv for the duration of one call — the same shape as
+    :func:`archive_decoder`. Anything else (another program, another command
+    line, a program only claiming to be the tool) stays denied.
+    """
+    import subprocess
+    from services.importers.archive import (
+        find_7z_executable,
+        find_system_unrar_executable,
+        resolve_bundled_unrar_tool,
+    )
+
+    argv = [str(part) for part in command]
+    if not argv:
+        raise PermissionError('未获准入的归档工具')
+    try:
+        executable = str(Path(argv[0]).resolve())
+    except OSError as exc:
+        raise PermissionError('未获准入的归档工具') from exc
+    allowed: set[str] = set()
+    for raw in (
+        resolve_bundled_unrar_tool(),
+        find_system_unrar_executable(),
+        find_7z_executable(),
+    ):
+        if not raw:
+            continue
+        try:
+            allowed.add(str(Path(raw).resolve()))
+        except OSError:
+            continue
+    if executable not in allowed:
+        raise PermissionError('未获准入的归档工具')
+    scope = _scope.get()
+    if scope:
+        scope.resources.validate(str(source))
+    rendered = (
+        subprocess.list2cmdline(argv) if os.name == 'nt' else tuple(argv)
+    )
+    token = _tool_grant.set((executable, rendered, tuple(argv)))
+    try:
+        yield
+    finally:
+        _tool_grant.reset(token)
+
+
+def _popen_matches_tool_grant(args, grant) -> bool:
+    """True when one Popen event is exactly the granted extraction command.
+
+    Windows reports ``("subprocess.Popen", executable, command_line, cwd, env)``
+    with ``executable`` left as ``None`` unless the caller passed it, so the
+    rendered command line is the authoritative identity. POSIX reports the argv
+    list. Both shapes are compared against the granted command exactly.
+    """
+    if len(args) < 2:
+        return False
+    executable, rendered, argv_parts = grant
+    event_executable, event_args = args[0], args[1]
+    if isinstance(event_args, str):
+        passed = event_args
+    elif isinstance(event_args, (list, tuple)):
+        try:
+            parts = tuple(os.fsdecode(part) for part in event_args)
+        except TypeError:
+            return False
+        if parts != argv_parts:
+            return False
+        if os.name != "nt":
+            return rendered == parts
+        import subprocess
+
+        passed = subprocess.list2cmdline(list(parts))
+    else:
+        return False
+    if passed != rendered:
+        return False
+    if event_executable is None:
+        return True
+    if not isinstance(event_executable, (str, bytes, os.PathLike)):
+        return False
+    try:
+        return str(Path(event_executable).resolve()) == executable
+    except OSError:
+        return False
 
 
 def current_resources():
@@ -119,6 +260,10 @@ def _audit(event, args):
     if decoder and event=='subprocess.Popen' and isinstance(args[0],(str,bytes,os.PathLike)) and str(Path(args[0]).resolve())==decoder[0] and args[1]==decoder[1] and args[2] is None and args[3] is None:
         scope.network.append({'operation':'bounded-archive-decoder','event':event})
         return
+    tool=_tool_grant.get()
+    if tool and event=='subprocess.Popen' and _popen_matches_tool_grant(args, tool):
+        scope.network.append({'operation':'archive-extraction-tool','event':event})
+        return
     if event in ('socket.connect','subprocess.Popen'):
         admit=getattr(scope.resources,'allow_source_external',None)
         if admit and admit(event,args):
@@ -135,6 +280,11 @@ def _audit(event, args):
                 if kind(msvcrt.get_osfhandle(path))==3:return
             pipe=getattr(scope.resources,'allow_source_pipe',None)
             if pipe and pipe(path):return
+            # Pipes / character devices re-opened through an existing descriptor
+            # (CPython subprocess stdout-stderr pipes, NUL) open no filesystem
+            # path, so there is no business target to admit. Disk descriptors
+            # keep the resolution + validation below.
+            if _descriptor_is_not_a_file(path):return
             # CAS atomic publish wraps an already-open mkstemp descriptor. Resolve
             # its real OS target; never permit descriptors merely because they exist.
             try:
@@ -156,6 +306,10 @@ def _audit(event, args):
             except (OSError, ValueError) as exc:
                 scope.violations.append((event, str(args[0])))
                 raise PermissionError('无法确认文件描述符的隔离归属') from exc
+        elif _is_nt_null_device(path):
+            # The NUL device is not a path; it cannot read, write, or escape a
+            # business file, so it needs no admission.
+            return
         if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
             paths = (path,)
         elif isinstance(path, (str, bytes, os.PathLike)):

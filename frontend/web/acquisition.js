@@ -9,21 +9,25 @@ function showSpace(space) {
   $('collection-tools').hidden=space!=='library'||S.browse!=='collections';
   $('acquisition-space').hidden=space!=='acquire';
   $('deployment-space').hidden=space!=='deployment';
-  document.querySelector('h1').textContent=space==='deployment'?'部署工作台':space==='acquire'?'获取与同步':'资产库';
-  document.querySelector('.breadcrumb').innerHTML='工作台 <span>/</span> '+({acquire:'获取与同步',deployment:'部署工作台',library:'资产库'})[space];
-  document.querySelector('.eyebrow').textContent=({acquire:'MOD SOURCES',deployment:'DEPLOYMENT WORKBENCH',library:'YOUR MOD LIBRARY'})[space];
+  $('custom-space').hidden=space!=='custom';
+  const spaceTitle={acquire:'获取与同步',deployment:'部署工作台',library:'资产库',custom:'自定义功能'};
+  document.querySelector('h1').textContent=spaceTitle[space]||'资产库';
+  document.querySelector('.breadcrumb').innerHTML='工作台 <span>/</span> '+(spaceTitle[space]||'资产库');
+  document.querySelector('.eyebrow').textContent=({acquire:'MOD SOURCES',deployment:'DEPLOYMENT WORKBENCH',library:'YOUR MOD LIBRARY',custom:'CUSTOM TOOLS'})[space]||'YOUR MOD LIBRARY';
   $('library-add').hidden=space!=='library';
-  document.querySelector('.rail-note').textContent=({acquire:'从本地 Workshop 同步内容，或从已有资源登记 Mod。',deployment:'查看当前部署、调整顺序并比较成员快照。',library:'按游戏整理 Mod，查看资源与部署状态。'})[space];
+  document.querySelector('.rail-note').textContent=({acquire:'从本地 Workshop 同步内容，或从已有资源登记 Mod。',deployment:'查看当前部署、调整顺序并比较成员快照。',library:'按游戏整理 Mod，查看资源与部署状态。',custom:'把已注册的 Mod 文件夹归档为 7z，未变化的下次自动跳过。'})[space]||'';
   $('library-nav').classList.toggle('active',space==='library');
   $('deployment-nav').classList.toggle('active',space==='deployment');
   $('acquisition-nav').classList.toggle('active',space==='acquire');
+  $('custom-nav').classList.toggle('active',space==='custom');
   if(space==='acquire')refreshAcquisition();
   else if(space==='deployment')refreshDeployment();
+  else if(space==='custom'){$('summary').textContent='提供一些特殊的功能和指令，用于 Mod 管理的扩展操作。';if(typeof refreshArchive==='function')refreshArchive(true);}
   else $('summary').textContent=`${S.assets.length} 个 Mod · ${S.assets.filter(a=>a.deployed).length} 已部署`;
 }
 $('acquisition-nav').onclick=()=>showSpace('acquire');
 $('library-nav').onclick=()=>{showSpace('library');$('search').focus();};
-$('refresh').onclick=()=>load().then(()=>{if(S.space==='deployment')refreshDeployment();else if(S.space==='acquire')refreshAcquisition();});
+$('refresh').onclick=()=>load().then(()=>{if(S.space==='deployment')refreshDeployment();else if(S.space==='acquire')refreshAcquisition();else if(S.space==='custom'&&typeof refreshArchive==='function')refreshArchive(false);});
 async function refreshAcquisition() {
   const context={game:$('game').value,epoch:S.epoch};
   try {
@@ -51,6 +55,7 @@ setInterval(()=>{if(S.space==='acquire')refreshAcquisition();},350);
 async function submitAcquisition(action,args) {
   if(acquisitionSubmitting || S.readOnly)return;
   const context={game:$('game').value,snapshot:S.snapshot,epoch:S.epoch};
+  const previousIds=new Set(S.assets.map(a=>String(a.internal_id||'')));
   acquisitionSubmitting=true;
   $('acquisition-message').textContent='任务执行中，请等待。离开此页不会取消任务。';
   refreshAcquisition();
@@ -61,6 +66,7 @@ async function submitAcquisition(action,args) {
         if(!result.cancelled){if(typeof invalidateRegistration==='function')invalidateRegistration();$('import-source').value=result.source;localArchivePaths=result.sources||[result.source];}
         $('acquisition-message').textContent=result.cancelled?'已取消目录选择，未执行导入':'已选择目录';
       } else {
+        S.pinnedNewIds=registrationNewIds(previousIds,result);
         await refreshCommandView();
         $('acquisition-message').textContent=result.message;
       }

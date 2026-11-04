@@ -1,0 +1,25 @@
+---
+description: SMM UI 冻结与视觉防回归。修改 Web/Qt 界面时加载。禁止无限高度容器、遮挡已批准布局、仅凭元素存在宣称视觉 PASS。
+globs: frontend/web/**,frontend/*.py,ui/**,tests/test_web*.py,tests/test_*ui*.py,tests/test_custom_features_ui.py,tests/helpers/ui_layout_contract.py
+alwaysApply: false
+---
+
+# SMM UI 专项契约
+
+已批准布局见 `docs/contracts/SMM_PRODUCT_CONTRACT.md`。未获用户授权不得重设计、改流程、加无效入口。
+
+## 冻结的工作区
+
+- 资产库：左侧导航 + 主区宫格 + 右侧 Inspector。Scheme C 卡片与 Inspector 已冻结。
+- 自定义功能 / Mod 归档压缩：上方左右两栏（设置 | 压缩记录），下方执行日志。三块不得互相遮挡或被动态内容挤出视口。
+- 任何错误、日志、记录列表必须有固定容器高度（或 `minmax(0,1fr)` + 内部滚动），禁止随条数无限撑高页面，禁止长文本水平撑破。
+
+## 每次 UI 改动必须覆盖
+
+初始、空数据、正常使用、运行中、少量失败、大量失败（归档失败至少构想 0/1/17/100 条）、滚动与窗口尺寸变化、原页面其他入口仍可点。
+
+归档失败显示：失败数量、失败对象、具体原因可追溯；设置、记录表、日志仍可见可操作；页面仍符合左右两栏 + 下方日志。本规则不把当前异常 UI 自动改成正确实现——先按契约验收，再另开修复任务。
+
+## 验收方法
+
+复用 `tests/helpers/ui_layout_contract.py` 与现有 Qt WebEngine 测试。必须检查 DOM/控件边界、滚动容器、必要时截图。禁止只断言节点存在或文字可见就宣称视觉 PASS。容器高度 ≠ 内容正确。未做人工视觉确认标 `NOT VERIFIED` / `USER VISUAL REVIEW PENDING`。

@@ -32,6 +32,7 @@ _INNER_ONLY = frozenset(
 )
 _SIDECAR_SUFFIXES = IMAGE_SUFFIXES | {".mhtml", ".mht", ".html", ".htm", ".txt", ".md"}
 _MHTML_SUFFIXES = {".mhtml", ".mht"}
+_OFFLINE_PAGE_SUFFIXES = frozenset({".mhtml", ".mht", ".html", ".htm"})
 _COVER_NAME_HINTS = ("cover", "preview", "poster", "thumb", "thumbnail", "header")
 
 
@@ -164,6 +165,19 @@ def _pick_cover(images: list[Path]) -> Path | None:
         return (hint, depth, path.name.lower())
 
     return sorted(images, key=rank)[0]
+
+
+def discover_offline_pages(folder: str | Path, *, max_depth: int = 2) -> list[Path]:
+    """Shallow list of ``.html`` / ``.htm`` / ``.mhtml`` / ``.mht`` under *folder*."""
+    root = Path(folder).expanduser()
+    if not root.is_dir():
+        return []
+    pages = [
+        path
+        for path in _iter_files_shallow(root, max_depth=max_depth)
+        if path.suffix.lower() in _OFFLINE_PAGE_SUFFIXES
+    ]
+    return sorted(pages, key=lambda p: (len(p.parts), p.name.lower()))
 
 
 def extract_directory_sidecars(folder: str | Path) -> DirectorySidecars:

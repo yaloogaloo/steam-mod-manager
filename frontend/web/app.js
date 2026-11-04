@@ -9,6 +9,7 @@ const paths = {
   'move-bottom':'M4 20h16 M12 4v12 M6 10l6 6 6-6',
   settings: 'M9 3h6l1 3 3 1 2 5-2 5-3 1-1 3H9l-1-3-3-1-2-5 2-5 3-1z M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
   shield: 'M12 3l8 3v6c0 5-8 9-8 9s-8-4-8-9V6z M8 12l3 3 5-6',
+  archive: 'M4 4h16v6H4z M4 10h16v10H4z M9 13h6',
   search: 'M21 21l-5-5 M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
   game: 'M6 7h12l3 10-3 2-4-4h-4l-4 4-3-2z M6 10v4 M4 12h4 M16 11h1 M18 13h1',
   refresh: 'M20 7a9 9 0 1 0 1 7 M20 3v5h-5',
@@ -135,9 +136,6 @@ function options(id, values, label) {
   el.replaceChildren(new Option(label, ''), ...values.map(v => new Option(v, v)));
   if (values.includes(previous)) el.value = previous;
 }
-function browseSignature() {
-  return [$('game').value, S.browse, $('library-sort').value, $('search').value.trim().toLocaleLowerCase(), $('status').value, $('type').value, $('platform').value, $('collection').value].join('\u0000');
-}
 function orderCounts(rows) {
   const counts = new Map();
   for (const row of rows) if (row.internal_id) counts.set(row.internal_id, (counts.get(row.internal_id) || 0) + 1);
@@ -164,25 +162,75 @@ function restoreIdentityAnchor(anchor) {
   const top = (Math.floor(index / S.columns) + anchor.offset) * S.cell;
   if ($('viewport').scrollTop !== top) $('viewport').scrollTop = top;
 }
-// Existing cards keep their session order until the user changes sort, search, filter, or game.
-function orderRows(rows) {
-  const signature = browseSignature();
+// Full-library session order. Search and filters only project S.rows.
+// Explicit sort or a game change rebuilds this order from sort ranks.
+function sessionSignature() {
+  return [$('game').value, $('library-sort').value].join('\0');
+}
+function viewSignature() {
+  return [S.browse, $('search').value.trim().toLocaleLowerCase(), $('status').value, $('type').value, $('platform').value, $('collection').value].join('\0');
+}
+function registrationNewIds(previousIds, result) {
+  const pins = [];
+  const seen = new Set();
+  const take = id => {
+    const key = String(id || '');
+    if (!key || previousIds.has(key) || seen.has(key)) return;
+    seen.add(key);
+    pins.push(key);
+  };
+  if (result && Array.isArray(result.items)) {
+    for (const item of result.items) {
+      if (!item || item.state !== 'success') continue;
+      take(item.internal_id);
+    }
+  } else take(result && result.internal_id);
+  return pins;
+}
+function syncSessionOrder() {
+  const signature = sessionSignature();
   const rank = asset => Number(asset.sort_ranks?.[$('library-sort').value] ?? 0);
-  const counts = orderCounts(rows);
+  const counts = orderCounts(S.assets);
   const keyOf = asset => rowOrderKey(asset, counts);
-  const changed = signature !== S.browseSignature || !Array.isArray(S.rowOrder);
-  if (changed) rows.sort((a, b) => rank(a) - rank(b));
-  else {
-    const previous = new Map(S.rowOrder.map((key, index) => [key, index]));
-    const known = [], unknown = [];
-    for (const row of rows) (previous.has(keyOf(row)) ? known : unknown).push(row);
-    known.sort((a, b) => previous.get(keyOf(a)) - previous.get(keyOf(b)));
-    unknown.sort((a, b) => rank(a) - rank(b));
-    rows.splice(0, rows.length, ...known, ...unknown);
+  const byKey = new Map();
+  for (const asset of S.assets) {
+    const key = keyOf(asset);
+    if (!byKey.has(key)) byKey.set(key, asset);
   }
-  S.browseSignature = signature;
-  S.rowOrder = rows.map(keyOf);
-  return changed;
+  const rebuild = signature !== S.sessionSignature || !Array.isArray(S.sessionOrder);
+  if (rebuild) {
+    S.sessionOrder = [...byKey.values()].sort((a, b) => rank(a) - rank(b)).map(keyOf);
+  } else {
+    const seen = new Set();
+    const previous = [];
+    for (const key of S.sessionOrder) {
+      if (!byKey.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      previous.push(key);
+    }
+    const pinKeys = [];
+    for (const id of (Array.isArray(S.pinnedNewIds) ? S.pinnedNewIds : [])) {
+      const asset = S.assets.find(row => String(row.internal_id || '') === String(id));
+      if (!asset) continue;
+      const key = keyOf(asset);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pinKeys.push(key);
+    }
+    const unknown = [...byKey.values()].filter(asset => !seen.has(keyOf(asset)));
+    unknown.sort((a, b) => rank(a) - rank(b));
+    S.sessionOrder = [...pinKeys, ...previous, ...unknown.map(keyOf)];
+  }
+  S.pinnedNewIds = [];
+  S.sessionSignature = signature;
+  S.rowOrder = S.sessionOrder;
+  return rebuild;
+}
+function orderVisible(rows) {
+  const counts = orderCounts(S.assets);
+  const index = new Map((S.sessionOrder || []).map((key, position) => [key, position]));
+  rows.sort((a, b) => (index.get(rowOrderKey(a, counts)) ?? 1e15) - (index.get(rowOrderKey(b, counts)) ?? 1e15));
+  return rows;
 }
 async function reloadOpenDetails(libraryEpoch) {
   const asset = S.current;
@@ -203,12 +251,14 @@ async function reloadOpenDetails(libraryEpoch) {
 async function load() {
   if (typeof closeDeploymentInspector === 'function') closeDeploymentInspector(false);
   if($('inspector-type-menu').matches(':popover-open'))$('inspector-type-menu').hidePopover();
+  if($('batch-type-menu')?.matches(':popover-open'))$('batch-type-menu').hidePopover();
   closeFileTypeMenu(false);
   closeMoreMenu(false);
   syncGamePicker();
   const epoch = ++S.epoch;
   const previousCollection = $('collection').value;
   const previousAssets = S.assets;
+  const holdScroll = Array.isArray(S.pinnedNewIds) && S.pinnedNewIds.length > 0;
   const anchor = anchorByIdentity();
   const scrollTop = $('viewport').scrollTop;
   let userScrolled = false;
@@ -236,11 +286,11 @@ async function load() {
     $('all-count').textContent = S.assets.length;
     $('fav-count').textContent = S.assets.filter(a => a.favorite).length;
     $('collection-count').textContent = S.collections.length;
-    $('summary').textContent = `${S.assets.length.toLocaleString()} 个 Mod · ${S.assets.filter(a=>a.deployed).length.toLocaleString()} 已部署 · ${S.assets.filter(a=>a.favorite).length} 已收藏`;
+    if (S.space !== 'custom') $('summary').textContent = `${S.assets.length.toLocaleString()} 个 Mod · ${S.assets.filter(a=>a.deployed).length.toLocaleString()} 已部署 · ${S.assets.filter(a=>a.favorite).length} 已收藏`;
     $('game-caption').textContent = $('game').selectedOptions[0]?.text + ' · AppID ' + $('game').value;
     S.selectionIds = new Set(previousAssets.filter(asset => S.selected.has(asset.token)).map(asset => asset.internal_id));
     filter();
-    if (!userScrolled && $('viewport').scrollTop === scrollTop) restoreIdentityAnchor(anchor);
+    if (!holdScroll && !userScrolled && $('viewport').scrollTop === scrollTop) restoreIdentityAnchor(anchor);
     await reloadOpenDetails(epoch);
     if (epoch !== S.epoch) return false;
     if(bridge?.remember_session)bridge.remember_session($('game').value,S.space||'library');
@@ -265,7 +315,14 @@ async function load() {
 function filter() {
   const keptIds = S.selectionIds;
   S.selectionIds = null;
-  if (typeof renderCollectionMode === 'function' && renderCollectionMode()) return;
+  const rebuilt = syncSessionOrder();
+  const view = viewSignature();
+  const viewChanged = view !== S.viewSignature;
+  S.viewSignature = view;
+  if (typeof renderCollectionMode === 'function' && renderCollectionMode()) {
+    if (rebuilt) $('viewport').scrollTop = 0;
+    return;
+  }
   const query = $('search').value.trim().toLocaleLowerCase(),
     status = $('status').value,
     type = $('type').value,
@@ -276,7 +333,7 @@ function filter() {
   S.rows = S.assets.filter(a => (!query || (a.search_fields || [a.name,a.workspace_id]).some(value => value.toLocaleLowerCase().includes(query))) && (S.browse !== 'favorite' || a.favorite) && (!anyMembers || anyMembers.has(a.token)) && (!members || members.has(a.token)) && (!type || (type==='none'?a.type_id==null:String(a.type_id)===type)) && (!platform || a.platform === platform) && (status === 'all' || status === 'deployed' && a.deployed || status === 'undeployed' && a.deploy_state==='not_deployed' || status === 'error' && a.status || a.filter_keys?.includes(status)));
   $('library-filters').classList.toggle('active',!!platform);
   $('library-filters').title=platform?'来源：'+platform:'来源筛选';
-  const browseChanged = orderRows(S.rows);
+  orderVisible(S.rows);
   const visible = new Set(S.rows.map(a => a.token));
   if (keptIds) S.selected = new Set(S.rows.filter(a => keptIds.has(a.internal_id)).map(a => a.token));
   else S.selected = new Set([...S.selected].filter(t => visible.has(t)));
@@ -288,7 +345,7 @@ function filter() {
   $('results').textContent = `${S.rows.length.toLocaleString()} 个匹配`;
   $('results').hidden = S.rows.length === S.assets.length;
   $('empty').hidden = !!S.rows.length;
-  if (browseChanged) $('viewport').scrollTop = 0;
+  if (rebuilt || viewChanged) $('viewport').scrollTop = 0;
   selectionUI();
   reflow();
 }
@@ -296,7 +353,7 @@ function filter() {
 function selectionUI() {
   $('selection-tools').hidden = !S.selected.size;
   $('selected-count').textContent = `${S.selected.size} 项已勾选`;
-  $('batch-edit').disabled=S.readOnly||S.busy;
+  $('batch-edit').disabled=$('batch-type').disabled=S.readOnly||S.busy;
   if (typeof renderCollectionTools==='function' && S.browse==='collections') renderCollectionTools();
 }
 
@@ -505,6 +562,7 @@ function nexusCategory(file) {
 }
 
 function fileChoice(file, platform) {
+  if (platform === 'other') return null;
   if (platform === 'nexus') {
     return {kind:'category', value:nexusCategory(file), options:[['Main','Main'],['Optional','Opt'],['Miscellaneous','Misc'],['汉化','汉化'],['Other','Other']]};
   }
@@ -557,22 +615,27 @@ function inspectorFileMarkup(files, asset, disabled) {
     const label = fileRecordName(file);
     const id = String(file.id || '');
     const choice = fileChoice(file, platform);
-    const typeLabel = displayedTypeLabel(choice);
     const locked = disabled || !id ? 'disabled' : '';
     const note = fileNote(file);
     const editing = !!(S.fileNoteEdit && S.fileNoteEdit.id === id);
     const noteHtml = !editing && note ? `<p class="inspector-file-note" title="${escape(note)}">${escape(note)}</p>` : '';
     const editorHtml = editing ? `<div class="inspector-file-editor"><textarea data-file-note-input maxlength="10000" aria-label="${escape('文件说明 ' + label)}">${escape(S.fileNoteEdit.draft)}</textarea><div class="inspector-file-editor-actions"><button type="button" data-file-note-cancel>取消</button><button type="button" data-file-note-save>保存</button></div></div>` : '';
-    const tone = fileTypeTone(typeLabel);
-    const menuOptions = choice.extra ? [choice.extra, ...choice.options] : choice.options;
-    const currentValue = choice.extra ? choice.extra[0] : choice.value;
-    return `<article class="inspector-file"><div class="inspector-file-row" role="listitem" data-file-id="${escape(id)}" data-file-name="${escape(label)}"><input type="checkbox" data-file-select aria-label="${escape('部署选择 ' + label)}" ${fileSelected(file) ? 'checked' : ''} ${locked}><span class="inspector-file-name" title="${escape(label)}">${escape(label)}</span><button type="button" class="inspector-file-type" data-tone="${tone}" data-kind="${choice.kind}" data-value="${escape(currentValue)}" data-options="${escape(JSON.stringify(menuOptions))}" aria-haspopup="listbox" aria-expanded="false" aria-controls="file-type-menu" aria-label="${escape('文件类型 ' + label)}" ${locked}><span class="inspector-file-type-label">${escape(typeLabel)}</span><span class="inspector-file-caret" aria-hidden="true">${icon('chevron-down')}</span></button><button type="button" class="inspector-file-edit" data-file-note aria-label="${escape('编辑说明 ' + label)}" title="编辑说明" ${locked}>${icon('pencil')}</button></div>${noteHtml}${editorHtml}</article>`;
+    const typeButton = choice ? (() => {
+      const typeLabel = displayedTypeLabel(choice);
+      const tone = fileTypeTone(typeLabel);
+      const menuOptions = choice.extra ? [choice.extra, ...choice.options] : choice.options;
+      const currentValue = choice.extra ? choice.extra[0] : choice.value;
+      return `<button type="button" class="inspector-file-type" data-tone="${tone}" data-kind="${choice.kind}" data-value="${escape(currentValue)}" data-options="${escape(JSON.stringify(menuOptions))}" aria-haspopup="listbox" aria-expanded="false" aria-controls="file-type-menu" aria-label="${escape('文件类型 ' + label)}" ${locked}><span class="inspector-file-type-label">${escape(typeLabel)}</span><span class="inspector-file-caret" aria-hidden="true">${icon('chevron-down')}</span></button>`;
+    })() : '';
+    return `<article class="inspector-file"><div class="inspector-file-row${choice ? '' : ' no-file-type'}" role="listitem" data-file-id="${escape(id)}" data-file-name="${escape(label)}"><input type="checkbox" data-file-select aria-label="${escape('部署选择 ' + label)}" ${fileSelected(file) ? 'checked' : ''} ${locked}><span class="inspector-file-name" title="${escape(label)}">${escape(label)}</span>${typeButton}<button type="button" class="inspector-file-edit" data-file-note aria-label="${escape('编辑说明 ' + label)}" title="编辑说明" ${locked}>${icon('pencil')}</button></div>${noteHtml}${editorHtml}</article>`;
   }).join('');
   return `<p id="inspector-files-status" class="inspector-files-status" role="status"></p>${rows}`;
 }
 
 function inspectorReading(a, d, prefix, viewOnly) {
   const files = viewOnly ? [] : manageableModFiles(d);
+  // Unified entry: multi-file management only when N >= 2 content units.
+  // Source (Nexus/Other/GitHub) must not change this threshold.
   const multi = files.length > 1;
   const filesOpen = multi && S.inspectorPane === 'files' && S.inspectorPaneFor === a.internal_id;
   const title = filesOpen ? '文件管理' : '描述摘要';
@@ -864,6 +927,8 @@ document.addEventListener('pointerdown', event => {
   if (menu?.matches(':popover-open') && !menu.contains(event.target) && !event.target.closest?.('.inspector-file-type')) closeFileTypeMenu(false);
   const typeMenu = $('inspector-type-menu');
   if (typeMenu?.matches(':popover-open') && !typeMenu.contains(event.target) && !event.target.closest?.('#inspector-type-action')) closeInspectorTypeMenu(false);
+  const batchTypeMenu = $('batch-type-menu');
+  if (batchTypeMenu?.matches(':popover-open') && !batchTypeMenu.contains(event.target) && !event.target.closest?.('#batch-type')) closeBatchTypeMenu(false);
 }, true);
 document.addEventListener('keydown', event => {
   const fileMenu = $('file-type-menu');
@@ -883,14 +948,15 @@ document.addEventListener('keydown', event => {
     }
     return;
   }
-  const modTypeMenu = $('inspector-type-menu');
-  if (modTypeMenu?.matches(':popover-open')) {
+  const modTypeMenu = [$('batch-type-menu'), $('inspector-type-menu')].find(menu => menu?.matches(':popover-open'));
+  if (modTypeMenu) {
     const items = [...modTypeMenu.querySelectorAll('[role="option"]')];
     const index = items.indexOf(document.activeElement);
+    const closeTypeMenu = modTypeMenu.id === 'batch-type-menu' ? closeBatchTypeMenu : closeInspectorTypeMenu;
     if (event.key === 'Escape') {
-      event.preventDefault(); event.stopImmediatePropagation(); closeInspectorTypeMenu();
+      event.preventDefault(); event.stopImmediatePropagation(); closeTypeMenu();
     } else if (event.key === 'Tab') {
-      closeInspectorTypeMenu(false);
+      closeTypeMenu(false);
     } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
       event.preventDefault(); event.stopImmediatePropagation();
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : index + (event.key === 'ArrowDown' ? 1 : -1);
@@ -929,10 +995,11 @@ document.addEventListener('keydown', event => {
     focusMenuItem(menu, event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : index + (event.key === 'ArrowDown' ? 1 : -1));
   }
 }, true);
-window.addEventListener('resize', () => { closeMoreMenu(false); closeGameMenu(false); closeFileTypeMenu(false); });
+window.addEventListener('resize', () => { closeMoreMenu(false); closeGameMenu(false); closeFileTypeMenu(false); closeInspectorTypeMenu(false); if (typeof closeBatchTypeMenu === 'function') closeBatchTypeMenu(false); });
 
 function closeInspector() {
   if($('inspector-type-menu').matches(':popover-open'))$('inspector-type-menu').hidePopover();
+  if($('batch-type-menu')?.matches(':popover-open'))$('batch-type-menu').hidePopover();
   closeFileTypeMenu(false);
   closeMoreMenu(false);
   ++S.detailEpoch;
@@ -1178,7 +1245,7 @@ $('edit-form').onsubmit = async event => {
   $('edit-save').disabled = false;
   if (ok && editingAsset === target) $('editor').close();
 };
-function syncFavoriteControls(){for(const b of document.querySelectorAll('[data-favorite]'))b.disabled=S.readOnly||S.busy;if($('batch-edit'))$('batch-edit').disabled=S.readOnly||S.busy;}
+function syncFavoriteControls(){for(const b of document.querySelectorAll('[data-favorite]'))b.disabled=S.readOnly||S.busy;if($('batch-edit'))$('batch-edit').disabled=$('batch-type').disabled=S.readOnly||S.busy;}
 async function runCommand(action, values, target = {asset:S.current,snapshot:S.snapshot,game:$('game').value,epoch:S.epoch}) {
   if (S.readOnly || S.busy || !target.asset) return false;
   S.busy = true;
@@ -1189,7 +1256,7 @@ async function runCommand(action, values, target = {asset:S.current,snapshot:S.s
     if (result.internal_id !== target.asset.internal_id || result.game !== target.game) throw new Error('响应身份不匹配');
     if (target.epoch === S.epoch && target.game === $('game').value) {
       if (!await refreshCommandView()) return true;
-      $('results').hidden = false; $('results').textContent = ['deploy','redeploy','undeploy'].includes(action)?'操作成功':'保存成功';
+      $('results').hidden = false; $('results').textContent = result.message || (['deploy','redeploy','undeploy'].includes(action)?'操作成功':'保存成功');
     }
     return true;
   } catch (error) {

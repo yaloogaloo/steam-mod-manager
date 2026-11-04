@@ -1,0 +1,12 @@
+---
+description: "SMM 质量门禁指针。完整强制契约见 00-smm-core.mdc，避免两套互相冲突的 Always Apply 正文。"
+alwaysApply: true
+---
+
+# SMM 质量门禁（指针）
+
+每次任务遵循 `.cursor/rules/00-smm-core.mdc`。
+
+产品不变量：`docs/contracts/SMM_PRODUCT_CONTRACT.md`。领域细则：`docs/SMM_PRODUCT_CONTRACTS.md`、`docs/SMM_CHANGE_GATES.md`、`docs/SMM_REGRESSION_CASES.md`。触及封面/生命周期/成员资格时另遵 `AGENTS.md` 既有门禁。
+
+禁止：把 Cursor 自评当作用户生产验收；改生产 SQLite / `E:\mod` / 真实游戏或 Launcher；默认跑全量测试；关键不变量失败仍标 PASS。

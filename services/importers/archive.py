@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import platform
 import shutil
 import subprocess
 import sys
@@ -102,7 +101,10 @@ def _unrar_executable_usable(tool: Path) -> bool:
         size = int(tool.stat().st_size)
         if size < 50_000:
             return False
-        if platform.system() == "Windows":
+        # ``os.name`` avoids ``platform.system()``: on Windows that helper spawns
+        # ``cmd /c ver`` through subprocess, which the deploy resource audit
+        # denies as external execution (and would abort the extraction).
+        if os.name == "nt":
             with tool.open("rb") as fh:
                 if fh.read(2) != b"MZ":
                     return False
@@ -164,7 +166,9 @@ def cleanup_import_cache(path: str | Path | None = None) -> bool:
 
 def find_system_unrar_executable() -> str | None:
     """Return path to a system ``unrar`` / ``UnRAR`` binary on PATH, if any."""
-    is_windows = platform.system() == "Windows"
+    # ``os.name`` (not ``platform.system()``): the latter spawns ``cmd /c ver``
+    # on Windows, which the deploy resource audit denies as external execution.
+    is_windows = os.name == "nt"
     names = (
         "UnRAR.exe",
         "unrar.exe",
@@ -321,7 +325,9 @@ def resolve_bundled_unrar_tool() -> Path | None:
     Looks under ``bin/tools`` and ``bin`` for each runtime base path.
     Windows prefers ``UnRAR.exe`` / ``unrar.exe``; Unix uses ``unrar``.
     """
-    is_windows = platform.system() == "Windows"
+    # ``os.name`` (not ``platform.system()``): the latter spawns ``cmd /c ver``
+    # on Windows, which the deploy resource audit denies as external execution.
+    is_windows = os.name == "nt"
     names = (
         ("UnRAR.exe", "unrar.exe")
         if is_windows
@@ -621,6 +627,8 @@ def _extract_zip(src: Path, dest: Path, *, max_output_bytes: int | None = None,
 
 
 def _extract_with_7z(seven: str, src: Path, dest: Path) -> None:
+    from services.business_resources import archive_tool_runner
+
     cmd = [seven, "x", str(src), f"-o{dest}", "-y"]
     _log_extract_event(
         archive_path=src,
@@ -631,13 +639,14 @@ def _extract_with_7z(seven: str, src: Path, dest: Path) -> None:
         seven_command=" ".join(cmd),
     )
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=600,
-            check=False,
-        )
+        with archive_tool_runner(cmd, src):
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=600,
+                check=False,
+            )
     except (OSError, subprocess.TimeoutExpired) as exc:
         _log_extract_event(
             archive_path=src,
@@ -754,16 +763,19 @@ def _extract_rar_with_unrar_subprocess(
     timeout: int = 600,
 ) -> None:
     """Run UnRAR with a hard timeout — avoids rarfile blocking indefinitely."""
+    from services.business_resources import archive_tool_runner
+
     dest.mkdir(parents=True, exist_ok=True)
     cmd = [str(tool), "x", "-o+", "-inul", str(src), str(dest) + os.sep]
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        with archive_tool_runner(cmd, src):
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"RAR 部署失败: 解压超时（>{timeout}s）") from exc
     except OSError as exc:

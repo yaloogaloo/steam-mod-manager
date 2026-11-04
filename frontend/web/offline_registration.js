@@ -31,8 +31,8 @@ $('offline-list').onchange=event=>{const confirmation=event.target.dataset.offli
 $('offline-prev').onclick=()=>{NB.page--;renderOffline();};$('offline-next').onclick=()=>{NB.page++;renderOffline();};
 $('offline-submit').onclick=async()=>{
  if(NB.busy||registrationBusy||!NB.data||!NB.selected.size)return;
- const context={...registrationContext};NB.busy=true;registrationBusy=true;renderOffline();$('offline-status').textContent='正在按原生批量流程注册并归档网页资源；不下载或部署 Mod。';
- try{const result=await rpc('offline-register',{...context,preview:NB.data.preview,ids:[...NB.selected],confirmed_ids:[...NB.confirmed].filter(id=>NB.selected.has(id))},true);NB.result=result;NB.page=0;if(context.game===$('game').value&&context.epoch===S.epoch){$('offline-status').textContent=result.message;await load();registrationContext={game:context.game,snapshot:S.snapshot,epoch:S.epoch};}}
+ const context={...registrationContext};const previousIds=new Set(S.assets.map(a=>String(a.internal_id||'')));NB.busy=true;registrationBusy=true;renderOffline();$('offline-status').textContent='正在按原生批量流程注册并归档网页资源；不下载或部署 Mod。';
+ try{const result=await rpc('offline-register',{...context,preview:NB.data.preview,ids:[...NB.selected],confirmed_ids:[...NB.confirmed].filter(id=>NB.selected.has(id))},true);NB.result=result;NB.page=0;if(context.game===$('game').value&&context.epoch===S.epoch){$('offline-status').textContent=result.message;S.pinnedNewIds=registrationNewIds(previousIds,result);await load();registrationContext={game:context.game,snapshot:S.snapshot,epoch:S.epoch};}}
  catch(error){$('offline-status').textContent='注册失败：'+error.message;}
  finally{NB.busy=false;registrationBusy=false;renderOffline();await refreshAcquisition();}
 };

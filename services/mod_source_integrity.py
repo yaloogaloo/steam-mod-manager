@@ -563,9 +563,11 @@ def validate_source(
     resolved = resolve_deploy_source(mod_id, managed_path=root, db=database)
     result.resolved = resolved
 
+    from services.importers.source_files import is_directory_content_unit
+
     bundle = database.get_mod_files(mod_id)
     for entry in bundle.files:
-        if not is_entry_selected_for_deploy(entry):
+        if is_directory_content_unit(entry) or not is_entry_selected_for_deploy(entry):
             continue
         path = _resolve_entry_path(root, entry)
         rel = str(entry.path or entry.filename or "").strip()

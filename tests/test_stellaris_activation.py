@@ -946,10 +946,9 @@ def test_stellaris_fresh_deploy_without_descriptor_is_in_both_views(
     assert pk not in _filtered_mod_ids(view)
 
     result = ModDeployer(library_root=library, db=db).deploy_mod(_tok(db, pk))
-    # Canonical membership survives, but missing projection is a partial failure.
     assert result.get('success') is False, result
-    assert result['error_code']=='projection_failed'
-    assert result['projection_unresolved']==[_tok(db,pk)]
+    assert result['error_code']=='identity_unresolved'
+    assert _deploy_status_of(db, pk)==DEPLOY_STATUS_NOT_DEPLOYED
     assert not (user_dir / 'mod' / 'ugc_8699.mod').exists()
 
     view.refresh()
@@ -957,7 +956,7 @@ def test_stellaris_fresh_deploy_without_descriptor_is_in_both_views(
     view._set_library_status_filter(FILTER_DEPLOYED)
     QApplication.processEvents()
     deployed = _filtered_mod_ids(view)
-    assert deployed == [pk]
+    assert deployed == []
 
     view.btn_wh3_sort_mode.click()
     QApplication.processEvents()
@@ -972,9 +971,9 @@ def test_stellaris_fresh_deploy_without_descriptor_is_in_both_views(
     assert missing == []
     assert extra == []
     assert sorting_ids == deployed
-    assert _tok(db, pk) in load_saved_order()
+    assert _tok(db, pk) not in load_saved_order()
     report = sync_stellaris_launcher(db, user_dir=user_dir)
-    assert _tok(db, pk) in report.unresolved
+    assert _tok(db, pk) not in report.unresolved
     assert not (user_dir / 'mod' / 'ugc_8699.mod').exists()
     view.deleteLater()
     QApplication.processEvents()
@@ -1264,6 +1263,319 @@ def test_existing_descriptor_with_missing_target_is_partial_failure(tmp_path,db)
     ref=next(ref for ref in list_installed_stellaris_mods(db) if ref.token==_tok(db,pk))
     assert map_to_launcher_id(ref,user_dir=user_dir).reason=='missing_descriptor_target'
     result=ModDeployer(library_root=library,db=db).deploy_mod(_tok(db,pk))
-    assert result['success'] is False and result['error_code']=='projection_failed'
-    assert _deploy_status_of(db,pk)==DEPLOY_STATUS_DEPLOYED
+    assert result['success'] is False and result['error_code']=='identity_unresolved'
+    assert _deploy_status_of(db,pk)==DEPLOY_STATUS_NOT_DEPLOYED
     assert descriptor.read_text()=='name="Broken"\npath="missing-payload"\n'
+
+
+def _bridge_action(deployer, library: Path, internal_id: str, action: str) -> dict:
+    from PySide6.QtWidgets import QApplication
+    from ui.deploy_thread import DeployWorker
+
+    QApplication.instance() or QApplication([])
+    captured: list[dict] = []
+    worker = DeployWorker(internal_id, library, action=action, deployer=deployer)
+    worker.deploy_finished.connect(captured.append)
+    worker.deploy_failed.connect(captured.append)
+    worker.run()
+    assert len(captured) == 1
+    return captured[0]
+
+
+def _playset_enabled(user_dir: Path, playset_id: str) -> dict[str, int]:
+    con = sqlite3.connect(user_dir / "launcher-v2.sqlite")
+    try:
+        rows = con.execute(
+            """
+            SELECT m.gameRegistryId, pm.enabled
+            FROM playsets_mods pm
+            JOIN mods m ON m.id = pm.modId
+            WHERE pm.playsetId = ?
+            """,
+            (playset_id,),
+        ).fetchall()
+    finally:
+        con.close()
+    return {str(registry): int(enabled) for registry, enabled in rows}
+
+
+def _seed_active_gap(
+    db: DatabaseManager,
+    tmp_path: Path,
+    *,
+    count: int,
+    missing: set[int],
+) -> tuple[Path, Path, list[tuple[str, str]]]:
+    """Deploy ``count`` Mods. ``missing`` indexes have no active Playset row."""
+    user_dir, _workshop = _configure_stellaris(db, tmp_path)
+    library = tmp_path / "mod"
+    seeded: list[tuple[str, str]] = []
+    for index in range(count):
+        workshop_id = str(760000 + index)
+        pk = _seed_stellaris_mod(
+            library, db, folder=f"Gap{index:02d}", workshop_id=workshop_id, deployed=True,
+        )
+        _write_ugc_descriptor(user_dir, workshop_id, name=f"Gap{index:02d}")
+        seeded.append((pk, workshop_id))
+    con = sqlite3.connect(user_dir / "launcher-v2.sqlite")
+    try:
+        con.execute(
+            """
+            INSERT INTO playsets(id, name, isActive, loadOrder, createdOn, isRemoved)
+            VALUES ('playset-initial', 'Initial playset', 0, NULL, 2, 0)
+            """
+        )
+        for index, (_pk, workshop_id) in enumerate(seeded):
+            mod_id = f"mod-{workshop_id}"
+            if index not in missing:
+                con.execute(
+                    "UPDATE playsets_mods SET enabled=1, position=? WHERE playsetId='playset-active' AND modId=?",
+                    (index, mod_id),
+                )
+            else:
+                con.execute(
+                    "DELETE FROM playsets_mods WHERE playsetId='playset-active' AND modId=?",
+                    (mod_id,),
+                )
+            con.execute(
+                "INSERT INTO playsets_mods(playsetId, modId, enabled, position) VALUES ('playset-initial', ?, 1, ?)",
+                (mod_id, index),
+            )
+        con.commit()
+    finally:
+        con.close()
+    return user_dir, library, seeded
+
+
+def test_undeploy_of_already_missing_member_does_not_fail_on_other_gap(tmp_path, db):
+    user_dir, library, seeded = _seed_active_gap(db, tmp_path, count=20, missing={18, 19})
+    removed_pk, removed_id = seeded[18]
+    kept_id = seeded[19][1]
+    inactive_before = _playset_enabled(user_dir, "playset-initial")
+    result = _bridge_action(
+        ModDeployer(library_root=library, db=db), library, _tok(db, removed_pk), "undeploy",
+    )
+    assert result["success"] is True, result
+    assert result["status"] == "SUCCESS"
+    warning = " ".join(result.get("warnings") or [])
+    assert workshop_launcher_id(kept_id) in warning
+    assert workshop_launcher_id(removed_id) not in warning
+    assert "WARNING" in warning
+    assert _deploy_status_of(db, removed_pk) == DEPLOY_STATUS_NOT_DEPLOYED
+    active = _playset_enabled(user_dir, "playset-active")
+    assert workshop_launcher_id(removed_id) not in active
+    assert workshop_launcher_id(kept_id) not in active
+    assert all(active[workshop_launcher_id(workshop_id)] == 1 for _pk, workshop_id in seeded[:18])
+    payload = json.loads((user_dir / "dlc_load.json").read_text(encoding="utf-8"))
+    assert workshop_launcher_id(removed_id) not in payload["enabled_mods"]
+    assert workshop_launcher_id(kept_id) in payload["enabled_mods"]
+    assert _playset_enabled(user_dir, "playset-initial") == inactive_before
+
+
+def test_undeploy_enabled_member_warns_about_preexisting_gap(tmp_path, db):
+    user_dir, library, seeded = _seed_active_gap(db, tmp_path, count=3, missing={1})
+    target_pk, target_id = seeded[0]
+    missing_id = seeded[1][1]
+    kept_id = seeded[2][1]
+    inactive_before = _playset_enabled(user_dir, "playset-initial")
+    result = _bridge_action(
+        ModDeployer(library_root=library, db=db), library, _tok(db, target_pk), "undeploy",
+    )
+    assert result["success"] is True, result
+    warning = " ".join(result.get("warnings") or [])
+    assert workshop_launcher_id(missing_id) in warning
+    assert workshop_launcher_id(target_id) not in warning
+    assert _deploy_status_of(db, target_pk) == DEPLOY_STATUS_NOT_DEPLOYED
+    active = _playset_enabled(user_dir, "playset-active")
+    assert workshop_launcher_id(target_id) not in active or active[workshop_launcher_id(target_id)] == 0
+    assert active[workshop_launcher_id(kept_id)] == 1
+    enabled = json.loads((user_dir / "dlc_load.json").read_text(encoding="utf-8"))["enabled_mods"]
+    assert workshop_launcher_id(target_id) not in enabled
+    assert workshop_launcher_id(missing_id) in enabled
+    assert _playset_enabled(user_dir, "playset-initial") == inactive_before
+
+
+def test_undeploy_stays_failed_when_target_remains_enabled(tmp_path, db, monkeypatch):
+    user_dir, library, seeded = _seed_active_gap(db, tmp_path, count=2, missing=set())
+    target_pk, target_id = seeded[0]
+
+    def _leave_enabled(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("services.paradox_activation.disable_active_member_only", _leave_enabled)
+    result = _bridge_action(
+        ModDeployer(library_root=library, db=db), library, _tok(db, target_pk), "undeploy",
+    )
+    assert result["success"] is False
+    assert result["status"] == "FAILED"
+    assert "目标 Mod 仍在当前 Playset 中启用" in result["error"]
+    assert _deploy_status_of(db, target_pk) == DEPLOY_STATUS_DEPLOYED
+    assert _playset_enabled(user_dir, "playset-active")[workshop_launcher_id(target_id)] == 1
+    enabled = json.loads((user_dir / "dlc_load.json").read_text(encoding="utf-8"))["enabled_mods"]
+    assert workshop_launcher_id(target_id) not in enabled
+
+
+def test_undeploy_stays_failed_when_sync_creates_a_new_gap(tmp_path, db, monkeypatch):
+    user_dir, library, seeded = _seed_active_gap(db, tmp_path, count=3, missing=set())
+    target_pk, target_id = seeded[0]
+    damaged_id = seeded[1][1]
+    original = __import__(
+        "services.paradox_activation", fromlist=["disable_active_member_only"]
+    ).disable_active_member_only
+
+    def _damage(path, *, playset_id, launcher_id):
+        original(path, playset_id=playset_id, launcher_id=launcher_id)
+        con = sqlite3.connect(path)
+        try:
+            con.execute(
+                "UPDATE playsets_mods SET enabled=0 WHERE playsetId=? AND modId=?",
+                (playset_id, f"mod-{damaged_id}"),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    monkeypatch.setattr("services.paradox_activation.disable_active_member_only", _damage)
+    result = _bridge_action(
+        ModDeployer(library_root=library, db=db), library, _tok(db, target_pk), "undeploy",
+    )
+    assert result["success"] is False, result
+    assert workshop_launcher_id(damaged_id) in result["error"]
+    assert "本次操作造成新的 Playset 缺失" in result["error"]
+    assert _deploy_status_of(db, target_pk) == DEPLOY_STATUS_DEPLOYED
+    active = _playset_enabled(user_dir, "playset-active")
+    assert active[workshop_launcher_id(target_id)] == 1
+    assert active[workshop_launcher_id(damaged_id)] == 1
+    payload = json.loads((user_dir / "dlc_load.json").read_text(encoding="utf-8"))
+    assert workshop_launcher_id(target_id) not in payload["enabled_mods"]
+    assert workshop_launcher_id(damaged_id) not in payload["enabled_mods"]
+    assert payload["disabled_dlcs"] == ["fake_dlc"]
+
+
+def test_consistent_playset_undeploy_has_no_preexisting_warning(tmp_path, db):
+    user_dir, library, seeded = _seed_active_gap(db, tmp_path, count=3, missing=set())
+    target_pk, target_id = seeded[1]
+    inactive_before = _playset_enabled(user_dir, "playset-initial")
+    result = _bridge_action(
+        ModDeployer(library_root=library, db=db), library, _tok(db, target_pk), "undeploy",
+    )
+    assert result["success"] is True, result
+    assert not result.get("warnings")
+    assert _deploy_status_of(db, target_pk) == DEPLOY_STATUS_NOT_DEPLOYED
+    active = _playset_enabled(user_dir, "playset-active")
+    assert active[workshop_launcher_id(target_id)] == 0
+    assert active[workshop_launcher_id(seeded[0][1])] == 1
+    assert active[workshop_launcher_id(seeded[2][1])] == 1
+    enabled = json.loads((user_dir / "dlc_load.json").read_text(encoding="utf-8"))["enabled_mods"]
+    assert workshop_launcher_id(target_id) not in enabled
+    assert _playset_enabled(user_dir, "playset-initial") == inactive_before
+    assert inactive_before[workshop_launcher_id(target_id)] == 1
+
+
+def _playset_rows(user_dir: Path, playset_id: str) -> dict[str, tuple[int, int | None]]:
+    con = sqlite3.connect(user_dir / "launcher-v2.sqlite")
+    try:
+        rows = con.execute(
+            """
+            SELECT m.gameRegistryId, pm.enabled, pm.position
+            FROM playsets_mods pm
+            JOIN mods m ON m.id = pm.modId
+            WHERE pm.playsetId = ?
+            """,
+            (playset_id,),
+        ).fetchall()
+    finally:
+        con.close()
+    return {
+        str(registry): (int(enabled), None if position is None else int(position))
+        for registry, enabled, position in rows
+    }
+
+
+def test_undeploy_and_redeploy_leave_non_target_playset_rows_unchanged(tmp_path, db):
+    user_dir, library, seeded = _seed_active_gap(db, tmp_path, count=4, missing=set())
+    a_pk, a_id = seeded[0]
+    b_pk, b_id = seeded[1]
+    c_pk, c_id = seeded[2]
+    d_pk, d_id = seeded[3]
+    a_launcher = workshop_launcher_id(a_id)
+    b_launcher = workshop_launcher_id(b_id)
+    c_launcher = workshop_launcher_id(c_id)
+    d_launcher = workshop_launcher_id(d_id)
+    con = sqlite3.connect(user_dir / "launcher-v2.sqlite")
+    try:
+        con.execute(
+            "UPDATE playsets_mods SET enabled=0 WHERE playsetId='playset-active' AND modId=?",
+            (f"mod-{b_id}",),
+        )
+        con.execute(
+            "DELETE FROM playsets_mods WHERE playsetId='playset-active' AND modId=?",
+            (f"mod-{d_id}",),
+        )
+        con.commit()
+    finally:
+        con.close()
+    payload = json.loads((user_dir / "dlc_load.json").read_text(encoding="utf-8"))
+    payload["enabled_mods"] = [a_launcher, b_launcher, c_launcher, d_launcher, "dlc/unrelated_story"]
+    (user_dir / "dlc_load.json").write_text(json.dumps(payload), encoding="utf-8")
+    active_before = _playset_rows(user_dir, "playset-active")
+    inactive_before = _playset_rows(user_dir, "playset-initial")
+    deployer = ModDeployer(library_root=library, db=db)
+
+    withdrawn = _bridge_action(deployer, library, _tok(db, c_pk), "undeploy")
+    assert withdrawn["success"] is True, withdrawn
+    warning = " ".join(withdrawn.get("warnings") or [])
+    assert d_launcher in warning and "WARNING" in warning
+    assert c_launcher not in warning
+    assert _deploy_status_of(db, c_pk) == DEPLOY_STATUS_NOT_DEPLOYED
+    assert _deploy_status_of(db, a_pk) == DEPLOY_STATUS_DEPLOYED
+    assert _deploy_status_of(db, b_pk) == DEPLOY_STATUS_DEPLOYED
+    assert _deploy_status_of(db, d_pk) == DEPLOY_STATUS_DEPLOYED
+    active = _playset_rows(user_dir, "playset-active")
+    assert active[a_launcher] == active_before[a_launcher] == (1, active_before[a_launcher][1])
+    assert active[b_launcher] == active_before[b_launcher] == (0, active_before[b_launcher][1])
+    assert active[c_launcher][0] == 0
+    assert d_launcher not in active
+    enabled = json.loads((user_dir / "dlc_load.json").read_text(encoding="utf-8"))["enabled_mods"]
+    assert c_launcher not in enabled
+    assert a_launcher in enabled and b_launcher in enabled and d_launcher in enabled
+    assert "dlc/unrelated_story" in enabled
+    assert _playset_rows(user_dir, "playset-initial") == inactive_before
+
+    restored = _bridge_action(deployer, library, _tok(db, c_pk), "deploy")
+    assert restored["success"] is True, restored
+    restored_warning = " ".join(restored.get("warnings") or [])
+    assert d_launcher in restored_warning
+    assert _deploy_status_of(db, c_pk) == DEPLOY_STATUS_DEPLOYED
+    assert _deploy_status_of(db, b_pk) == DEPLOY_STATUS_DEPLOYED
+    assert _deploy_status_of(db, d_pk) == DEPLOY_STATUS_DEPLOYED
+    active = _playset_rows(user_dir, "playset-active")
+    assert active[a_launcher] == active_before[a_launcher]
+    assert active[b_launcher] == active_before[b_launcher]
+    assert active[c_launcher][0] == 1
+    assert d_launcher not in active
+    enabled = json.loads((user_dir / "dlc_load.json").read_text(encoding="utf-8"))["enabled_mods"]
+    assert c_launcher in enabled and a_launcher in enabled
+    assert b_launcher in enabled and d_launcher in enabled
+    assert "dlc/unrelated_story" in enabled
+    assert _playset_rows(user_dir, "playset-initial") == inactive_before
+
+
+def test_deploy_succeeds_with_warning_when_another_member_is_already_missing(tmp_path, db):
+    user_dir, library, seeded = _seed_active_gap(db, tmp_path, count=1, missing={0})
+    new_id = "760099"
+    new_pk = _seed_stellaris_mod(library, db, folder="NewMod", workshop_id=new_id, deployed=False)
+    _write_ugc_descriptor(user_dir, new_id, name="NewMod")
+    result = _bridge_action(
+        ModDeployer(library_root=library, db=db), library, _tok(db, new_pk), "deploy",
+    )
+    assert result["success"] is True, result
+    warning = " ".join(result.get("warnings") or [])
+    assert workshop_launcher_id(seeded[0][1]) in warning
+    assert "WARNING" in warning
+    assert _deploy_status_of(db, new_pk) == DEPLOY_STATUS_DEPLOYED
+    assert _deploy_status_of(db, seeded[0][0]) == DEPLOY_STATUS_DEPLOYED
+    active = _playset_enabled(user_dir, "playset-active")
+    assert active[workshop_launcher_id(new_id)] == 1
+    assert workshop_launcher_id(seeded[0][1]) not in active
+    assert _playset_enabled(user_dir, "playset-initial")[workshop_launcher_id(seeded[0][1])] == 1

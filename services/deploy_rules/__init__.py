@@ -6,6 +6,11 @@ from core.mod_platform import CIVILIZATION_VI_APP_IDS
 from services.deploy_rules.anno import ANNO_1800_APP_ID, Anno1800Strategy
 from services.deploy_rules.base import DeployContext, DeployStrategy, StrategyResult
 from services.deploy_rules.custom import DEPLOY_TYPE_CUSTOM_PATH, CustomPathStrategy
+from services.deploy_rules.cyberpunk_2077 import (
+    CYBERPUNK_2077_APP_ID,
+    DEPLOY_TYPE_CYBERPUNK_2077,
+    Cyberpunk2077Strategy,
+)
 from services.deploy_rules.generic import (
     FolderCopyStrategy,
     contains_han_characters,
@@ -95,6 +100,7 @@ _STRATEGIES: dict[str, DeployStrategy] = {
     DEPLOY_TYPE_PARADOX_LAUNCHER: _PARADOX_LAUNCHER_STRATEGY,
     DEPLOY_TYPE_STELLARIS: _PARADOX_LAUNCHER_STRATEGY,
     DEPLOY_TYPE_CUSTOM_PATH: CustomPathStrategy(),
+    DEPLOY_TYPE_CYBERPUNK_2077: Cyberpunk2077Strategy(),
 }
 
 
@@ -122,6 +128,10 @@ def resolve_deploy_type(app_id: int | str, deploy_type: str | None) -> str:
     alias): never copy Workshop content.
     Stellar Blade (3489700, capability ``stellar_blade_layout``) maps content
     onto the configured mod directory and verified game-root targets.
+    Cyberpunk 2077 (1091500, capability ``cyberpunk_2077_layout``) maps plain
+    ``.archive`` payload onto the configured mod directory and explicit
+    ``archive/pc/mod`` / ``r6`` / ``bin`` / ``red4ext`` / ``engine`` /
+    ``mods`` structures onto the verified game root.
     Other games keep configured type.
     """
     try:
@@ -139,6 +149,7 @@ def resolve_deploy_type(app_id: int | str, deploy_type: str | None) -> str:
     if aid == DUCKOV_APP_ID:
         return DEPLOY_TYPE_DUCKOV
     from services.deploy_rules.game_capabilities import (
+        CAPABILITY_CYBERPUNK_2077_LAYOUT,
         CAPABILITY_KCD2_MOD_MANIFEST_ROOT,
         CAPABILITY_STELLAR_BLADE_LAYOUT,
         supports_game_capability,
@@ -148,6 +159,8 @@ def resolve_deploy_type(app_id: int | str, deploy_type: str | None) -> str:
         return DEPLOY_TYPE_KCD2
     if supports_game_capability(aid, CAPABILITY_STELLAR_BLADE_LAYOUT):
         return DEPLOY_TYPE_STELLAR_BLADE
+    if supports_game_capability(aid, CAPABILITY_CYBERPUNK_2077_LAYOUT):
+        return DEPLOY_TYPE_CYBERPUNK_2077
     if aid == CIVILIZATION_VI_APP_ID:
         return DEPLOY_TYPE_FOLDER_COPY
     if aid == WARHAMMER3_APP_ID:
@@ -227,6 +240,9 @@ __all__ = [
     "DEPLOY_TYPE_STELLARIS",
     "DEPLOY_TYPE_WARHAMMER3",
     "DEPLOY_TYPE_STELLAR_BLADE",
+    "DEPLOY_TYPE_CYBERPUNK_2077",
+    "CYBERPUNK_2077_APP_ID",
+    "Cyberpunk2077Strategy",
     "STELLAR_BLADE_APP_ID",
     "DUCKOV_APP_ID",
     "STELLARIS_APP_ID",

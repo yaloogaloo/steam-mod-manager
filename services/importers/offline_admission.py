@@ -43,6 +43,45 @@ def page_candidates(resources,source):
         return parse_nexus_offline_html(index)
 
 
+def resolve_directory_nexus_identity(resources, folder):
+    """Fill missing Nexus identity from offline pages already inside a Mod directory.
+
+    Reuses :func:`page_candidates` / MHTML extraction. Returns ``None`` when no
+    usable Nexus identity is found. Raises when multiple pages disagree.
+    """
+    from services.importers.directory_batch import discover_offline_pages
+    from services.importers.nexus_registration_identity import nexus_identity
+
+    root=resources.validate(folder)
+    if not root.is_dir():
+        return None
+    found=[]
+    for path in discover_offline_pages(root):
+        resources.validate(path)
+        try:
+            candidates=page_candidates(resources,path)
+        except Exception:
+            continue
+        url=str(getattr(candidates,'source_url','') or '').strip()
+        ext=str(getattr(candidates,'external_id','') or '').strip()
+        if not url or not ext:
+            continue
+        try:
+            key=nexus_identity(url)
+        except ValueError:
+            continue
+        if key[1]!=ext:
+            continue
+        found.append({'path':path,'url':f'https://www.nexusmods.com/{key[0]}/mods/{key[1]}' if key[0] else f'https://www.nexusmods.com/mods/{key[1]}',
+                      'external_id':key[1],'title':str(getattr(candidates,'title','') or '').strip(),'key':key})
+    if not found:
+        return None
+    unique={item['key'] for item in found}
+    if len(unique)>1:
+        raise ValueError('资源目录中发现多个冲突的 Nexus 身份，请手动指定来源链接或附加唯一的离线网页')
+    return found[0]
+
+
 def inspect_page(resources,value,game,*,source_url=''):
     source,companion,digest=input_files(resources,value)
     from services.offline.nexus_html_parser import parse_nexus_offline_html

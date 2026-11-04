@@ -74,6 +74,11 @@ def validate_import(bridge, args, *, preview=False):
     if platform=='nexus' and not batch:
         from services.importers.nexus_registration_identity import check_game,require_confirmation
         url=page['url'] if args.get('offline_html_path') else identity.source_url
+        # Explicit URL / attached page win; directory offline pages only fill gaps.
+        if not url and not args.get('offline_html_path') and source.is_dir():
+            from services.importers.offline_admission import resolve_directory_nexus_identity
+            discovered=resolve_directory_nexus_identity(resources,source)
+            if discovered:url=discovered['url']
         if not url:raise ValueError('请提供 Nexus Mod 链接或数字 ID，也可附加包含身份的离线网页')
         check=check_game(bridge.adapter.db,int(args['game']),url)
         if not preview:require_confirmation(check,args.get('confirm_nexus_identity'))
@@ -148,16 +153,22 @@ def start(bridge, request_id, action, args):
                 bridge._command_game(args)
                 validate_import(bridge,args)
                 confirm_local(bridge,args)
-        platform=args.get('platform','Steam');url=str(args.get('url') or '').strip()
+        platform=args.get('platform','Steam');url=str(args.get('url') or '').strip();title=args['title'].strip()
+        # Preview may have filled Nexus identity / title from a directory offline page.
+        if args.get('registration_draft'):
+            draft=bridge._registration.get(args.get('registration_draft')) or {}
+            if draft.get('kind')=='local':
+                if not url:url=str(draft.get('url') or '').strip()
+                if not title:title=str(draft.get('preview_title') or draft.get('title') or '').strip()
         worker=ImportWorker(platform=platform,library_root=resources.path('mod'),parent=bridge,
-            params={'source_path':str(source),'title':args['title'].strip(),'workshop_id':args.get('workshop_id',''),
+            params={'source_path':str(source),'title':title,'workshop_id':args.get('workshop_id',''),
                     'github_url':url,'nexus_url':url,'modio_url':url,'source_url':url,
                     'archive_paths':args.get('archive_paths',[]),'use_archive':args['_zip'],'controlled_archives':True,
                     'is_batch_mode':bool(args.get('batch_directory')),
                     'cover_source':args.get('cover_source',''),'offline_html_path':args.get('offline_html_path',''),
                     'game_id':int(game),'app_id':int(game),'game_name':game_info.name},
             resources=resources,preflight=preflight)
-        label=('批量目录导入 · '+source.name) if args.get('batch_directory') else args['title'] or source.name
+        label=('批量目录导入 · '+source.name) if args.get('batch_directory') else title or source.name
     else:
         from ui.metadata_refresh_thread import ModRefreshWorker
         asset,info=bridge._command_asset(args)

@@ -1,4 +1,9 @@
-let typeContext=null,typeData=null,inspectorTypeContext=null;
+let typeContext=null,typeData=null,inspectorTypeContext=null,typePickerToken=0;
+function invalidateInspectorTypePicker(){
+  typePickerToken+=1;
+  const menu=$('inspector-type-menu');
+  if(menu)delete menu.dataset.pending;
+}
 function fillTypeOptions(select,data,selected){
  select.replaceChildren(new Option('未设置类型',''),...data.types.map(t=>new Option(t.name,String(t.type_id))));
  select.value=selected==null?'':String(selected);
@@ -19,6 +24,8 @@ function closeInspectorTypeMenu(restoreFocus = true) {
   if (!menu?.matches(':popover-open')) return;
   menu.hidePopover();
   $('inspector-type-action')?.setAttribute('aria-expanded', 'false');
+  delete menu.dataset.owner;
+  delete menu.dataset.focus;
   if (restoreFocus) $('inspector-type-action')?.focus({preventScroll: true});
 }
 async function openInspectorTypePicker(){
@@ -26,13 +33,17 @@ async function openInspectorTypePicker(){
  const menu=$('inspector-type-menu'),trigger=$('inspector-type-action');
  if(menu.matches(':popover-open'))return closeInspectorTypeMenu();
  if(menu.dataset.pending)return;
- menu.dataset.pending='1';
+ if(typeof closeBatchTypeMenu==='function')closeBatchTypeMenu(false);
+ const token=++typePickerToken;
+ menu.dataset.pending=String(token);
  closeFileTypeMenu(false);
  const asset=S.current,context={game:$('game').value,snapshot:S.snapshot,token:asset.token,internal_id:asset.internal_id};
  try{
   const data=await rpc('mod-types',context);
-  if(context.game!==$('game').value||context.snapshot!==S.snapshot||S.current?.internal_id!==asset.internal_id||trigger!==$('inspector-type-action'))return;
-  inspectorTypeContext={context,data};
+  if(token!==typePickerToken||context.game!==$('game').value||context.snapshot!==S.snapshot||S.current?.internal_id!==asset.internal_id||trigger!==$('inspector-type-action'))return;
+  inspectorTypeContext={context,data,token};
+  menu.dataset.owner='inspector';
+  menu.dataset.focus='inspector-type-action';
   const selected=S.details?.type_id==null?'':String(S.details.type_id);
   const options=[['', '未设置类型'],...data.types.map(type=>[String(type.type_id), type.name])];
   menu.innerHTML=options.map(([value,text])=>{
@@ -42,7 +53,9 @@ async function openInspectorTypePicker(){
   }).join('');
   menu.onclick=event=>{
    const option=event.target.closest('[role="option"]');
-   if(!option||!inspectorTypeContext)return;
+   if(!option||menu.dataset.owner!=='inspector'||!inspectorTypeContext||inspectorTypeContext.token!==typePickerToken)return;
+   event.preventDefault();
+   event.stopPropagation();
    const value=option.dataset.value;
    if(option.getAttribute('aria-selected')==='true')return closeInspectorTypeMenu();
    saveModType(inspectorTypeContext.context,inspectorTypeContext.data,value,true);
@@ -51,8 +64,8 @@ async function openInspectorTypePicker(){
   menu.showPopover();
   placeFileTypeMenu(menu,trigger);
   (menu.querySelector('[aria-selected="true"]')||menu.querySelector('[role="option"]'))?.focus({preventScroll:true});
- }catch(e){$('results').hidden=false;$('results').textContent=e.message;}
- finally{delete menu.dataset.pending;}
+ }catch(e){if(token===typePickerToken){$('results').hidden=false;$('results').textContent=e.message;}}
+ finally{if(menu.dataset.pending===String(token))delete menu.dataset.pending;}
 }
 async function saveModType(context,data,raw,fromInspector){
  if(S.readOnly||S.busy)return;S.busy=true;
