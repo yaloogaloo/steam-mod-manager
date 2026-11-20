@@ -1,0 +1,23 @@
+{
+  "css": ["style.css"],
+  "js": [
+    "app.js",
+    "organization.js",
+    "acquisition.js",
+    "deployment.js",
+    "snapshots.js",
+    "registration.js",
+    "other_registration.js",
+    "batch_share.js",
+    "workshop.js",
+    "offline_registration.js",
+    "game_configuration.js",
+    "mod_operations.js",
+    "app_settings.js",
+    "type_management.js",
+    "asset_management.js",
+    "advanced_editor.js",
+    "batch_management.js",
+    "custom_features.js"
+  ]
+}

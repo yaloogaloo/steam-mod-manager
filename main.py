@@ -1,7 +1,8 @@
 """
 Steam Workshop Mod Manager — application entry point.
 
-Default: launch the PySide6 GUI.
+Default: launch the WPF + WebView2 desktop host (``python main.py``).
+Qt WebEngine remains available via ``--host qt``.
 CLI subcommands (scan / fetch / sync) remain available for scripting.
 """
 
@@ -43,8 +44,59 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable debug logging",
     )
 
-    parser.add_argument('--read-only', action='store_true', help='Open the WebEngine UI with native read-only data access')
-    parser.add_argument('--validation-root', help='Run the WebEngine release candidate against an existing isolated resource root')
+    parser.add_argument('--read-only', action='store_true', help='Open the desktop UI with native read-only data access')
+    parser.add_argument('--validation-root', help='Run the Qt WebEngine release candidate against an existing isolated resource root')
+    parser.add_argument(
+        '--host',
+        choices=('qt', 'webview2'),
+        default='webview2',
+        help='GUI host: webview2 (default WPF) or qt (temporary WebEngine rollback)',
+    )
+    parser.add_argument(
+        '--isolated-root',
+        help='WebView2/Qt isolation root under _tmp (required with --writable for safe writes)',
+    )
+    parser.add_argument(
+        '--writable',
+        action='store_true',
+        help='With --host webview2 --isolated-root, open the isolated database for writes',
+    )
+    parser.add_argument(
+        '--allow-production',
+        action='store_true',
+        help='Explicit production-write flag for WebView2 (optional; bare python main.py already admits daily production writes)',
+    )
+    parser.add_argument(
+        '--evidence',
+        help='Optional evidence directory for WebView2 host logs / probes',
+    )
+    parser.add_argument(
+        '--user-data',
+        help='WebView2 user-data directory (development / probe isolation)',
+    )
+    parser.add_argument(
+        '--probe',
+        action='store_true',
+        help='WebView2 automated probe mode (development / tests only)',
+    )
+    parser.add_argument(
+        '--scenario',
+        help='WebView2 probe scenario name (development / tests only)',
+    )
+    parser.add_argument(
+        '--host-stub',
+        help='WebView2 native-dialog stub file (development / tests only)',
+    )
+    parser.add_argument(
+        '--client-width',
+        type=float,
+        help='WebView2 CSS viewport width for probe visual acceptance (development / tests only)',
+    )
+    parser.add_argument(
+        '--client-height',
+        type=float,
+        help='WebView2 CSS viewport height for probe visual acceptance (development / tests only)',
+    )
     sub = parser.add_subparsers(dest="command")
 
     scan_cmd = sub.add_parser("scan", help="Scan a Steam workshop directory for Mod IDs")
@@ -216,6 +268,38 @@ def launch_gui(*, next_frontend: bool = True, read_only: bool = False, validatio
     return _run_gui()
 
 
+def launch_webview2_gui(
+    *,
+    isolated_root: str | None = None,
+    writable: bool = False,
+    allow_production: bool = False,
+    read_only: bool = False,
+    evidence: str | None = None,
+    user_data: str | None = None,
+    extra: list[str] | None = None,
+) -> int:
+    """Python daily WebView2 path. Parent does not take the writer lock.
+
+    Bare ``python main.py`` (no isolated root, not read-only) admits production
+    writes through the same ``require_production_admission`` path as Qt, without
+    requiring the user to type ``--allow-production``. Packaged candidate Start
+    Menu never uses this launcher.
+    """
+    from desktop.webview2_dev_launch import launch_webview2_host
+
+    daily_production = not isolated_root and not read_only
+    return launch_webview2_host(
+        isolated_root=isolated_root,
+        writable=writable,
+        allow_production=allow_production or daily_production,
+        read_only=read_only,
+        evidence=evidence,
+        user_data=user_data,
+        extra=extra,
+        python_daily_entry=daily_production,
+    )
+
+
 def _run_gui(*, next_frontend: bool = True, read_only: bool = False) -> int:
     if next_frontend:
         # Production opt-in stays at the canonical application entry boundary.
@@ -250,15 +334,51 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv and argv[0] in {"-h", "--help"}:
         parser.print_help()
-        print("\nWithout a subcommand, the graphical interface is launched.")
+        print("\nWithout a subcommand, the WebView2 desktop host is launched.")
+        print("Default (production writable): python main.py")
+        print("Isolation: python main.py --isolated-root <dir> --writable")
+        print("Qt rollback: python main.py --host qt")
         return 0
 
     verbose = "-v" in argv or "--verbose" in argv
     gui, _qt_arguments = parser.parse_known_args(argv)
-    if gui.read_only or gui.validation_root:sys.dont_write_bytecode = True
+    if gui.read_only or gui.validation_root:
+        sys.dont_write_bytecode = True
     _configure_logging(verbose=verbose, crash_hooks=not (gui.read_only or gui.validation_root))
     if gui.read_only and gui.validation_root:
         parser.error('--read-only and --validation-root cannot be combined')
+    if gui.host == "webview2":
+        if gui.validation_root:
+            parser.error("--validation-root is Qt WebEngine only; use --isolated-root with --host webview2")
+        if gui.writable and not gui.isolated_root:
+            parser.error("--writable requires --isolated-root")
+        if gui.allow_production and gui.isolated_root:
+            parser.error("--allow-production cannot be combined with --isolated-root")
+        if gui.allow_production and gui.read_only:
+            parser.error("--allow-production cannot be combined with --read-only")
+        host_extra: list[str] = list(_qt_arguments)
+        if gui.probe:
+            host_extra.append("--probe")
+        if gui.scenario:
+            host_extra.extend(["--scenario", gui.scenario])
+        if gui.host_stub:
+            host_extra.extend(["--host-stub", gui.host_stub])
+        if gui.client_width:
+            host_extra.extend(["--client-width", str(gui.client_width)])
+        if gui.client_height:
+            host_extra.extend(["--client-height", str(gui.client_height)])
+        # Do not import Qt WebEngine or acquire the writer lock in this parent process.
+        return launch_webview2_gui(
+            isolated_root=gui.isolated_root,
+            writable=gui.writable,
+            allow_production=gui.allow_production,
+            read_only=gui.read_only,
+            evidence=gui.evidence,
+            user_data=gui.user_data,
+            extra=host_extra,
+        )
+    if gui.isolated_root or gui.writable or gui.allow_production or gui.evidence:
+        parser.error("--isolated-root/--writable/--allow-production/--evidence require --host webview2")
     return launch_gui(next_frontend=True, read_only=gui.read_only,
                       validation_root=gui.validation_root)
 

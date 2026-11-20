@@ -1,0 +1,58 @@
+{
+  "webchannel_object": "library",
+  "js_entry": "frontend/web/app.js QWebChannel(qt.webChannelTransport)",
+  "slots": {
+    "request": {
+      "args": ["request_id", "operation", "arguments_json"],
+      "async": true,
+      "thread": "QThreadPool then response Signal",
+      "reads": [
+        "bootstrap", "library", "detail", "cover", "tags", "acquisition",
+        "deployment", "deployment-snapshots", "registration-preview",
+        "workshop-scan", "offline-preview", "game-config", "app-settings",
+        "game-path-check", "mod-types", "asset-management", "conflict-report",
+        "batch-management", "deregister-preview", "archive-state"
+      ]
+    },
+    "command": {
+      "args": ["request_id", "action", "arguments_json"],
+      "async": true,
+      "thread": "GUI for dialogs/open; QThreadPool or DeployWorker for writes",
+      "non_idempotent": [
+        "deploy", "redeploy", "undeploy", "import-folder", "import-zip",
+        "registration-save", "offline-register", "workshop-sync", "mod-deregister",
+        "archive-start", "content-add", "snapshot-save", "snapshot-delete"
+      ]
+    },
+    "acknowledge": {"args": ["request_id"], "async": false, "thread": "GUI"},
+    "remember_session": {"args": ["game", "space"], "async": false, "side_effect": "QSettings ui/game_filter ui/page_index production only"},
+    "remember_registration": {"args": ["game", "choices_json"], "async": false, "side_effect": "production only"}
+  },
+  "events": {
+    "response": "JSON string {request, result|error} — only JS-visible Signal"
+  },
+  "native_host": [
+    "dialog.file",
+    "dialog.folder",
+    "shell.open_url",
+    "shell.open_path"
+  ],
+  "js_rpc_writable_true": [
+    "archive-reveal", "archive-save", "archive-stop", "archive-start", "archive-open",
+    "archive-pick-source", "archive-pick-output", "archive-pick-tool",
+    "pick-offline-pages", "offline-register", "workshop-sync",
+    "file-select", "pick-import-cover", "pick-import-offline", "pick-import-folder",
+    "pick-import-zip", "content-cancel", "type-set", "type-create", "type-delete", "type-rename",
+    "order-retry", "order-save", "mod-deregister", "custom-deploy-pick",
+    "game-directory-pick", "game-create", "game-config-save", "settings-save",
+    "registration-save", "content-add", "content-rescan", "content-open",
+    "import-folder", "import-zip", "source-sync", "deploy", "redeploy", "undeploy",
+    "favorite-set", "metadata-save", "cover", "open-source", "open-offline",
+    "tag-add", "collection-create"
+  ],
+  "python_qt_keep": [
+    "QThreadPool", "QRunnable", "QObject Signal/Slot",
+    "DeployWorker QThread", "QTimer in workshop/offline workers",
+    "QImage cover validation"
+  ]
+}

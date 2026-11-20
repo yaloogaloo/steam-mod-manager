@@ -1,6 +1,6 @@
-# SMM WebEngine 正式前端
+# SMM 正式前端（共享 HTML/CSS/JS + LibraryBridge）
 
-在项目目录执行 `python main.py`，默认连接既有 SQLite 和 QSettings 指定的归档目录（当前为 `E:\mod`），启用已迁移的业务写入。`python main.py --read-only` 保留原生 SQLite 只读安全模式。兼容脚本最终也调用同一个 main.py。
+在项目目录执行 `python main.py`，默认桌面宿主为 **WPF + WebView2**（日常可写）。临时 Qt WebEngine 回退：`python main.py --host qt`。默认连接既有 SQLite 和 QSettings 指定的归档目录（当前为 `E:\mod`），启用已迁移的业务写入。`python main.py --read-only` 保留原生 SQLite 只读安全模式。兼容脚本最终也调用同一个 `main.py`。宿主切换与准入边界见 [WebView2 Python 入口](../docs/development/WEBVIEW2_PYTHON_ENTRY.md)。
 
 资产库支持收藏、用户信息、标签和合集；获取与同步、WH3 加载顺序及部署快照使用既有 Worker、Service 和 DAL。游戏菜单中的“管理当前游戏”可读取、选择目录并保存原有游戏路径，不移动归档。输入文件和目录需由原生选择器明确授权；Workshop 源始终只读。
 

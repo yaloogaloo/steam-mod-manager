@@ -1,0 +1,11 @@
+这是 SMM 的 WebView2 候选版，不是当前正式版本。
+
+正式入口仍然是 python main.py 与既有 Qt 程序。本安装不会卸载或替换旧版。
+
+开始菜单默认无参数启动：只读预览已有资产库（QSettings paths/application_dir）。不会在安装目录新建空数据库，也不会自动打开生产写入。
+
+生产写入必须显式使用 --allow-production。与正式 Qt 版不能同时写入同一数据根；只读预览可以在 Qt 运行时打开。
+
+WebView2 用户数据和宿主日志位于 %LocalAppData%\SteamModManager\SmmDesktop，不会写入 Program Files。
+
+卸载只删除本候选程序文件，不会删除用户 Mod、游戏目录、部署备份或 SQLite。

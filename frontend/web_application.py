@@ -14,6 +14,8 @@ from .web_window import WebLibraryWindow
 def _execute(db, *, resources=None, writable=False):
     """One real application loop; dispose WebEngine while QApplication is alive."""
     from shiboken6 import delete, isValid
+    from frontend.web_engine_runtime import prepare_webengine
+    prepare_webengine()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setOrganizationName('SteamModManager')
     app.setApplicationName('WorkshopLibrary')
