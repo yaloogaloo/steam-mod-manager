@@ -21,8 +21,11 @@ settings.json
 config/modio.json
 /config/production_recovery.json
 
-# Runtime data, backups, CAS and regenerable caches
+# Runtime data, backups, CAS and regenerable caches.
+# Production SQLite lives at data/mod_manager.db and must never be committed;
+# DatabaseManager creates an empty schema on first launch when the file is absent.
 data/
+!data/.gitkeep
 cache/
 config/load_order/*.json
 !config/load_order/.gitkeep
