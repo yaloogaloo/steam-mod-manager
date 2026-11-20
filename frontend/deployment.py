@@ -9,8 +9,33 @@ from services.order_backend import get_order_backend
 ACTIONS={'order-save','order-retry'}
 
 
+def wh3_row_warning(resources,config,asset):
+    """Read-only WH3 workbench diagnosis. Never grants write; never auto-undeploys."""
+    from services.wh3_workshop_probe import probe_wh3_workshop_member
+    probe=probe_wh3_workshop_member(
+        workshop_path=config.workshop_path if config else '',
+        workspace_id=str(getattr(asset,'workspace_id','') or ''),
+        managed_path=str(getattr(asset,'managed_path','') or ''),
+        library_root=resources.path('mod'),
+    )
+    return '' if probe.ok else (probe.warning or 'Workshop 资源异常：保留已部署成员，投影可能无法解析')
+
+
 def state(bridge,args):
     bridge._command_game(args)
+    from core.other_game_group import is_other_group_key
+    if is_other_group_key(args['game']):
+        return {
+            'game': str(args['game']),
+            'version': '',
+            'rows': [],
+            'order': [],
+            'enabled': False,
+            'reason': '「其它」是多游戏聚合视图：加载顺序与投影须按所属真实游戏执行，不能合并部署上下文',
+            'backend': None,
+            'projection_error': '',
+            'retry_projection': False,
+        }
     game=int(args['game'])
     backend=get_order_backend(game)
     assets=[asset for asset in bridge.adapter.assets(game) if asset.deployed]
@@ -73,20 +98,14 @@ def state(bridge,args):
         iid=asset.internal_id
         warning='已部署但未启用：按游戏既有规则不参与投影' if str(asset.mod_pk) in inactive else ''
         if iid in unresolved:warning=unresolved[iid]
-        if resources and game==1142710:
+        if resources and game==1142710 and not warning:
             try:
                 UUID(iid)
-                # Ordering never deploys or extracts content. Deployment admission
-                # must not disable canonical ordering of existing members.
-                from services.wh3_activation import workshop_content_root
-                root=workshop_content_root(config.workshop_path)
-                native=resources.validate(root/asset.workspace_id)
-                if native.is_dir():
-                    for path in native.rglob('*'):resources.validate(path)
-                if not native.is_dir() or not any(native.rglob('*.pack')):
-                    warning='Workshop 包缺失：保留已部署成员，投影可能无法解析'
+                # Read-only diagnosis only. Never validate_write / never rglob-validate
+                # the Workshop tree — legitimate Workshop→library Junctions are expected.
+                warning=wh3_row_warning(resources,config,asset)
             except Exception as exc:
-                warning='资源路径未获文件操作授权；保留已部署成员，由原 Backend 解析可投影资源：'+str(exc)
+                warning='Workshop 诊断失败：保留已部署成员，由原 Backend 解析可投影资源：'+str(exc)
         token=next((t for t,a in bridge._assets.items() if a.internal_id==iid and bridge._snapshots.get(t)==bridge._generation),'')
         if not token:reason='资产快照已变化，请刷新后重试'
         rows.append({'internal_id':iid,'token':token,'name':asset.name,'platform':asset.platform,'warning':warning})
@@ -109,6 +128,9 @@ def state(bridge,args):
 
 
 def execute(bridge,action,args):
+    from core.other_game_group import is_other_group_key
+    if is_other_group_key(args['game']):
+        raise PermissionError('「其它」聚合视图不能保存或投影跨游戏加载顺序')
     bridge.adapter._write()
     with bridge._lock,bridge.adapter.db._lock:
         current=state(bridge,args)

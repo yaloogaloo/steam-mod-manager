@@ -7,12 +7,24 @@ FIELDS=('install_path','mod_path','workshop_path')
 ACTIONS={'game-directory-pick','game-config-save','game-create'}
 
 
+def _config_app_id(args):
+    from core.other_game_group import is_custom_app_id, is_other_group_key
+    if is_other_group_key(args['game']):
+        belonging = args.get('belonging_app_id')
+        if belonging is None or not is_custom_app_id(belonging):
+            raise ValueError('请先在「其它」中选中一个 Mod，再管理其所属游戏的部署目录')
+        return int(belonging)
+    return int(args['game'])
+
+
 def state(bridge,args):
     bridge._command_game(args)
-    config=bridge.adapter.db.get_game_deploy_config(int(args['game']))
+    app_id=_config_app_id(args)
+    config=bridge.adapter.db.get_game_deploy_config(app_id)
     if config is None:raise LookupError('游戏配置不存在')
     data=asdict(config)
-    return {'config':data,'version':bridge._version(data),'writable':bridge.adapter.writable}
+    return {'config':data,'version':bridge._version(data),'writable':bridge.adapter.writable,
+            'belonging_app_id':app_id}
 
 
 def check_paths(bridge,args):
@@ -30,13 +42,13 @@ def check_paths(bridge,args):
 
 
 def pick(bridge,request_id,args):
-    from PySide6.QtWidgets import QFileDialog,QApplication
+    from frontend import host_ops
     from services.business_resources import checked_resource_path
     bridge._command_game(args)
     field=args.get('field')
     if field not in FIELDS:raise ValueError('不支持的游戏路径字段')
     config={field:'' for field in FIELDS} if args.get('creating') else state(bridge,args)['config']
-    selected=QFileDialog.getExistingDirectory(QApplication.activeWindow(),'选择游戏目录',config[field] or '')
+    selected=host_ops.get().pick_directory('选择游戏目录',config[field] or '')
     bridge._command_game(args)
     if selected:
         path=Path(selected)
@@ -75,7 +87,7 @@ def save(bridge,args):
             forbidden=[bridge.resources.root,bridge.resources.path('mod'),Path(os.environ.get('WINDIR','C:/Windows'))]
             if any(path.resolve().is_relative_to(p.resolve()) or p.resolve().is_relative_to(path.resolve()) for p in forbidden):
                 raise PermissionError('游戏路径不能覆盖程序、系统或归档库')
-        bridge.adapter.db.update_game_deploy_config(int(args['game']),name=name.strip(),deploy_type=strategy,**values)
+        bridge.adapter.db.update_game_deploy_config(_config_app_id(args),name=name.strip(),deploy_type=strategy,**values)
         return {'success':True,'message':'游戏路径已保存',**state(bridge,args)}
 
 

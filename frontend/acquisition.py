@@ -2,15 +2,16 @@
 import json
 from uuid import UUID
 
-ACTIONS = {'import-folder', 'import-zip', 'source-sync', 'pick-import-folder', 'pick-import-zip','pick-import-cover','pick-import-offline'}
+ACTIONS = {'import-folder', 'import-zip', 'source-sync', 'pick-import-folder', 'pick-import-zip','pick-import-file','pick-import-cover','pick-import-offline','admit-import-paths'}
 
 
 def validate_import(bridge, args, *, preview=False):
     from core.mod_platform import normalize_platform,get_available_sources
+    from .registration import resolve_target_game
     resources=bridge.resources
     platform=normalize_platform(args.get('platform','Steam'))
-    game=bridge.adapter.db.get_game(int(args['game']))
-    if platform not in {p for p,label in get_available_sources(game.name,int(args['game']))}:
+    app_id,game=resolve_target_game(bridge,args)
+    if platform not in {p for p,label in get_available_sources(game.name,app_id)}:
         raise ValueError('该游戏不支持所选来源')
     source=resources.validate(args.get('source',''))
     zipped=args.get('_zip',False);batch=bool(args.get('batch_directory'))
@@ -63,7 +64,7 @@ def validate_import(bridge, args, *, preview=False):
         else:
             if platform!='nexus':raise ValueError('手动附加离线页面仅适用于 Nexus')
             from services.importers.offline_admission import inspect_page
-            page=inspect_page(resources,path,int(args['game']))
+            page=inspect_page(resources,path,app_id)
             if args.get('url'):
                 from services.importers.nexus import parse_nexus_id
                 if page['external_id']!=parse_nexus_id(args['url']):raise ValueError('附加网页与填写的 Nexus 来源身份不一致')
@@ -80,7 +81,7 @@ def validate_import(bridge, args, *, preview=False):
             discovered=resolve_directory_nexus_identity(resources,source)
             if discovered:url=discovered['url']
         if not url:raise ValueError('请提供 Nexus Mod 链接或数字 ID，也可附加包含身份的离线网页')
-        check=check_game(bridge.adapter.db,int(args['game']),url)
+        check=check_game(bridge.adapter.db,app_id,url)
         if not preview:require_confirmation(check,args.get('confirm_nexus_identity'))
     return source
 
@@ -113,36 +114,137 @@ def validate_zip(source):
         if not any(not e.is_dir() and e.file_size for e in entries):raise ValueError('ZIP 没有内容文件')
 
 
+def _stage_outside_incoming(resources, path):
+    """Isolation roots only admit incoming; copy Explorer drops into a staging folder."""
+    import shutil
+    from uuid import uuid4
+    staging = resources.path('incoming') / '_drop' / uuid4().hex
+    staging.mkdir(parents=True, exist_ok=False)
+    target = staging / path.name
+    if path.is_dir():
+        shutil.copytree(path, target)
+    else:
+        shutil.copy2(path, target)
+    return resources.select_input(target if path.is_file() else target)
+
+
+def admit_import_paths(bridge, args):
+    """Authorize picker/drag paths for the existing import pipeline.
+
+    Loose files are staged into one Mod folder so ``import-folder`` keeps working
+    without changing archive rules. Directories and archives are admitted as-is.
+    """
+    import shutil
+    from pathlib import Path
+    from uuid import uuid4
+    archive_exts = {'.zip', '.7z', '.rar', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.zst', '.cab'}
+    resources = bridge.resources
+    if resources is None:
+        raise PermissionError('缺少隔离资源上下文')
+    raw = args.get('paths')
+    if not isinstance(raw, list) or not raw or len(raw) > 64:
+        raise ValueError('请提供 1–64 个有效路径')
+    resolved = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or len(item) > 4000:
+            raise ValueError('路径无效')
+        path = Path(item)
+        if not path.exists():
+            raise ValueError('路径不存在：' + path.name)
+        resolved.append(path.resolve())
+    archives = [p for p in resolved if p.is_file() and p.suffix.lower() in archive_exts]
+    directories = [p for p in resolved if p.is_dir()]
+    loose = [p for p in resolved if p.is_file() and p.suffix.lower() not in archive_exts]
+    if archives and (directories or loose):
+        raise ValueError('请分开选择压缩包与目录/文件，不要混选')
+    if directories and loose:
+        raise ValueError('请分开选择目录与零散文件')
+    sources, kinds = [], []
+    if archives:
+        for path in archives:
+            try:
+                selected = resources.select_input(path)
+            except PermissionError:
+                selected = _stage_outside_incoming(resources, path)
+            sources.append(str(selected))
+            kinds.append('file')
+        return {'sources': sources, 'kinds': kinds, 'cancelled': False, 'game': str(args['game'])}
+    if directories:
+        for path in directories:
+            try:
+                selected = resources.select_input(path)
+            except PermissionError:
+                selected = _stage_outside_incoming(resources, path)
+            sources.append(str(selected))
+            kinds.append('directory')
+        return {'sources': sources, 'kinds': kinds, 'cancelled': False, 'game': str(args['game'])}
+    # Loose files → one staged Mod folder (existing folder-import contract).
+    staging = resources.path('incoming') / '_drop' / uuid4().hex
+    staging.mkdir(parents=True, exist_ok=False)
+    for path in loose:
+        shutil.copy2(path, staging / path.name)
+    selected = resources.select_input(staging)
+    return {
+        'sources': [str(selected)],
+        'kinds': ['directory'],
+        'cancelled': False,
+        'game': str(args['game']),
+        'staged_from': [str(p) for p in loose],
+    }
+
+
 def start(bridge, request_id, action, args):
     resources=bridge.resources
     bridge._command_game(args)
     if resources is None:raise PermissionError('获取与同步需要明确的隔离业务上下文')
+    if action == 'admit-import-paths':
+        result = admit_import_paths(bridge, args)
+        bridge._busy.discard(args['_busy_key'])
+        bridge.response.emit(json.dumps({'request': request_id, 'result': result}, ensure_ascii=False))
+        return
     if action.startswith('pick-import-'):
-        from PySide6.QtWidgets import QApplication, QFileDialog
+        from frontend import host_ops
         from services.importers.import_settings import resource_picker_directory,remember_resource_directory
         start_directory=resource_picker_directory(resources)
+        selections=[]
         if action in ('pick-import-cover','pick-import-offline'):
-            selected,_=QFileDialog.getOpenFileName(QApplication.activeWindow(),'选择导入附加资源',start_directory,'Images (*.png *.jpg *.jpeg *.webp)' if action=='pick-import-cover' else 'HTML / MHTML (*.html *.htm *.mhtml *.mht)')
+            selected=host_ops.get().pick_open_file('选择导入附加资源','Images (*.png *.jpg *.jpeg *.webp)' if action=='pick-import-cover' else 'HTML / MHTML (*.html *.htm *.mhtml *.mht)',start_directory)
         elif action=='pick-import-zip':
             from services.archive_admission import ARCHIVE_FILTER
             filter=ARCHIVE_FILTER
             if args.get('multiple'):
-                selections,_=QFileDialog.getOpenFileNames(QApplication.activeWindow(),'选择同一 Mod 的压缩包',start_directory,filter)
+                selections=host_ops.get().pick_open_files('选择同一 Mod 的压缩包',filter,start_directory)
                 for choice in selections:resources.select_input(choice)
                 selected=selections[0] if selections else ''
-            else:selected,_=QFileDialog.getOpenFileName(QApplication.activeWindow(),'选择 Mod 压缩包',start_directory,filter)
+            else:selected=host_ops.get().pick_open_file('选择 Mod 压缩包',filter,start_directory)
+        elif action=='pick-import-file':
+            # Return raw picker paths; ``admit-import-paths`` stages loose files
+            # into one Mod folder so import-folder keeps its existing contract.
+            selected_list=host_ops.get().pick_open_files(
+                '选择 Mod 文件',
+                'Mod 文件 (*.dll *.pak *.xnb *.json *.xml *.txt *.cfg *.ini *.bytes *.assets);;所有文件 (*.*)',
+                start_directory,
+            )
+            selected=selected_list[0] if selected_list else ''
+            if selected:
+                remember_resource_directory(resources, selected)
+            bridge._busy.discard(args['_busy_key'])
+            bridge.response.emit(json.dumps({'request':request_id,'result':{'source':selected,'sources':selected_list,'cancelled':not bool(selected),'game':str(args['game'])}}, ensure_ascii=False))
+            return
         else:
-            selected=QFileDialog.getExistingDirectory(QApplication.activeWindow(),'选择 Mod 目录',start_directory)
+            selected=host_ops.get().pick_directory('选择 Mod 目录',start_directory)
         if selected:
             path=resources.select_input(selected)
             remember_resource_directory(resources,selected)
         bridge._busy.discard(args['_busy_key'])
         bridge.response.emit(json.dumps({'request':request_id,'result':{'source':selected,'sources':selections if action=='pick-import-zip' and args.get('multiple') else [selected] if selected else [],'cancelled':not bool(selected),'game':str(args['game'])}}))
         return
+    from .registration import resolve_target_game
+    from core.other_game_group import is_other_group_key
     game=str(args['game'])
-    game_info=bridge.adapter.db.get_game(int(game))
     importing=action in ('import-folder','import-zip')
     if importing:
+        app_id,game_info=resolve_target_game(bridge,args)
         from ui.import_thread import ImportWorker
         args['_zip']=action=='import-zip'
         from .registration import confirm_local
@@ -160,16 +262,25 @@ def start(bridge, request_id, action, args):
             if draft.get('kind')=='local':
                 if not url:url=str(draft.get('url') or '').strip()
                 if not title:title=str(draft.get('preview_title') or draft.get('title') or '').strip()
+                if draft.get('resolved_app_id'):
+                    app_id=int(draft['resolved_app_id'])
+                    game_info=bridge.adapter.db.get_game(app_id) or game_info
         worker=ImportWorker(platform=platform,library_root=resources.path('mod'),parent=bridge,
             params={'source_path':str(source),'title':title,'workshop_id':args.get('workshop_id',''),
                     'github_url':url,'nexus_url':url,'modio_url':url,'source_url':url,
                     'archive_paths':args.get('archive_paths',[]),'use_archive':args['_zip'],'controlled_archives':True,
                     'is_batch_mode':bool(args.get('batch_directory')),
                     'cover_source':args.get('cover_source',''),'offline_html_path':args.get('offline_html_path',''),
-                    'game_id':int(game),'app_id':int(game),'game_name':game_info.name},
+                    'game_id':app_id,'app_id':app_id,'game_name':game_info.name,
+                    'mod_version':str(args.get('mod_version') or '').strip(),
+                    'type_id':args.get('type_id')},
             resources=resources,preflight=preflight)
         label=('批量目录导入 · '+source.name) if args.get('batch_directory') else title or source.name
     else:
+        if is_other_group_key(game):
+            # source-sync still uses the selected asset's real app_id via _command_asset.
+            pass
+        game_info=bridge.adapter.db.get_game(int(game)) if not is_other_group_key(game) else None
         from ui.metadata_refresh_thread import ModRefreshWorker
         asset,info=bridge._command_asset(args)
         if info.platform.lower()!='steam' or not (resources.steam_api_url or resources.steam_public):
@@ -185,12 +296,13 @@ def start(bridge, request_id, action, args):
             library_root=resources.path('mod'),source_url=info.source_url,parent=bridge,
             resources=resources,preflight=preflight)
         label=asset.name
+        game_info=bridge.adapter.db.get_game(int(info.app_id))
         with bridge._lock:
             if asset.internal_id in bridge._busy:
                 worker.deleteLater()
                 raise RuntimeError('该 Mod 正在执行其他写操作')
             bridge._busy.add(asset.internal_id)
-    job={'id':request_id,'game':game,'game_name':game_info.name,'action':action,'name':label,'state':'running',
+    job={'id':request_id,'game':game,'game_name':(game_info.name if game_info else game),'action':action,'name':label,'state':'running',
          'message':'正在按来源规则归档压缩包…' if action=='import-zip' else '正在导入目录…' if importing else '正在请求 Steam 来源元数据…'}
     bridge._acquisition[request_id]=job
     while len(bridge._acquisition)>50:
@@ -215,7 +327,8 @@ def start(bridge, request_id, action, args):
                 pk=str(result.mod_id)
                 row=bridge.adapter.db.get_mod_backup_row(pk)
                 info=bridge.adapter.db.get_mod_deploy_info(pk)
-                if row is None or info is None or str(info.app_id)!=game:
+                expected_app=str(app_id) if importing else str(info.app_id)
+                if row is None or info is None or str(info.app_id)!=expected_app:
                     raise ValueError('持久化身份或目标游戏不匹配')
                 UUID(row['internal_id'])
                 if str(bridge.adapter.db.find_mod_by_internal_id(row['internal_id']))!=pk:
@@ -229,6 +342,16 @@ def start(bridge, request_id, action, args):
                 if importing and args.get('batch_directory'):
                     job['state']='partial' if result.failed_count else 'success'
                     job['message']=f'新增 {result.imported_count} · 跳过 {result.skipped_count} · 失败 {result.failed_count}'+('；'+result.error if result.failed_count else '')
+                if importing and job['state']=='success':
+                    ver=str(args.get('mod_version') or '').strip()
+                    if ver and len(ver)<=80:
+                        bridge.adapter.db.update_mod_version(pk, mod_version=ver)
+                    type_id=args.get('type_id')
+                    if type_id is not None and type_id!='':
+                        try:
+                            bridge.adapter.db.set_mod_type_id(int(pk), int(type_id))
+                        except (TypeError, ValueError):
+                            pass
             except Exception as exc:
                 error=str(exc)
         if error is not None:

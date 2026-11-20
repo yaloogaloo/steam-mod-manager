@@ -62,6 +62,7 @@ const S = {
   cell: 270,
   width: 240,
   details: null,
+  detailCache: new Map(),
   inspectorPane: 'description',
   inspectorPaneFor: '',
   fileState: null,
@@ -236,11 +237,13 @@ async function reloadOpenDetails(libraryEpoch) {
   const asset = S.current;
   if (!asset || $('inspector').hidden) return;
   const detailEpoch = ++S.detailEpoch;
+  S.detailCache.delete(String(asset.internal_id || ''));
   try {
     const detail = await rpc('detail', {token: asset.token});
     if (libraryEpoch !== S.epoch || detailEpoch !== S.detailEpoch || S.current?.token !== asset.token) return;
     S.details = detail;
-    asset.size = detail.size;
+    if (detail.size != null) asset.size = detail.size;
+    rememberDetail(asset.internal_id, detail);
     drawInspector(asset, detail);
     renderGrid();
   } catch (error) {
@@ -255,6 +258,7 @@ async function load() {
   closeFileTypeMenu(false);
   closeMoreMenu(false);
   syncGamePicker();
+  S.detailCache.clear();
   const epoch = ++S.epoch;
   const previousCollection = $('collection').value;
   const previousAssets = S.assets;
@@ -276,18 +280,21 @@ async function load() {
     if (epoch !== S.epoch) return false;
     S.snapshot = result.snapshot;
     S.assets = result.assets;
+    S.customGames = result.custom_games || [];
     S.collections = result.collections;
     const previousType=$('type').value;
     $('type').replaceChildren(new Option('全部类型',''),new Option('未设置类型','none'),...(result.types||[]).map(t=>new Option(t.name,String(t.type_id))));
     if([...$('type').options].some(o=>o.value===previousType))$('type').value=previousType;
-    options('platform', [...new Set(S.assets.map(a=>a.platform))].sort(), '全部来源');
+    options('platform', [...new Set(S.assets.map(a=>a.platform))].sort(), $('game').value==='__other__'?'全部游戏':'全部来源');
     $('collection').replaceChildren(new Option('全部合集', ''), ...S.collections.map(c => new Option(c.name, c.id)));
     if (S.collections.some(c=>c.id===previousCollection)) $('collection').value=previousCollection;
     $('all-count').textContent = S.assets.length;
     $('fav-count').textContent = S.assets.filter(a => a.favorite).length;
     $('collection-count').textContent = S.collections.length;
     if (S.space !== 'custom') $('summary').textContent = `${S.assets.length.toLocaleString()} 个 Mod · ${S.assets.filter(a=>a.deployed).length.toLocaleString()} 已部署 · ${S.assets.filter(a=>a.favorite).length} 已收藏`;
-    $('game-caption').textContent = $('game').selectedOptions[0]?.text + ' · AppID ' + $('game').value;
+    const gameOpt = $('game').selectedOptions[0];
+    if (gameOpt?.value === '__other__') $('game-caption').textContent = '其它 · 聚合小众游戏（非 Steam AppID）';
+    else $('game-caption').textContent = (gameOpt?.text || '') + ' · AppID ' + $('game').value;
     S.selectionIds = new Set(previousAssets.filter(asset => S.selected.has(asset.token)).map(asset => asset.internal_id));
     filter();
     if (!holdScroll && !userScrolled && $('viewport').scrollTop === scrollTop) restoreIdentityAnchor(anchor);
@@ -332,7 +339,7 @@ function filter() {
   const anyMembers = S.browse === 'collections' && !collection ? new Set(S.collections.flatMap(c => c.tokens)) : null;
   S.rows = S.assets.filter(a => (!query || (a.search_fields || [a.name,a.workspace_id]).some(value => value.toLocaleLowerCase().includes(query))) && (S.browse !== 'favorite' || a.favorite) && (!anyMembers || anyMembers.has(a.token)) && (!members || members.has(a.token)) && (!type || (type==='none'?a.type_id==null:String(a.type_id)===type)) && (!platform || a.platform === platform) && (status === 'all' || status === 'deployed' && a.deployed || status === 'undeployed' && a.deploy_state==='not_deployed' || status === 'error' && a.status || a.filter_keys?.includes(status)));
   $('library-filters').classList.toggle('active',!!platform);
-  $('library-filters').title=platform?'来源：'+platform:'来源筛选';
+  $('library-filters').title=platform?(($('game').value==='__other__'?'游戏：':'来源：')+platform):($('game').value==='__other__'?'按所属游戏筛选':'来源筛选');
   orderVisible(S.rows);
   const visible = new Set(S.rows.map(a => a.token));
   if (keptIds) S.selected = new Set(S.rows.filter(a => keptIds.has(a.internal_id)).map(a => a.token));
@@ -386,7 +393,8 @@ function restoreAnchor(anchor) {
 }
 
 function cardMeta(a) {
-  return `<span class="platform">${escape(a.platform)}</span>${a.type_id!=null&&a.type&&a.type!=='类型未知'?`<span class="type-label" title="${escape(a.type)}">${escape(a.type)}</span>`:''}${a.deployed?'<span class="badge deployed">已部署</span>':''}${a.content_status==='content_missing'?'<span class="badge content-missing">内容缺失</span>':''}`;
+  const label = a.meta_kind === 'game' ? (a.game_name || a.platform) : a.platform;
+  return `<span class="platform">${escape(label)}</span>${a.type_id!=null&&a.type&&a.type!=='类型未知'?`<span class="type-label" title="${escape(a.type)}">${escape(a.type)}</span>`:''}${a.deployed?'<span class="badge deployed">已部署</span>':''}${a.content_status==='content_missing'?'<span class="badge content-missing">内容缺失</span>':''}`;
 }
 function syncCard(el, a) {
   el.dataset.token = a.token;
@@ -477,6 +485,36 @@ function toggleSelection(token) {
   selectionUI();
   renderGrid();
 }
+function rememberDetail(internalId, detail) {
+  if (!internalId || !detail || detail.preview) return;
+  S.detailCache.set(String(internalId), {epoch: S.epoch, detail});
+}
+async function syncManagedFilesForInspector(asset) {
+  if (!asset || S.readOnly || !S.details || S.details.preview) {
+    drawInspector(asset, S.details);
+    return S.details;
+  }
+  const epoch = S.detailEpoch;
+  try {
+    const synced = await rpc('ensure-managed-files', {token: asset.token});
+    if (epoch !== S.detailEpoch || S.current?.token !== asset.token) return S.details;
+    if (synced && synced.files != null) {
+      S.details = {...S.details, files: synced.files};
+      rememberDetail(asset.internal_id, S.details);
+      S.fileState = null;
+    }
+  } catch (_) {
+    /* keep current detail; file edits still go through asset-management */
+  }
+  return S.details;
+}
+
+function cachedDetail(internalId) {
+  const hit = S.detailCache.get(String(internalId || ''));
+  if (!hit || hit.epoch !== S.epoch || !hit.detail || hit.detail.preview) return null;
+  return hit.detail;
+}
+
 async function inspect(a) {
   closeMoreMenu(false);
   const epoch = ++S.detailEpoch;
@@ -487,19 +525,34 @@ async function inspect(a) {
     S.fileNoteEdit = null;
   }
   S.current = a;
-  S.details = null;
-  a.size = null;
+  const cached = cachedDetail(a.internal_id);
   const anchor = browseAnchor();
   $('inspector').hidden = false;
-  drawInspector(a, null);
+  // Keep library-observed size; never blank the pane while waiting on RPC.
+  if (cached) {
+    S.details = cached;
+    if (cached.size != null) a.size = cached.size;
+    drawInspector(a, cached);
+  } else {
+    S.details = null;
+    drawInspector(a, null);
+  }
   reflow(anchor);
   try {
-    const detail = await rpc('detail', {
-      token: a.token
-    });
+    if (!cached) {
+      rpc('detail-preview', {token: a.token}).then(preview => {
+        if (epoch !== S.detailEpoch || S.current?.token !== a.token) return;
+        if (S.details && !S.details.preview) return;
+        S.details = preview;
+        if (preview.size != null) a.size = preview.size;
+        drawInspector(a, preview);
+      }).catch(() => {});
+    }
+    const detail = await rpc('detail', {token: a.token});
     if (epoch !== S.detailEpoch || S.current?.token !== a.token) return;
     S.details = detail;
-    a.size = detail.size;
+    if (detail.size != null) a.size = detail.size;
+    rememberDetail(a.internal_id, detail);
     drawInspector(a, detail);
   } catch (error) {
     if (epoch === S.detailEpoch) $('inspector-description').textContent = '详情读取失败：' + error.message;
@@ -649,7 +702,10 @@ function inspectorReading(a, d, prefix, viewOnly) {
 
 function inspectorContent(a, d, prefix = '', viewOnly = false) {
   const deployBadge = d?.actions?.state === 'deployed' ? '<span class="badge deployed">已部署</span>' : '';
-  return `<div class="inspector-scroll"><div class="inspector-overview"><div class="inspector-cover-wrap"><div id="${prefix}inspector-image">${coverMarkup(a,'inspector-cover')}</div></div><div class="inspector-identity"><h2 class="inspector-name">${escape(a.name)}</h2><p class="inspector-source"><span>${escape(a.platform||'来源未知')}</span>${a.size==null?'':`<span class="inspector-size">${size(a.size)}</span>`}</p>${deployBadge}</div></div><div class="inspector-type-property"><span>Mod 类型</span><button id="${prefix}inspector-type-action" class="inspector-type-value" title="${a.type_id==null?'设置 Mod 类型':escape(a.type)}" aria-label="Mod 类型：${a.type_id==null?'未设置，设置类型':escape(a.type)}" aria-haspopup="listbox" aria-controls="inspector-type-menu" aria-expanded="false" ${viewOnly||S.readOnly||S.busy||!d?'disabled':''}><span class="inspector-type-name">${a.type_id==null?'未设置':escape(a.type)}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button></div>${d?.tags?.length?`<div class="inspector-user-tags" aria-label="用户标签">${icon('tags')}<div class="inspector-tag-values">${d.tags.map(tag=>`<span class="inspector-tag">${escape(tag)}</span>`).join('')}</div></div>`:''}<dl class="facts inspector-workspace"><dt>Workspace ID</dt><dd>${escape(a.workspace_id||'未知')}</dd></dl>${inspectorReading(a, d, prefix, viewOnly)}</div>`;
+  const sourceBits = a.meta_kind === 'game'
+    ? `<span title="所属游戏">${escape(a.game_name || a.platform || '未命名游戏')}</span>${a.source_platform?`<span title="来源平台">${escape(a.source_platform)}</span>`:''}`
+    : `<span>${escape(a.platform||'来源未知')}</span>`;
+  return `<div class="inspector-scroll"><div class="inspector-overview"><div class="inspector-cover-wrap"><div id="${prefix}inspector-image">${coverMarkup(a,'inspector-cover')}</div></div><div class="inspector-identity"><h2 class="inspector-name">${escape(a.name)}</h2><p class="inspector-source">${sourceBits}${a.size==null?'':`<span class="inspector-size">${size(a.size)}</span>`}</p>${deployBadge}</div></div><div class="inspector-type-property"><span>Mod 类型</span><button id="${prefix}inspector-type-action" class="inspector-type-value" title="${a.type_id==null?'设置 Mod 类型':escape(a.type)}" aria-label="Mod 类型：${a.type_id==null?'未设置，设置类型':escape(a.type)}" aria-haspopup="listbox" aria-controls="inspector-type-menu" aria-expanded="false" ${viewOnly||S.readOnly||S.busy||!d?'disabled':''}><span class="inspector-type-name">${a.type_id==null?'未设置':escape(a.type)}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button></div>${d?.tags?.length?`<div class="inspector-user-tags" aria-label="用户标签">${icon('tags')}<div class="inspector-tag-values">${d.tags.map(tag=>`<span class="inspector-tag">${escape(tag)}</span>`).join('')}</div></div>`:''}<dl class="facts inspector-workspace"><dt>Workspace ID</dt><dd>${escape(a.workspace_id||'未知')}</dd></dl>${inspectorReading(a, d, prefix, viewOnly)}</div>`;
 }
 
 // Type commands still go through the existing setters. Those setters also
@@ -690,7 +746,10 @@ async function persistInspectorFile(action, values) {
     }
     S.fileState = {internal_id:asset.internal_id, data:saved};
     if (action === 'file-description') S.fileNoteEdit = null;
-    if (S.details) S.details.files = JSON.stringify(saved.files);
+    if (S.details) {
+      S.details.files = JSON.stringify(saved.files);
+      rememberDetail(asset.internal_id, S.details);
+    }
     const top = document.querySelector('#inspector .inspector-scroll')?.scrollTop || 0;
     S.busy = false;
     drawInspector(S.current, S.details);
@@ -711,7 +770,13 @@ async function persistInspectorFile(action, values) {
 
 function renderInspectorDescription(id, d) {
   // Parse sanitized descriptions separately so unclosed markup cannot absorb surrounding controls.
-  $(id).innerHTML = d ? d.html||'暂无描述。现有来源未提供内容。' : '正在读取已验证的描述来源…';
+  // Preview (DB-local) and full verified HTML both paint immediately; only a true
+  // missing detail payload shows the legacy wait copy.
+  if (!d) {
+    $(id).textContent = '正在读取本地描述…';
+    return;
+  }
+  $(id).innerHTML = d.html || '暂无描述。现有来源未提供内容。';
 }
 
 function closeFileTypeMenu(restoreFocus = true) {
@@ -793,9 +858,18 @@ function drawInspector(a, d) {
   if($('inspector-type-action'))$('inspector-type-action').onclick=openInspectorTypePicker;
   if($('inspector-file-toggle'))$('inspector-file-toggle').onclick=()=>{
     rememberFileNoteDraft();
-    S.inspectorPane = S.inspectorPane === 'files' ? 'description' : 'files';
+    const openFiles = S.inspectorPane !== 'files';
+    S.inspectorPane = openFiles ? 'files' : 'description';
     S.inspectorPaneFor = a.internal_id;
-    drawInspector(a, d);
+    if (!openFiles) {
+      drawInspector(a, d);
+      return;
+    }
+    // File-list reconcile is owned by this entry, not by every detail click.
+    syncManagedFilesForInspector(a).then(detail => {
+      if (S.current?.internal_id !== a.internal_id || S.inspectorPane !== 'files') return;
+      drawInspector(a, detail || d);
+    });
   };
   closeFileTypeMenu(false);
   closeInspectorTypeMenu(false);

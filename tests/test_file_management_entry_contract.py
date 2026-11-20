@@ -328,13 +328,28 @@ def test_unified_entry_threshold_other_and_nexus(tmp_path: Path) -> None:
     window.show()
     try:
         _wait(window, 'typeof S!=="undefined" && S.assets.length===4')
+
+        def _sync_files() -> None:
+            _evaluate(
+                window,
+                "window.__smmFilesSynced=null;(async()=>{"
+                "const a=S.current;const synced=await rpc('ensure-managed-files',{token:a.token});"
+                "S.details={...S.details,files:synced.files};rememberDetail(a.internal_id,S.details);"
+                "drawInspector(a,S.details);window.__smmFilesSynced=synced.count;})()",
+            )
+            _wait(window, "window.__smmFilesSynced!=null")
+
         _evaluate(window, "inspect(S.assets.find(a=>a.name==='OneZip'))")
-        _wait(window, "S.current&&S.current.name==='OneZip'&&S.details")
+        _wait(window, "S.current&&S.current.name==='OneZip'&&S.details&&!S.details.preview")
+        # Detail click must not reconcile; file-management entry owns the sync.
+        assert len(resources.db.get_mod_files(handles["one"]).files) == 0
+        _sync_files()
         assert _evaluate(window, "!$('inspector-file-toggle') && !$('inspector-files')")
         assert len(resources.db.get_mod_files(handles["one"]).files) == 1
 
         _evaluate(window, "inspect(S.assets.find(a=>a.name==='TwoZip'))")
-        _wait(window, "S.current&&S.current.name==='TwoZip'&&S.details")
+        _wait(window, "S.current&&S.current.name==='TwoZip'&&S.details&&!S.details.preview")
+        _sync_files()
         assert _evaluate(window, "!!$('inspector-file-toggle')")
         _evaluate(window, "$('inspector-file-toggle').click()")
         _wait(window, "!$('inspector-files').hidden")
@@ -345,11 +360,13 @@ def test_unified_entry_threshold_other_and_nexus(tmp_path: Path) -> None:
         assert _evaluate(window, "!document.querySelector('#inspector-files .inspector-file-type')")
 
         _evaluate(window, "inspect(S.assets.find(a=>a.name==='NexusOne'))")
-        _wait(window, "S.current&&S.current.name==='NexusOne'&&S.details")
+        _wait(window, "S.current&&S.current.name==='NexusOne'&&S.details&&!S.details.preview")
         assert _evaluate(window, "!$('inspector-file-toggle') && !$('inspector-files')")
 
         _evaluate(window, "inspect(S.assets.find(a=>a.name==='IncompleteFour'))")
-        _wait(window, "S.current&&S.current.name==='IncompleteFour'&&S.details")
+        _wait(window, "S.current&&S.current.name==='IncompleteFour'&&S.details&&!S.details.preview")
+        assert len(resources.db.get_mod_files(handles["incomplete"]).files) == 1
+        _sync_files()
         assert _evaluate(window, "!!$('inspector-file-toggle')")
         _evaluate(window, "$('inspector-file-toggle').click()")
         _wait(window, "!$('inspector-files').hidden")

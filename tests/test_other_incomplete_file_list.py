@@ -161,7 +161,19 @@ def _wait(window, condition: str, rounds: int = 400) -> None:
 
 def _open(window, name: str) -> None:
     _evaluate(window, f"inspect(S.assets.find(a=>a.name==={json.dumps(name)}))")
-    _wait(window, f"!!S.details && S.current?.name==={json.dumps(name)}", rounds=800)
+    _wait(window, f"!!S.details && !S.details.preview && S.current?.name==={json.dumps(name)}", rounds=800)
+
+
+def _ensure_managed_files(window) -> None:
+    """File-list reconcile is owned by file management, not every detail click."""
+    _evaluate(
+        window,
+        "window.__smmFilesSynced=null;(async()=>{"
+        "const a=S.current;const synced=await rpc('ensure-managed-files',{token:a.token});"
+        "S.details={...S.details,files:synced.files};rememberDetail(a.internal_id,S.details);"
+        "drawInspector(a,S.details);window.__smmFilesSynced=synced.count;})()",
+    )
+    _wait(window, "window.__smmFilesSynced!=null", rounds=800)
 
 
 def _files(window) -> None:
@@ -246,6 +258,8 @@ def test_incomplete_other_file_list_completes_in_inspector(tmp_path):
     try:
         _wait(window, 'typeof S!=="undefined" && S.assets.length===3', rounds=800)
         _open(window, 'VoicePack')
+        _ensure_managed_files(window)
+        assert _evaluate(window, "window.__smmFilesSynced===4")
         _files(window)
         assert _evaluate(window, "document.querySelector('#inspector-section-title .inspector-file-count').textContent==='(4)'")
         assert _evaluate(window, "document.querySelectorAll('.inspector-file-row').length===4")

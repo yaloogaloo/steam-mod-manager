@@ -5,6 +5,13 @@ async function openAssetManagement(){
  try{
   const data=await rpc('asset-management',context);
   if(context.game!==$('game').value||S.current?.internal_id!==asset.internal_id)return;
+  // state() reconciles Other file lists; mirror into Inspector so N>=2 toggle appears.
+  if(S.details && data.files){
+    S.details={...S.details,files:JSON.stringify(data.files)};
+    if(typeof rememberDetail==='function')rememberDetail(asset.internal_id,S.details);
+    S.fileState={internal_id:asset.internal_id,data};
+    drawInspector(asset,S.details);
+  }
   M={context,data,tab:'files'};$('asset-management-title').textContent=asset.name;renderAssetManagement();$('asset-management-dialog').showModal();
  }catch(e){$('results').hidden=false;$('results').textContent=e.message;}
 }

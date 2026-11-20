@@ -123,7 +123,8 @@ def resolve_mod_identity(
 ) -> ResolvedIdentity:
     """Locate an existing Mod without creating one.
 
-    Registration rematch: ``(platform, app_id, workspace_id)`` with ``app_id > 0``.
+    Registration rematch: ``(platform, app_id, workspace_id)`` with non-zero
+    ``app_id`` (positive Steam / negative custom 「其它」 belonging game).
     Entity bind elsewhere uses ``internal_id`` only.
     """
     from services.mod_identity import extract_workspace_id
@@ -136,7 +137,7 @@ def resolve_mod_identity(
         source_url=normalize_source_url(source_url),
         app_id=int(app_id or 0),
     )
-    if out.app_id <= 0 and out.platform != PLATFORM_STEAM:
+    if out.app_id == 0 and out.platform != PLATFORM_STEAM:
         return out
 
     if str(mod_id or "").strip().isdigit():

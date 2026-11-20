@@ -25,15 +25,47 @@ def test_crud_and_real_membership(fixture):
     files={p:p.read_bytes() for p in r.root.rglob('*') if p.is_file() and 'data' not in p.relative_to(r.root).parts}
     created=command(b,a,'snapshot-save',name='Two members')
     rid=created['record_id'];state=query(b,a,record_id=rid)
-    assert len(state['comparison']['common'])==2
-    assert not state['comparison']['snapshot_only'] and not state['comparison']['current_only']
-    with pytest.raises(ValueError,match='覆盖'):command(b,a,'snapshot-save',name='Two members')
+    members=state['comparison']['members']
+    assert len(members)==2
+    assert all(row['status']=='normal' for row in members)
+    assert state['comparison']['counts']=={'normal':2,'missing':0,'extra':0,'total':2}
+    with pytest.raises(ValueError,match='同名快照已存在'):command(b,a,'snapshot-save',name='Two members')
     old=state['version'];command(b,a,'snapshot-rename',record_id=rid,name='Renamed')
     with pytest.raises(RuntimeError,match='变化'):b.execute_command('snapshot-delete',{**a,'version':old,'record_id':rid})
     command(b,a,'snapshot-delete',record_id=rid)
     assert not query(b,a)['records']
     assert before==[tuple(x) for x in r.db._conn.execute('SELECT mod_id,deploy_status FROM mods')]
     assert all(p.read_bytes()==data for p,data in files.items())
+
+def test_update_replaces_members_by_stable_id(fixture):
+    _,r,b,a=fixture
+    rid=command(b,a,'snapshot-save',name='Base')['record_id']
+    before=deployment_record.get_record_mod_ids(rid,db=r.db)
+    assert len(before)==2
+    # Undeploy one member so current set shrinks, then update.
+    pk=sorted(before,key=int)[0]
+    r.db._conn.execute("UPDATE mods SET deploy_status='not_deployed' WHERE mod_id=?",(pk,))
+    r.db._conn.commit()
+    # Refresh library generation after DB change.
+    snap=b.execute('library',{'game':1142710});a={'game':'1142710','snapshot':snap['snapshot']}
+    other=command(b,a,'snapshot-save',name='Other untouched')['record_id']
+    other_before=deployment_record.get_record_mod_ids(other,db=r.db)
+    with pytest.raises(ValueError,match='确认'):command(b,a,'snapshot-update',record_id=rid)
+    updated=command(b,a,'snapshot-update',record_id=rid,confirm=True)
+    assert updated['record_id']==rid
+    after=deployment_record.get_record_mod_ids(rid,db=r.db)
+    assert pk not in after and len(after)==1
+    assert deployment_record.get_record_mod_ids(other,db=r.db)==other_before
+    state=query(b,a,record_id=rid)
+    assert state['comparison']['counts']['normal']==1
+    assert state['comparison']['counts']['missing']==0
+    # Extra: the undeployed snapshot member is gone after update; redeploy and compare another way.
+    r.db._conn.execute("UPDATE mods SET deploy_status='deployed' WHERE mod_id=?",(pk,))
+    r.db._conn.commit()
+    snap=b.execute('library',{'game':1142710});a={'game':'1142710','snapshot':snap['snapshot']}
+    state=query(b,a,record_id=rid)
+    statuses={row['status'] for row in state['comparison']['members']}
+    assert 'extra' in statuses and state['comparison']['counts']['extra']>=1
 
 def test_database_failure_rolls_back(fixture):
     _,r,b,a=fixture
@@ -61,7 +93,7 @@ def test_readonly_cross_game_and_empty(fixture):
     readonly=LibraryBridge(LibraryAdapter(db))
     snap=readonly.execute('library',{'game':1142710});args={'game':'1142710','snapshot':snap['snapshot']}
     assert not query(readonly,args)['enabled']
-    for action in ('snapshot-save','snapshot-rename','snapshot-delete'):
+    for action in ('snapshot-save','snapshot-rename','snapshot-delete','snapshot-update'):
         with pytest.raises(PermissionError):readonly.execute_command(action,args)
     readonly.shutdown();db.close()
 
@@ -71,5 +103,6 @@ def test_unresolved_historical_pk_is_visible(fixture):
     r.db._conn.execute('PRAGMA foreign_keys=OFF')
     r.db._conn.execute('INSERT INTO deployment_record_items(record_id,mod_id) VALUES (?,999999)',(rid,));r.db._conn.commit()
     r.db._conn.execute('PRAGMA foreign_keys=ON')
-    rows=query(b,a,record_id=rid)['comparison']['snapshot_only']
-    assert len(rows)==1 and rows[0]['missing'] and rows[0]['mod_pk']=='999999'
+    rows=query(b,a,record_id=rid)['comparison']['members']
+    missing=[row for row in rows if row['status']=='missing' and row['mod_pk']=='999999']
+    assert len(missing)==1 and missing[0]['missing']

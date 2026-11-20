@@ -57,6 +57,9 @@ def existing_policy(bridge,asset):
 
 def scan(bridge,args):
     bridge._command_game(args);bridge.adapter._write()
+    from core.other_game_group import is_other_group_key
+    if is_other_group_key(args['game']):
+        raise PermissionError('「其它」不是 Steam 游戏：不能使用 Workshop 扫描或同步')
     r=bridge.resources
     if not r:raise PermissionError('缺少隔离资源')
     if bridge._workshop_game is not None:raise RuntimeError('已有 Workshop 同步任务，请等待完成后扫描')

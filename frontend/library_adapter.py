@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import UUID
 
 from core.db_manager import DatabaseManager
+from core.other_game_group import OTHER_GROUP_KEY, OTHER_GROUP_NAME, is_custom_app_id
 from .models import GameContext
 
 
@@ -20,6 +21,8 @@ class Asset:
     category: str
     cover: str
     status: str
+    app_id: int = 0
+    game_name: str = ''
 
 
 class LibraryAdapter:
@@ -31,31 +34,66 @@ class LibraryAdapter:
 
     def games(self):
         with self.db._lock:
-            games=self.db.list_games()
-            unassigned=self.db._conn.execute('SELECT 1 FROM mods WHERE app_id=0 LIMIT 1').fetchone()
-            empty=not any(int(g.app_id)!=0 for g in games)
-            return [GameContext(str(g.app_id), g.name or '未归属资产', str(g.app_id)) for g in games
-                    if int(g.app_id)!=0 or unassigned or empty]
+            games = self.db.list_games()
+            unassigned = self.db._conn.execute(
+                'SELECT 1 FROM mods WHERE app_id=0 LIMIT 1'
+            ).fetchone()
+            steam = [g for g in games if int(g.app_id) > 0]
+            empty = not steam and not unassigned
+            result = [
+                GameContext(str(g.app_id), g.name or '未归属资产', str(g.app_id), 'steam')
+                for g in steam
+            ]
+            if unassigned or empty:
+                result.append(GameContext('0', '未归属资产', '0', 'steam'))
+            # Custom negative app_id games are only reachable via 「其它」.
+            result.append(
+                GameContext(OTHER_GROUP_KEY, OTHER_GROUP_NAME, OTHER_GROUP_KEY, 'other_group')
+            )
+            return result
+
+    def _asset_from_row(self, row: dict) -> Asset:
+        identity = str(row['internal_id'])
+        try:
+            UUID(identity)
+            identity_error = False
+        except ValueError:
+            identity_error = True
+        return Asset(
+            identity,
+            row['workspace_id'],
+            int(row['mod_pk']),
+            row['managed_path'],
+            row['name'],
+            row['platform'],
+            row['deployed'],
+            row['favorite'],
+            str(row.get('category') or ''),
+            row['cover_path'],
+            '身份异常' if identity_error else '待补齐内容' if row['content_status'] == 'content_missing' else
+            '身份异常' if row['identity_status'] not in ('', 'ok') else
+            '已标记异常' if row['invalid'] else '已标记冲突' if row['conflict'] else
+            '已禁用' if not row['enabled'] else '已标记停更' if row['abandoned'] else
+            '目录缺失' if row['folder_absent'] else '',
+            app_id=int(row.get('game_id') or row.get('app_id') or 0),
+            game_name=str(row.get('game_name') or ''),
+        )
 
     def assets(self, app_id: int):
         result = []
         for row in self.db.list_mod_list_items(game_id=app_id):
             if int(row['game_id']) != app_id:
                 continue
-            identity = str(row['internal_id'])
-            try:
-                UUID(identity)
-                identity_error = False
-            except ValueError:
-                identity_error = True
-            result.append(Asset(identity, row['workspace_id'], int(row['mod_pk']),
-                row['managed_path'], row['name'], row['platform'], row['deployed'],
-                row['favorite'], str(row.get('category') or ''), row['cover_path'],
-                '身份异常' if identity_error else '待补齐内容' if row['content_status'] == 'content_missing' else
-                '身份异常' if row['identity_status'] not in ('', 'ok') else
-                '已标记异常' if row['invalid'] else '已标记冲突' if row['conflict'] else
-                '已禁用' if not row['enabled'] else '已标记停更' if row['abandoned'] else
-                '目录缺失' if row['folder_absent'] else ''))
+            result.append(self._asset_from_row(row))
+        return result
+
+    def assets_other_group(self):
+        """All mods whose belonging game is a custom (negative app_id) niche game."""
+        result = []
+        for row in self.db.list_mod_list_items(other_group=True):
+            if not is_custom_app_id(row['game_id']):
+                continue
+            result.append(self._asset_from_row(row))
         return result
 
     def verify(self, asset: Asset):
@@ -89,14 +127,14 @@ class LibraryAdapter:
     def local_size(self, asset: Asset):
         """Observe only the selected, UUID-proven folder; never persist on reads.
 
-        Web detail requests already run in the bounded read pool. Bypass the
-        root-mtime hint so nested external changes and historical cache survive
-        neither a detail reopen nor an explicit content rescan.
+        Inspector clicks reuse the directory-size cache. Explicit content rescan
+        / payload refresh paths call ``directory_size(..., use_cache=False)``
+        when a forced remeasure is required — not every detail open.
         """
         from services.dir_size import directory_size
         try:
             root = self.folder(asset)
-            return directory_size(root, use_cache=False)
+            return directory_size(root, use_cache=True)
         except (OSError, RuntimeError, ValueError):
             return None
 

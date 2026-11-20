@@ -47,7 +47,7 @@ async function refreshAcquisition() {
     if(signature!==acquisitionSignature){
     const expanded=new Set([...$('acquisition-tasks').querySelectorAll('details[open]')].map(d=>d.dataset.taskDetail));
     acquisitionSignature=signature;
-    $('acquisition-tasks').innerHTML=data.tasks.slice().reverse().map(job=>`<article class="acquisition-task"><div><span class="badge ${job.state==='success'?'deployed':''}">${escape({running:'执行中',success:'成功',failed:'失败',duplicate:'已存在',partial:'部分完成'}[job.state]||job.state)}</span><strong>${escape(job.name)}</strong><small>${escape(job.game_name)} · ${({'import-folder':'目录导入','import-zip':'压缩包导入','registration-save':'来源注册','content-add':'补齐本体','content-rescan':'重新识别内容','source-sync':'Steam 来源元数据同步','workshop-sync':'Workshop 原生同步','offline-register':'Nexus 离线网页批量注册'}[job.action]||job.action)}</small></div><p>${escape(job.message)}${job.state==='running'&&Number.isFinite(job.percent)?` · ${job.percent}%`:''}</p>${job.items?.length?`<details data-task-detail="${escape(job.id)}" ${expanded.has(job.id)?'open':''}><summary>逐项结果 · ${job.items.length}</summary>${workshopItemMarkup(job.items.slice((acquisitionPages.get(job.id)||0)*100,((acquisitionPages.get(job.id)||0)+1)*100),job.game)}${job.items.length>100?`<div class="task-pages"><button data-result-page="${escape(job.id)}" data-delta="-1" ${(acquisitionPages.get(job.id)||0)===0?'disabled':''}>上一页</button><span>${(acquisitionPages.get(job.id)||0)+1} / ${Math.ceil(job.items.length/100)}</span><button data-result-page="${escape(job.id)}" data-delta="1" ${((acquisitionPages.get(job.id)||0)+1)*100>=job.items.length?'disabled':''}>下一页</button></div>`:''}</details>`:''}${job.action==='offline-register'&&job.items?.length?`<button data-offline-result="${escape(job.id)}">查看完整注册结果</button>`:''}${job.internal_id&&job.state!=='failed'?`<button data-task-view="${escape(job.id)}">在资产库查看</button>`:''}</article>`).join('')||'<p class="quiet">尚无提交的任务。导入或同步完成后，结果会保留在这里。</p>';
+    $('acquisition-tasks').innerHTML=data.tasks.slice().reverse().map(job=>`<article class="acquisition-task"><div><span class="badge ${job.state==='success'?'deployed':''}">${escape({running:'执行中',success:'成功',failed:'失败',duplicate:'已存在',partial:'部分完成'}[job.state]||job.state)}</span><strong>${escape(job.name)}</strong><small>${escape(job.game_name)} · ${({'import-folder':'目录导入','import-zip':'压缩包导入','registration-save':'来源注册','content-add':'补齐本体','content-rescan':'重新识别内容','source-sync':'Steam 来源元数据同步','workshop-sync':'Workshop 原生同步','offline-register':'Nexus 离线网页批量注册','batch-share-register':'智能批量注册'}[job.action]||job.action)}</small></div><p>${escape(job.message)}${job.state==='running'&&Number.isFinite(job.percent)?` · ${job.percent}%`:''}</p>${job.items?.length?`<details data-task-detail="${escape(job.id)}" ${expanded.has(job.id)?'open':''}><summary>逐项结果 · ${job.items.length}</summary>${workshopItemMarkup(job.items.slice((acquisitionPages.get(job.id)||0)*100,((acquisitionPages.get(job.id)||0)+1)*100),job.game)}${job.items.length>100?`<div class="task-pages"><button data-result-page="${escape(job.id)}" data-delta="-1" ${(acquisitionPages.get(job.id)||0)===0?'disabled':''}>上一页</button><span>${(acquisitionPages.get(job.id)||0)+1} / ${Math.ceil(job.items.length/100)}</span><button data-result-page="${escape(job.id)}" data-delta="1" ${((acquisitionPages.get(job.id)||0)+1)*100>=job.items.length?'disabled':''}>下一页</button></div>`:''}</details>`:''}${job.action==='offline-register'&&job.items?.length?`<button data-offline-result="${escape(job.id)}">查看完整注册结果</button>`:''}${job.internal_id&&job.state!=='failed'?`<button data-task-view="${escape(job.id)}">在资产库查看</button>`:''}</article>`).join('')||'<p class="quiet">尚无提交的任务。导入或同步完成后，结果会保留在这里。</p>';
     }
   } catch(error){$('acquisition-message').textContent='读取任务失败：'+error.message;}
 }
@@ -79,10 +79,19 @@ async function submitAcquisition(action,args) {
     refreshAcquisition();
   }
 }
-$('import-form').onsubmit=event=>{event.preventDefault();submitAcquisition($('import-kind').value==='zip'?'import-zip':'import-folder',{
-  source:$('import-source').value,workshop_id:$('import-workshop').value.trim(),title:$('import-title').value.trim()});};
-$('import-pick').onclick=()=>submitAcquisition($('import-kind').value==='zip'?'pick-import-zip':'pick-import-folder',{platform:$('local-platform').value,multiple:$('import-kind').value==='zip'});
-$('import-kind').onchange=()=>{localArchivePaths=[];$('import-source').value='';$('import-pick').textContent=$('import-kind').value==='zip'?'选择压缩包（可多选）':'选择目录';if(typeof updateLocalPlatform==='function')updateLocalPlatform();};
+/* import-form submit is owned by registration.js (unified wizard). */
+$('import-pick').onclick=()=>{
+  const format=$('import-kind').value;
+  const action=format==='zip'?'pick-import-zip':'pick-import-folder';
+  submitAcquisition(action,{platform:$('local-platform').value,multiple:format==='zip'});
+};
+$('import-kind').onchange=()=>{
+  localArchivePaths=[];
+  $('import-source').value='';
+  $('import-pick').textContent=$('import-kind').value==='zip'?'选择 Mod 压缩包':($('import-kind').value==='batch'?'选择批量父目录':'选择 Mod 文件夹');
+  if(typeof updateLocalPlatform==='function')updateLocalPlatform();
+  if(typeof syncPickButton==='function')syncPickButton();
+};
 $('import-source').oninput=()=>{localArchivePaths=[];};
 $('sync-form').onsubmit=event=>{
   event.preventDefault();

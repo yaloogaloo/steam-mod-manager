@@ -910,7 +910,60 @@ class SteamWorkshopClient:
                     fetch_error="ID missing from Steam API response",
                 )
             ordered.append(meta)
-        return ordered
+        return self._prefer_schinese_text(ordered)
+
+    def _prefer_schinese_text(
+        self,
+        batch: list[ModMetadata],
+        *,
+        max_workers: int = 8,
+    ) -> list[ModMetadata]:
+        """Overlay author Simplified Chinese title/description from Workshop pages.
+
+        ``GetPublishedFileDetails`` has no language parameter. Community pages
+        accept ``l=schinese``; missing Chinese localizations still return the
+        author's original text — never machine-translated. Failures keep API text.
+        User display overrides are enforced later by metadata_ownership / refresh.
+        """
+        need = [
+            i
+            for i, meta in enumerate(batch)
+            if meta.title and not meta.fetch_error
+        ]
+        if not need:
+            return batch
+        results = list(batch)
+        workers = max(1, min(max_workers, len(need)))
+
+        def _one(meta: ModMetadata) -> ModMetadata:
+            try:
+                with WorkshopPageScraper(timeout=self.timeout) as scraper:
+                    localized = scraper.fetch(meta.published_file_id, language="schinese")
+            except requests.RequestException as exc:
+                logger.info(
+                    "schinese workshop page skipped for %s: %s",
+                    meta.published_file_id,
+                    exc,
+                )
+                return meta
+            if not localized.title or localized.fetch_error:
+                return meta
+            meta.title = localized.title
+            if localized.description:
+                meta.description = localized.description
+            if not meta.preview_url and localized.preview_url:
+                meta.preview_url = localized.preview_url
+            return meta
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {pool.submit(_one, batch[i]): i for i in need}
+            for fut in as_completed(future_map):
+                idx = future_map[fut]
+                try:
+                    results[idx] = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("schinese overlay worker failed: %s", exc)
+        return results
 
     def _throttle(self) -> None:
         if self.request_interval <= 0:

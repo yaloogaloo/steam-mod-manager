@@ -242,18 +242,16 @@ def _require_game(bridge, game) -> str:
 
 
 def _pick_directory(title: str) -> dict:
-    from PySide6.QtWidgets import QApplication, QFileDialog
-    selected = QFileDialog.getExistingDirectory(QApplication.activeWindow(), title, "")
+    from frontend import host_ops
+    selected = host_ops.get().pick_directory(title, "")
     if not selected:
         return {"cancelled": True}
     return {"cancelled": False, "path": str(Path(selected))}
 
 
 def _pick_tool() -> dict:
-    from PySide6.QtWidgets import QApplication, QFileDialog
-    selected, _ = QFileDialog.getOpenFileName(
-        QApplication.activeWindow(), "选择压缩工具", "", "Executable (*.exe)"
-    )
+    from frontend import host_ops
+    selected = host_ops.get().pick_open_file("选择压缩工具", "Executable (*.exe)", "")
     if not selected:
         return {"cancelled": True}
     return {"cancelled": False, "path": str(Path(selected))}
@@ -282,10 +280,9 @@ def _open_item(bridge, args: dict) -> dict:
 
 
 def _open_directory(path: str | Path) -> None:
-    from PySide6.QtCore import QUrl
-    from PySide6.QtGui import QDesktopServices
+    from frontend import host_ops
     folder = Path(path)
     if not folder.is_dir():
         raise RuntimeError("目录不存在")
-    if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+    if not host_ops.get().open_path(folder):
         raise RuntimeError("无法打开目录")

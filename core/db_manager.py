@@ -2191,13 +2191,14 @@ class DatabaseManager:
         """
         Sync / Import registration lookup only.
 
-        Match ``(platform, app_id, workspace_id)`` with ``app_id > 0``.
+        Match ``(platform, app_id, workspace_id)`` with ``app_id != 0``
+        (negative = custom game under 「其它」).
         Never call from Reconcile / Backup / Deploy / Library / UI.
         """
         plat = normalize_platform(platform)
         wid = str(workspace_id or "").strip()
         aid = int(app_id or 0)
-        if not plat or not wid or aid <= 0:
+        if not plat or not wid or aid == 0:
             return None
         with self._lock:
             row = self._conn.execute(
@@ -2224,7 +2225,7 @@ class DatabaseManager:
         """
         Map a platform workspace_id to ``mods.mod_id`` within one game.
 
-        Match ``(platform, app_id, workspace_id)`` with ``app_id > 0``.
+        Match ``(platform, app_id, workspace_id)`` with ``app_id != 0``.
         Returns the Internal Database ID (PK) string, or ``None``.
 
         Used to translate metadata dependency tokens (stored as workspace_id)
@@ -2233,7 +2234,7 @@ class DatabaseManager:
         plat = normalize_platform(platform)
         wid = str(workspace_id or "").strip()
         aid = int(app_id or 0)
-        if not plat or not wid or aid <= 0:
+        if not plat or not wid or aid == 0:
             return None
         with self._lock:
             row = self._conn.execute(
@@ -3173,6 +3174,7 @@ class DatabaseManager:
         app_id: int | None = None,
         game_folder: str | None = None,
         mod_id: int | str | None = None,
+        other_group: bool = False,
     ) -> list[dict[str, Any]]:
         """
         DB-first Library Layer-1 rows (no filesystem scan).
@@ -3184,18 +3186,23 @@ class DatabaseManager:
         ``game_folder`` is resolved to ``game_id`` first — never load the full
         mods table then filter in Python.
         ``mod_id`` fetches a single Mod row for projection patch (not a full reload).
+        ``other_group`` lists mods belonging to custom (negative ``app_id``) games
+        for the virtual 「其它」 picker — never a shared fake Steam AppID.
         """
         from pathlib import Path as _Path
 
         # Prefer explicit game_id; app_id is a legacy alias for the same column.
+        # Custom niche games use negative app_id (see core.other_game_group).
         gid: int | None = None
-        if game_id is not None and int(game_id) > 0:
+        if other_group:
+            gid = None
+        elif game_id is not None and int(game_id) != 0:
             gid = int(game_id)
-        elif app_id is not None and int(app_id) > 0:
+        elif app_id is not None and int(app_id) != 0:
             gid = int(app_id)
         elif str(game_folder or "").strip():
             resolved = self.resolve_game_id_for_folder(game_folder)
-            if resolved is None or int(resolved) <= 0:
+            if resolved is None or int(resolved) == 0:
                 return []
             gid = int(resolved)
 
@@ -3205,7 +3212,9 @@ class DatabaseManager:
         if mid_filter.isdigit():
             clauses.append("m.mod_id = ?")
             params.append(int(mid_filter))
-        if gid is not None and gid > 0:
+        if other_group:
+            clauses.append("m.app_id < 0")
+        elif gid is not None and gid != 0:
             # SQL: WHERE game_id (= mods.app_id) = ?
             clauses.append("m.app_id = ?")
             params.append(gid)
@@ -3326,6 +3335,7 @@ class DatabaseManager:
                     "mod_pk": int(row["mod_id"]),
                     "workspace_id": str(row["workspace_id"] or "").strip(),
                     "game_id": int(row["app_id"] or 0),
+                    "game_name": game_name,
                     "game_folder": derived_folder,
                     "name": name,
                     "favorite": bool(int(row["favorite"] or 0)),
@@ -3547,8 +3557,10 @@ class DatabaseManager:
         Identity is ``(platform, app_id, external_id)``. Steam callers should keep using
         ``upsert_mod`` with Workshop ID as ``mod_id``.
 
-        Non-Steam platforms require a real ``app_id`` (game context). Platform
-        names such as ``GitHub`` / ``Nexus Mods`` are rejected as *game_name*.
+        Non-Steam platforms require a real game context ``app_id``.
+        Custom niche games under 「其它」 use **negative** ``app_id`` (never Steam).
+        Only ``app_id == 0`` (unassigned) is refused. Platform names such as
+        ``GitHub`` / ``Nexus Mods`` are rejected as *game_name*.
         Uniqueness is enforced by ``uq_mods_platform_app_external`` when present.
         """
         from services.importers.importer_base import (
@@ -3564,7 +3576,8 @@ class DatabaseManager:
         resolved_game = str(game_name or "").strip()
 
         if plat != PLATFORM_STEAM:
-            if resolved_app <= 0:
+            # 0 = unassigned sentinel. Negative = custom game identity for 「其它」.
+            if resolved_app == 0:
                 raise ValueError(MISSING_GAME_CONTEXT)
             if is_invalid_game_name(resolved_game):
                 if resolved_game:

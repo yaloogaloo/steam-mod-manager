@@ -136,7 +136,8 @@ def find_duplicate_mod(
 
     Registration uniqueness::
 
-        (platform, app_id, workspace_id) with app_id > 0
+        (platform, app_id, workspace_id) with app_id != 0
+        (negative app_id = custom game under 「其它」)
 
     ``external_id`` / ``workshop_id`` are temporary parse aliases for
     ``workspace_id`` only — never unscoped identity keys.
@@ -156,7 +157,7 @@ def find_duplicate_mod(
     )
     url = str(source_url or "").strip()
 
-    if ws and aid > 0 and plat:
+    if ws and aid != 0 and plat:
         existing = db.find_mod_for_registration(plat, aid, ws)
         if existing is not None:
             row_app = int(getattr(existing, "app_id", 0) or 0)
@@ -176,7 +177,7 @@ def find_duplicate_mod(
                     )
                     return existing
 
-    if url and aid > 0:
+    if url and aid != 0:
         existing = find_mod_by_source_url(db, url, platform=plat, app_id=aid)
         if existing is not None:
             if plat == PLATFORM_NEXUS and not nexus_source_urls_compatible(

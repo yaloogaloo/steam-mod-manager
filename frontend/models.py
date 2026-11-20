@@ -7,6 +7,7 @@ class GameContext:
     key: str
     name: str
     app_id: str
+    kind: str = "steam"  # steam | other_group — never invent a shared fake AppID
 
 
 @dataclass(frozen=True)

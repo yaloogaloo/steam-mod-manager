@@ -10,6 +10,27 @@ from urllib.parse import urlsplit
 ACTIONS={'registration-save','content-add','content-rescan','content-open','content-cancel'}
 
 
+def resolve_target_game(bridge, args):
+    """Map picker key → real ``games`` row used for import/deploy identity.
+
+    「其它」 is virtual: require belonging_game name and ensure a custom
+    (negative app_id) row. Never register mods under the virtual key itself.
+    """
+    from core.other_game_group import ensure_custom_game, is_other_group_key
+
+    key = str(args.get('game') or '')
+    if is_other_group_key(key):
+        game = ensure_custom_game(bridge.adapter.db, args.get('belonging_game'))
+        return int(game.app_id), game
+    app_id = int(key)
+    if app_id <= 0:
+        raise ValueError('注册前需要选择明确的目标游戏')
+    game = bridge.adapter.db.get_game(app_id)
+    if game is None or not str(game.name or '').strip():
+        raise ValueError('目标游戏不存在')
+    return app_id, game
+
+
 def incoming(resources,value):
     path=resources.validate(value)
     if not resources.input_allowed(path) or path==resources.path('incoming'):
@@ -40,7 +61,7 @@ def local_fingerprint(resources,source,archive_paths=None):
 
 def preview(bridge,args):
     bridge._command_game(args);bridge.adapter._write()
-    if int(args['game'])<=0:raise ValueError('注册前需要选择明确的目标游戏')
+    app_id,game=resolve_target_game(bridge,args)
     r=bridge.resources
     if r is None:raise PermissionError('缺少明确的隔离资源上下文')
     with r.bind():
@@ -61,7 +82,7 @@ def preview(bridge,args):
                 ext=resolved.external_id;url=resolved.source_url
                 if platform=='Nexus' and args.get('offline_html_path'):
                     from services.importers.offline_admission import inspect_page
-                    page=inspect_page(r,incoming(r,args['offline_html_path']),int(args['game']))
+                    page=inspect_page(r,incoming(r,args['offline_html_path']),app_id)
                     url=page['url'];ext=page['external_id']
                 elif platform=='Nexus' and not url and source is not None and Path(source).is_dir() and args.get('format')!='batch':
                     # Single-Mod only: scan this folder. Batch roots are containers —
@@ -76,7 +97,7 @@ def preview(bridge,args):
         elif kind=='offline':
             source=incoming(r,args.get('source',''))
             from services.importers.offline_admission import inspect_page,page_candidates
-            page=inspect_page(r,source,int(args['game']))
+            page=inspect_page(r,source,app_id)
             candidates=page_candidates(r,source)
             platform='Nexus';url=candidates.source_url;ext=candidates.external_id;title=title or candidates.title;preview_title=title
             # Page parsing never installs arbitrary captured images or requests remote URLs.
@@ -84,8 +105,7 @@ def preview(bridge,args):
             source_hash=page['fingerprint']
         elif kind!='url':raise ValueError('不支持的注册输入方式')
         from core.mod_platform import get_available_sources,normalize_platform
-        game=bridge.adapter.db.get_game(int(args['game']))
-        if normalize_platform(platform) not in {p for p,label in get_available_sources(game.name,int(args['game']))}:
+        if normalize_platform(platform) not in {p for p,label in get_available_sources(game.name,app_id)}:
             raise ValueError('未识别的手工注册来源平台')
         if kind!='local' and (platform not in ('Steam','Nexus','mod.io','GitHub','Other') or kind not in ('url','offline')):
             raise ValueError('该来源注册方式尚未准入')
@@ -115,12 +135,12 @@ def preview(bridge,args):
                 if set(parse_qs(parsed.query))-{'tab','file_id','nmm'}:raise ValueError('来源地址包含不支持的跳转参数')
         if len(title)>200 or any(ord(c)<32 for c in title):raise ValueError('名称最多 200 字符，不得包含控制字符；留空时使用原来源命名规则')
         from services.importers.duplicate_check import find_duplicate_mod
-        duplicate=find_duplicate_mod(bridge.adapter.db,platform=platform,external_id=ext,source_url=url,app_id=int(args['game']))
+        duplicate=find_duplicate_mod(bridge.adapter.db,platform=platform,external_id=ext,source_url=url,app_id=app_id)
         confirmation={}
         if platform=='Nexus' and not (kind=='local' and args.get('format')=='batch'):
             from services.importers.nexus_registration_identity import check_game
             if not url:raise ValueError('请提供 Nexus Mod 链接或数字 ID，也可附加包含身份的离线网页')
-            confirmation=check_game(r.db,int(args['game']),url)
+            confirmation=check_game(r.db,app_id,url)
         if platform=='mod.io' and url:
             if url.isascii() and url.isdigit():
                 if int(url)<=0:raise ValueError('mod.io Mod ID 必须是有效的正整数')
@@ -131,7 +151,8 @@ def preview(bridge,args):
                     raise ValueError('请输入完整的 mod.io Mod 链接或数字 ID')
         draft={'kind':kind,'platform':platform,'title':title,'preview_title':preview_title,'url':url,'external_id':ext,'source':str(source or ''),'fingerprint':source_hash,
                'identity_confirmation':confirmation,
-               'game':str(args['game']),'snapshot':args['snapshot'],'created':time.monotonic(),'candidates':candidates,'format':args.get('format')}
+               'game':str(args['game']),'resolved_app_id':app_id,'belonging_game':game.name,
+               'snapshot':args['snapshot'],'created':time.monotonic(),'candidates':candidates,'format':args.get('format')}
         draft['archive_paths']=args.get('archive_paths') or []
         draft['input_url']=str(args.get('url') or '').strip()
         draft['attachments']={field:{'path':str(incoming(r,args[field])),'fingerprint':fingerprint(incoming(r,args[field]))} for field in ('cover_source','offline_html_path') if args.get(field)}
@@ -221,16 +242,21 @@ def _execute(bridge,action,args):
             draft=bridge._registration.get(args.get('draft'))
             if not draft or draft['game']!=str(args['game']) or draft['snapshot']!=args['snapshot'] or time.monotonic()-draft['created']>600:
                 raise ValueError('注册预览已过期，请重新预览')
+            app_id=int(draft.get('resolved_app_id') or 0)
+            if app_id==0:
+                app_id,_game=resolve_target_game(bridge,args)
+            game=db.get_game(app_id)
+            if game is None:raise ValueError('目标游戏不存在')
             from services.importers.nexus_registration_identity import require_confirmation
             require_confirmation(draft.get('identity_confirmation',{}),args.get('confirm_nexus_identity'))
             if draft['kind']=='local':raise ValueError('本地内容确认须调用已准入 ImportWorker')
             if draft['kind']=='offline':
                 from services.importers.offline_admission import inspect_page
-                current=inspect_page(r,incoming(r,draft['source']),int(args['game']))
+                current=inspect_page(r,incoming(r,draft['source']),app_id)
                 if current['fingerprint']!=draft['fingerprint']:raise ValueError('输入页面或伴随资源已变化，请重新预览')
                 require_confirmation(current['identity_confirmation'],args.get('confirm_nexus_identity'))
             from services.importers.duplicate_check import find_duplicate_mod
-            duplicate=find_duplicate_mod(db,platform=draft['platform'],external_id=draft['external_id'],source_url=draft['url'],app_id=int(args['game']))
+            duplicate=find_duplicate_mod(db,platform=draft['platform'],external_id=draft['external_id'],source_url=draft['url'],app_id=app_id)
             if duplicate:
                 info=db.get_mod_backup_row(duplicate.mod_id)
                 return {'success':True,'duplicate':True,'internal_id':info['internal_id'],'message':'已关联既有 Mod，未覆盖资源或用户字段'}
@@ -241,23 +267,22 @@ def _execute(bridge,action,args):
             # the original Importer remains responsible for the final title.
             folder=r.path('cache/registration')/args['draft']/sanitize_folder_name(title or draft['external_id'],fallback='Empty_Mod')
             folder.mkdir(parents=True,exist_ok=True)
-            game=db.get_game(int(args['game']))
             before={row[0] for row in db._conn.execute('SELECT mod_id FROM mods')}
             try:
                 if draft['platform']=='Steam':
                     from services.importers.steam import SteamImporter
-                    result=SteamImporter(db=db).import_mod(workshop_id=draft['external_id'],source_folder=folder,title=title,app_id=int(args['game']),game_name=game.name,library_root=r.path('mod'))
+                    result=SteamImporter(db=db).import_mod(workshop_id=draft['external_id'],source_folder=folder,title=title,app_id=app_id,game_name=game.name,library_root=r.path('mod'))
                 elif draft['platform']=='Nexus':
                     from services.importers.nexus import NexusImporter
-                    result=NexusImporter(db=db).import_mod(source_folder=folder,title=title,nexus_url=draft['url'],nexus_id=draft['external_id'],app_id=int(args['game']),game_name=game.name,library_root=r.path('mod'))
+                    result=NexusImporter(db=db).import_mod(source_folder=folder,title=title,nexus_url=draft['url'],nexus_id=draft['external_id'],app_id=app_id,game_name=game.name,library_root=r.path('mod'))
                 elif draft['platform']=='mod.io':
                     from services.importers.modio import ModioImporter
-                    result=ModioImporter(db=db).import_mod(source_folder=folder,title=title,modio_url=draft['url'],app_id=int(args['game']),game_name=game.name,library_root=r.path('mod'))
+                    result=ModioImporter(db=db).import_mod(source_folder=folder,title=title,modio_url=draft['url'],app_id=app_id,game_name=game.name,library_root=r.path('mod'))
                 else:
                     from services.importers.github import GithubImporter
                     from services.importers.other import OtherImporter
                     importer=GithubImporter if draft['platform']=='GitHub' else OtherImporter
-                    result=importer(db=db).import_mod(source_folder=folder,title=title,github_url=draft['url'],source_url=draft['url'],app_id=int(args['game']),game_name=game.name,library_root=r.path('mod'))
+                    result=importer(db=db).import_mod(source_folder=folder,title=title,github_url=draft['url'],source_url=draft['url'],app_id=app_id,game_name=game.name,library_root=r.path('mod'))
                 if not result.success:raise RuntimeError(result.error or '来源注册失败')
                 row=db.get_mod_backup_row(result.mod_id)
                 path=r.validate(row['last_known_path'])
@@ -307,7 +332,15 @@ def _execute(bridge,action,args):
 
 def source_options(bridge):
     from core.mod_platform import get_available_sources
-    return {g.key:[p for p,label in get_available_sources(g.name,int(g.key))] for g in bridge.adapter.games()}
+    from core.other_game_group import is_other_group_key
+    out={}
+    for g in bridge.adapter.games():
+        if is_other_group_key(g.key):
+            # Virtual group: all base sources allowed; belonging game is chosen at register time.
+            out[g.key]=[p for p,_ in get_available_sources(g.name,0)]
+        else:
+            out[g.key]=[p for p,_ in get_available_sources(g.name,int(g.key))]
+    return out
 
 
 def confirm_local(bridge,args):
@@ -339,9 +372,13 @@ def execute(bridge,action,args):
     job=None
     if key:
         with bridge._lock:
-            game=bridge.adapter.db.get_game(int(args['game']))
             draft=bridge._registration.get(args.get('draft'),{})
-            job={'id':key,'game':str(args['game']),'game_name':game.name,'action':action,
+            try:
+                _app_id,game=resolve_target_game(bridge,{**args,'belonging_game':args.get('belonging_game') or draft.get('belonging_game')})
+                game_name=game.name
+            except Exception:
+                game_name=str(args.get('belonging_game') or args.get('game') or '')
+            job={'id':key,'game':str(args['game']),'game_name':game_name,'action':action,
                  'name':draft.get('title') or next((a.name for a in bridge._assets.values() if a.internal_id==args.get('internal_id')),'Mod 内容'),
                  'state':'running','message':'正在执行；离开此页面不会取消任务'}
             bridge._acquisition[key]=job

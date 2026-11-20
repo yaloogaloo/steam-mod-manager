@@ -26,13 +26,13 @@ def source_url(bridge,asset):
 
 def pick(bridge,request_id,action,args):
     """Called on the GUI thread; only native-selected files gain read permission."""
-    from PySide6.QtWidgets import QFileDialog,QApplication
+    from frontend import host_ops
     asset,info=bridge._command_asset(args)
     if action=='custom-deploy-pick':
         from services.business_resources import checked_resource_path
         from services.deploy_status import resolve_game_install_path
         with bridge.resources.bind():start=resolve_game_install_path(mod_pk=asset.mod_pk,app_id=info.app_id)
-        chosen=QFileDialog.getExistingDirectory(QApplication.activeWindow(),'选择自定义部署目录',start or '')
+        chosen=host_ops.get().pick_directory('选择自定义部署目录',start or '')
         bridge._command_asset(args)
         if chosen:
             path=Path(chosen);checked_resource_path(path.resolve(),path)
@@ -45,7 +45,7 @@ def pick(bridge,request_id,action,args):
         return False
     title,filter=('更换封面','Images (*.png *.jpg *.jpeg *.jfif *.webp)') if action=='cover' else ('关联已有 Mod 的离线页面','HTML / MHTML (*.html *.htm *.mhtml *.mht)')
     from services.importers.import_settings import resource_picker_directory,remember_resource_directory
-    chosen,_=QFileDialog.getOpenFileName(QApplication.activeWindow(),title,resource_picker_directory(bridge.resources),filter)
+    chosen=host_ops.get().pick_open_file(title,filter,resource_picker_directory(bridge.resources))
     bridge._command_asset(args)
     if not chosen:
         bridge._busy.discard(args['_busy_key'])

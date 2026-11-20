@@ -4,6 +4,11 @@ $('game-settings').onclick=async()=>{
   try{
     gameCreating=false;$('game-create-fields').hidden=false;$('new-game-id').readOnly=true;
     gameConfigContext={game:$('game').value,snapshot:S.snapshot};
+    if($('game').value==='__other__'){
+      const belonging=Number(S.current?.app_id||0);
+      if(!(belonging<0)){alert('请先在「其它」中选中一个 Mod，再管理其所属游戏的部署目录');return;}
+      gameConfigContext.belonging_app_id=belonging;
+    }
     gameConfiguration=await rpc('game-config',gameConfigContext);
     const c=gameConfiguration.config;
     $('new-game-name').value=c.name;$('new-game-id').value=c.app_id;$('new-game-strategy').value=c.deploy_type;

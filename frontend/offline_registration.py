@@ -40,10 +40,10 @@ def start(bridge,request_id,action,args):
     bridge._command_game(args);bridge.adapter._write();r=bridge.resources
     if not r:raise PermissionError('缺少隔离业务资源')
     if action=='pick-offline-pages':
-        from PySide6.QtWidgets import QFileDialog,QApplication
+        from frontend import host_ops
         from services.importers.import_settings import resource_picker_directory,remember_resource_directory
         start=resource_picker_directory(r)
-        paths,_=QFileDialog.getOpenFileNames(QApplication.activeWindow(),'选择 Nexus 离线网页',start,'HTML / MHTML (*.html *.htm *.mhtml *.mht)')
+        paths=host_ops.get().pick_open_files('选择 Nexus 离线网页','HTML / MHTML (*.html *.htm *.mhtml *.mht)',start)
         bridge._command_game(args)
         for path in paths:
             r.select_input(path)

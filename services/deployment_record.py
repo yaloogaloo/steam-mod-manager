@@ -246,6 +246,26 @@ def find_record_by_name(
 
 
 
+def replace_record_members(
+
+    record_id: int | str,
+
+    mod_ids: Iterable[int | str],
+
+    *,
+
+    db: DatabaseManager | None = None,
+
+) -> DeploymentRecord:
+
+    """Replace members of an existing record by stable id. Does not rename."""
+
+    return _db(db).update_deployment_record(record_id, mod_ids=list(mod_ids))
+
+
+
+
+
 __all__ = (
 
     "DeploymentRecord",
@@ -261,6 +281,8 @@ __all__ = (
     "get_record_mod_ids",
 
     "find_record_by_name",
+
+    "replace_record_members",
 
 )
 

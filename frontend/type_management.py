@@ -12,11 +12,28 @@ def catalog(bridge):
     return store
 
 
+def _type_scope_app_id(bridge, args, asset=None):
+    from core.other_game_group import is_custom_app_id, is_other_group_key
+    if is_other_group_key(args['game']):
+        if asset is not None:
+            return int(asset.app_id)
+        belonging = args.get('belonging_app_id')
+        if belonging is not None and is_custom_app_id(belonging):
+            return int(belonging)
+        raise ValueError('「其它」下请先选中 Mod，再管理其所属游戏的类型')
+    return int(args['game'])
+
+
 def state(bridge,args):
     bridge._command_game(args)
     store=catalog(bridge)
-    types=[asdict(t) for t in store.list_types(int(args['game']))]
-    return {'types':types,'version':bridge._version(types),'writable':bridge.adapter.writable}
+    asset = None
+    if args.get('token'):
+        asset = bridge._command_asset(args)[0]
+    game=_type_scope_app_id(bridge,args,asset)
+    types=[asdict(t) for t in store.list_types(game)]
+    return {'types':types,'version':bridge._version(types),'writable':bridge.adapter.writable,
+            'belonging_app_id':game}
 
 
 def execute(bridge,action,args):
@@ -25,7 +42,7 @@ def execute(bridge,action,args):
         asset = bridge._command_asset(args)[0] if action=='type-set' or args.get('token') else None
         current=state(bridge,args)
         if args.get('version')!=current['version']:raise RuntimeError('类型目录已变化，请重新打开编辑器')
-        store=catalog(bridge);game=int(args['game'])
+        store=catalog(bridge);game=_type_scope_app_id(bridge,args,asset)
         raw=args.get('type_id')
         if action!='type-create':
             if raw is not None and (type(raw) is not int or store.get(game,raw) is None):

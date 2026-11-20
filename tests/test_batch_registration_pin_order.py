@@ -111,15 +111,18 @@ def _register_url(window, name, url):
         window,
         """
       openRegistration();
+      setWizardInputMode('url');
       $('registration-platform').value='Other';
       $('registration-platform').onchange();
       $('registration-name').value=%s;
       $('registration-url').value=%s;
-      $('import-form').requestSubmit();
+      $('registration-next').click();
     """
         % (json.dumps(name), json.dumps(url)),
     )
-    _wait(window, "!$('registration-confirm').hidden&&!$('registration-preview').hidden")
+    _wait(window, "$('registration-dialog').dataset.stage==='review'")
+    _js(window, "$('registration-next').click()")
+    _wait(window, "!$('registration-confirm').hidden&&$('registration-dialog').dataset.stage==='confirm'")
     _js(window, "$('registration-confirm').click()")
     _wait(window, "!$('registration-dialog').open&&!S.busy")
 
@@ -149,18 +152,17 @@ def _batch_register(
         window,
         """
       openRegistration();
-      $('registration-kind').value='local';
-      updateRegistrationFields();
       $('local-platform').value='Other';
       updateLocalPlatform();
-      $('import-kind').value='batch';
-      updateLocalPlatform();
+      setWizardInputMode('batch');
       $('import-source').value=%s;
-      $('import-form').requestSubmit();
+      $('registration-next').click();
     """
         % json.dumps(str(batch)),
     )
-    _wait(window, "!$('registration-confirm').hidden&&!$('registration-preview').hidden")
+    _wait(window, "$('registration-dialog').dataset.stage==='review'")
+    _js(window, "$('registration-next').click()")
+    _wait(window, "!$('registration-confirm').hidden&&$('registration-dialog').dataset.stage==='confirm'")
     candidates = json.loads(
         _js(
             window,

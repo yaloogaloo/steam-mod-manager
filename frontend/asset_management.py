@@ -18,14 +18,23 @@ def conflict_report(bridge,args):
 
 def state(bridge,args):
     asset,info=bridge._command_asset(args);db=bridge.adapter.db
+    # File-list reconcile owns this entry (Inspector detail clicks do not).
+    # Incomplete Other archives are completed here before the UI reads rows.
+    from frontend.web_bridge import ensure_other_file_list
+    ensure_other_file_list(bridge, asset)
     data={'files':db.get_mod_files(asset.mod_pk).to_dict(),
           'relations':db.get_mod_relationships(asset.mod_pk),
           'status':db.get_mod_status(asset.mod_pk).to_dict(),
           'enabled':db.is_mod_enabled(asset.mod_pk),
           'abandoned':any(t.tag_type=='abandoned' for t in db.get_mod_tags(asset.mod_pk))}
+    from core.other_game_group import is_other_group_key
+    if is_other_group_key(args['game']):
+        peers=bridge.adapter.assets_other_group()
+    else:
+        peers=bridge.adapter.assets(int(args['game']))
     return {**data,'version':bridge._version(data),'platform':info.platform,
             'peers':[{'internal_id':a.internal_id,'name':a.name,'workspace_id':a.workspace_id}
-                     for a in bridge.adapter.assets(int(args['game'])) if a.internal_id!=asset.internal_id]}
+                     for a in peers if a.internal_id!=asset.internal_id]}
 
 
 def execute(bridge,action,args):
@@ -72,7 +81,9 @@ def execute(bridge,action,args):
             from core.db_manager import SUPPORTED_RELATIONSHIP_TYPES
             kind=args.get('kind');iid=args.get('target')
             if kind not in SUPPORTED_RELATIONSHIP_TYPES:raise ValueError('无效关系类型')
-            peers={a.internal_id:a for a in bridge.adapter.assets(int(args['game']))}
+            from core.other_game_group import is_other_group_key
+            peers_list=bridge.adapter.assets_other_group() if is_other_group_key(args['game']) else bridge.adapter.assets(int(args['game']))
+            peers={a.internal_id:a for a in peers_list}
             target=peers.get(iid)
             if target is None or iid==asset.internal_id:raise ValueError('请选择当前游戏的其他 Mod')
             bridge.adapter.verify(target)

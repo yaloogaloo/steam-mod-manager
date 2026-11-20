@@ -14,6 +14,10 @@ from .models import ModMetadata
 logger = logging.getLogger(__name__)
 
 WORKSHOP_PAGE_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id={id}"
+# Community pages use Steam language codes (e.g. schinese). This is not the
+# Store appdetails ``l=english`` parameter and not GetPublishedFileDetails
+# (which has no language field).
+DEFAULT_WORKSHOP_LANGUAGE = "schinese"
 NO_PROXY: dict[str, str | None] = {"http": None, "https": None}
 DEFAULT_TIMEOUT = 10
 
@@ -22,6 +26,10 @@ class WorkshopPageScraper:
     """
     Scrape a Workshop item page when the Web API is unavailable or returns
     a non-OK result (common behind unstable networks / GFW).
+
+    Prefer author-localized Simplified Chinese via ``l=schinese``. When the
+    author did not publish Chinese text, Steam still serves the original
+    language on that page — that is the intentional fallback.
     """
 
     def __init__(
@@ -30,8 +38,10 @@ class WorkshopPageScraper:
         session: requests.Session | None = None,
         timeout: float = DEFAULT_TIMEOUT,
         user_agent: str | None = None,
+        language: str = DEFAULT_WORKSHOP_LANGUAGE,
     ) -> None:
         self.timeout = timeout
+        self.language = str(language or DEFAULT_WORKSHOP_LANGUAGE).strip() or DEFAULT_WORKSHOP_LANGUAGE
         self._session = session or requests.Session()
         self._owns_session = session is None
         if self._owns_session:
@@ -55,9 +65,15 @@ class WorkshopPageScraper:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def fetch(self, published_file_id: str | int) -> ModMetadata:
+    def fetch(
+        self,
+        published_file_id: str | int,
+        *,
+        language: str | None = None,
+    ) -> ModMetadata:
         file_id = str(published_file_id)
-        url = WORKSHOP_PAGE_URL.format(id=file_id)
+        lang = str(language or self.language or DEFAULT_WORKSHOP_LANGUAGE).strip() or DEFAULT_WORKSHOP_LANGUAGE
+        url = WORKSHOP_PAGE_URL.format(id=file_id) + f"&l={lang}"
         try:
             response = self._session.get(
                 url,
