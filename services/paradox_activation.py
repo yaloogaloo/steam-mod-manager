@@ -219,6 +219,9 @@ def save_saved_order(tokens: list[str], *, app_id: int | str) -> None:
     path = _order_path(app_id)
     if path is None:
         return
+    from services.mutation_context import assert_mutation_allowed
+
+    assert_mutation_allowed(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ordered: list[str] = []
     seen: set[str] = set()

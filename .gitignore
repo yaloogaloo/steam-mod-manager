@@ -61,6 +61,11 @@ docs/*.json
 *.jsc
 *_rc.py.bak
 
+# .NET / WebView2 host build outputs (source under desktop/ remains tracked)
+desktop/**/bin/
+desktop/**/obj/
+desktop/**/__pycache__/
+
 # OS and editor files
 .DS_Store
 Thumbs.db

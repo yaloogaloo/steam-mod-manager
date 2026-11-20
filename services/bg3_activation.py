@@ -183,6 +183,9 @@ def load_saved_order() -> list[str]:
 
 def save_saved_order(internal_ids: list[str]) -> None:
     path = bg3_order_path()
+    from services.mutation_context import assert_mutation_allowed
+
+    assert_mutation_allowed(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ordered: list[str] = []
     seen: set[str] = set()

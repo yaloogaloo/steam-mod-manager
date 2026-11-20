@@ -31,6 +31,42 @@ python -m pytest tests/test_success_path_ui_invariants.py tests/test_cover_owner
 
 Do not treat the task as done if that gate fails.
 
+## DIALOG / MODAL ISOLATION REGRESSION GATE
+
+If you touch any of:
+
+- `frontend/web/style.css` (`dialog`, `*-dialog`, `display:` on modal roots)
+- `frontend/web/index.html` (top-level `<dialog>` markup)
+- `frontend/web/batch_share.js` / `snapshots.js` / `registration.js` / other modal open-close paths
+- WebView2 probe scenarios that navigate workspaces
+
+run:
+
+```
+python -m pytest tests/test_dialog_display_isolation_static.py tests/test_modal_isolation_webview2.py
+```
+
+Invariant: a closed `<dialog>` must compute `display:none` and must not
+participate in document flow. Author CSS must not set `display` on a dialog
+root without `[open]` / `:not([open])` gating — that overrides the UA hide
+rule and leaks modals into unrelated workspaces (page scroll under status bar).
+
+Do not treat the task as done if that gate fails. Static green alone is not
+cross-workspace proof when modal open/close paths changed — keep the WebView2
+runtime test.
+
+Execution entry (same as other gates — do not invent a second runner):
+
+```
+tools/run_tests.ps1 tests/test_dialog_display_isolation_static.py
+tools/run_tests.ps1 tests/test_modal_isolation_webview2.py
+```
+
+A non-zero exit blocks the quality check. If the WebView2 host/runtime is
+unavailable, the runtime test fails with `NOT VERIFIED` — that is not PASS.
+Skipping the command entirely is also `NOT VERIFIED`, never Agent-declared PASS.
+Ordinary non-UI Python work does not require this GUI gate.
+
 ## COVER PRESENTATION REGRESSION GATE
 
 If card cover markup/loading, `.cover` image sizing, or the Web cover preview
@@ -99,16 +135,22 @@ Projection flush updates cards and must not rebuild Detail again for that id.
 
 ## Production mutation boundary
 
-Cover, metadata, backup, and deploy writes go through
-`services.mutation_context.assert_mutation_allowed`.
+Cover, metadata, backup, deploy, and load-order / used_mods projection writes
+go through `services.mutation_context.assert_mutation_allowed`.
 
-- Test / forensic code must activate an explicit temporary root
+- Test / forensic / Agent probe code must activate an explicit temporary root
   (`activate_test_context`). Every target path has to sit under that root.
+  Test mode also redirects `core.paths` config/data/load_order/default library
+  under that root and **refuses** resolved writes into production
+  `config/` / `data/` / `mod/` (fail closed — no production path fallback).
 - Production writes are allowed only after `activate_production_context()`
   in the application entry point (`main._run_gui`). A pytest process
   (`PYTEST_CURRENT_TEST` or `SMM_TEST_DB`) cannot activate that context.
 - No context means refuse. Do not fall back to the current library, the
   first visible card, or a drive-letter prefix.
+- Bare `python` scripts (non-pytest) are not exempt: WH3/Paradox/BG3
+  `save_saved_order` and WH3 `sync_used_mods_txt` refuse without a matching
+  context. Prefer `tools/run_tests.ps1` or an explicit `_tmp` isolate root.
 
 A diagnostic that opens the real `MainWindow` against `data/mod_manager.db`
 and clicks cover change is a production-data bug, not a test convenience.

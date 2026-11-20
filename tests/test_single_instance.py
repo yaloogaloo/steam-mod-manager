@@ -19,6 +19,7 @@ from services.app_instance import (
     instance_lock_path,
     release_instance_lock,
     reset_instance_lock_for_tests,
+    writer_lock_path_for_database,
 )
 
 
@@ -137,3 +138,17 @@ def test_g_tests_do_not_write_production_lock() -> None:
     assert production.exists() is before
     # conftest redirects data_dir to tmp_path/_smm_isolate_data
     assert isolated.parent.name == "_smm_isolate_data"
+
+
+def test_writer_lock_is_beside_the_real_database(tmp_path: Path) -> None:
+    database = tmp_path / "business" / "data" / DATABASE_FILENAME
+    database.parent.mkdir(parents=True)
+    database.write_bytes(b"")
+    lock = writer_lock_path_for_database(database)
+    assert lock.parent == database.parent
+    assert lock.name == LOCK_FILENAME
+    assert lock != database
+    other_root = tmp_path / "other" / "data" / DATABASE_FILENAME
+    other_root.parent.mkdir(parents=True)
+    other_root.write_bytes(b"")
+    assert writer_lock_path_for_database(other_root) != lock

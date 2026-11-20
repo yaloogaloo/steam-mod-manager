@@ -30,7 +30,7 @@ alwaysApply: true
 
 **D 状态管理一致性。** 同一业务状态只有一个权威来源。禁止：可见列表破坏完整排序；UI 成功与后端脱节；错误计数无对应对象；撤出状态、manifest、目标文件含义混淆；历史其他成员错误无条件阻断本次目标操作。改状态模型必须列出全部读写点。
 
-**E 修改范围约束。** 未授权不得扩范围。禁止改生产 SQLite、`E:\mod`、真实游戏文件、真实 Launcher、历史 manifest、原始备份。证据只放 `_tmp/`。不自动 commit/push/rollback。
+**E 修改范围约束。** 未授权不得扩范围。禁止改生产 SQLite、`E:\mod`、真实游戏文件、真实 Launcher、历史 manifest、原始备份。证据只放 `_tmp/`。不自动 commit/push/rollback。非 pytest 探针/Agent 脚本调用部署、顺序或投影写入前必须 `activate_test_context([_tmp根])`；`save_saved_order` / `used_mods` 等已 fail-closed，缺上下文或指向生产 `config/data/mod` 必须拒绝，不得依赖“记得传路径”。
 
 **F 根因证据优先。** 先定位错误第一次出现的阶段。禁止因提示文案就改最近模块。禁止按 Mod 名、Nexus ID、单 UI 场景加无依据特判。
 

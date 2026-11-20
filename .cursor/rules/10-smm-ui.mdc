@@ -23,3 +23,13 @@ alwaysApply: false
 ## 验收方法
 
 复用 `tests/helpers/ui_layout_contract.py` 与现有 Qt WebEngine 测试。必须检查 DOM/控件边界、滚动容器、必要时截图。禁止只断言节点存在或文字可见就宣称视觉 PASS。容器高度 ≠ 内容正确。未做人工视觉确认标 `NOT VERIFIED` / `USER VISUAL REVIEW PENDING`。
+
+## 公共弹窗 / CSS 影响（强制）
+
+修改 `frontend/web/style.css` 或任意 `<dialog>` 时：
+
+1. **禁止**对 dialog 根节点写未加 `[open]` / `:not([open])` 门控的 `display:`。作者样式的 `display:flex` 会压过 UA 的关闭态 `display:none`，使关闭弹窗进入文档流（跨工作区泄漏、整页可滚到弹窗）。
+2. 改公共 CSS / 全局弹窗后，影响面至少包含：所有工作区切换、其他已存在弹窗的关闭态、1280×720 与设计参考视口。
+3. 不得仅凭「目标页截图 PASS」或「UNRELATED UI: UNCHANGED」口头声明结案。
+4. 必跑：`tests/test_dialog_display_isolation_static.py`；若改了弹窗开关路径或工作区导航，再跑 `tests/test_modal_isolation_webview2.py`。
+5. 新回归测试必须能在缺陷复现形态下失败（红），修复后通过（绿）。永远为绿的检查无效。

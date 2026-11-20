@@ -289,6 +289,27 @@ def _isolate_production_data(
     )
 
     mutation_token = activate_test_context([tmp_path])
+    # Fail closed if isolation still resolves onto production load_order.
+    from core.paths import load_order_dir as _isolated_load_order_dir
+    from services.mutation_context import describe_writable_targets
+
+    _prod_order = (
+        Path(__file__).resolve().parents[1] / "config" / "load_order"
+    ).resolve()
+    _resolved_order = _isolated_load_order_dir().resolve()
+    _leaked = _resolved_order == _prod_order
+    if not _leaked:
+        try:
+            _resolved_order.relative_to(_prod_order)
+            _leaked = True
+        except ValueError:
+            _leaked = False
+    if _leaked:
+        reset_mutation_context(mutation_token)
+        raise RuntimeError(
+            "test isolation failed: load_order_dir resolved to production "
+            f"{_resolved_order}; writable={describe_writable_targets()}"
+        )
     DatabaseManager.reset_instance()
     DatabaseManager.instance(db_file)
     try:

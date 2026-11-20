@@ -73,10 +73,24 @@ def default_mod_library() -> Path:
 
     Creates the directory if it does not exist.
     """
+    iso = _test_isolate_base()
+    if iso is not None:
+        path = iso / MOD_DIR_NAME
+        path.mkdir(parents=True, exist_ok=True)
+        return path
     from services.business_resources import resource_path
     path = resource_path(MOD_DIR_NAME, project_root() / MOD_DIR_NAME)
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _test_isolate_base() -> Path | None:
+    """Active test mutation root — redirects durable paths away from production."""
+    try:
+        from services.mutation_context import test_isolate_root
+    except Exception:  # noqa: BLE001
+        return None
+    return test_isolate_root()
 
 
 def data_dir() -> Path:
@@ -85,6 +99,11 @@ def data_dir() -> Path:
     Regenerable performance caches belong under :func:`get_cache_dir`, not here.
     Runtime logs belong under :func:`logs_dir`.
     """
+    iso = _test_isolate_base()
+    if iso is not None:
+        path = iso / DATA_DIR_NAME
+        path.mkdir(parents=True, exist_ok=True)
+        return path
     from services.business_resources import resource_path
     path = resource_path(DATA_DIR_NAME, project_root() / DATA_DIR_NAME)
     path.mkdir(parents=True, exist_ok=True)
@@ -201,6 +220,11 @@ def legacy_data_headers_dir() -> Path:
 
 def config_dir() -> Path:
     """``<project_root>/config`` — local configuration (not production DB)."""
+    iso = _test_isolate_base()
+    if iso is not None:
+        path = iso / CONFIG_DIR_NAME
+        path.mkdir(parents=True, exist_ok=True)
+        return path
     from services.business_resources import resource_path
     path = resource_path(CONFIG_DIR_NAME, project_root() / CONFIG_DIR_NAME)
     path.mkdir(parents=True, exist_ok=True)

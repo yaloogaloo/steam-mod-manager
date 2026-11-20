@@ -63,3 +63,26 @@ def test_product_contract_and_agents_index_the_rules():
     assert "docs/contracts/SMM_PRODUCT_CONTRACT.md" in agents
     assert "docs/contracts/SMM_PRODUCT_CONTRACT.md" in domain
     assert "不得另立冲突权威" in domain
+
+
+def test_dialog_modal_isolation_gate_is_indexed_and_runnable():
+    """Dialog leak gate must stay in the same AGENTS/Cursor execution path as other UI gates.
+
+    Documentation alone is not enough — governance fails if the entry or test files vanish.
+    Unexecuted WebView2 runtime checks must be reported NOT VERIFIED, never Agent-declared PASS.
+    """
+    agents = AGENTS.read_text(encoding="utf-8")
+    ui = UI.read_text(encoding="utf-8")
+    gates = GATES.read_text(encoding="utf-8")
+    static = ROOT / "tests" / "test_dialog_display_isolation_static.py"
+    runtime = ROOT / "tests" / "test_modal_isolation_webview2.py"
+    assert static.is_file(), static
+    assert runtime.is_file(), runtime
+    assert "DIALOG / MODAL ISOLATION REGRESSION GATE" in agents
+    assert "tests/test_dialog_display_isolation_static.py" in agents
+    assert "tests/test_modal_isolation_webview2.py" in agents
+    assert "NOT VERIFIED" in agents
+    assert "test_dialog_display_isolation_static.py" in ui
+    assert "test_modal_isolation_webview2.py" in ui
+    assert "dialog" in gates.lower() or "弹窗" in gates
+    assert "test_dialog_display_isolation_static.py" in gates

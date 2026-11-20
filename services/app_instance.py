@@ -30,6 +30,11 @@ def instance_lock_path() -> Path:
     return paths.data_dir() / LOCK_FILENAME
 
 
+def writer_lock_path_for_database(database: Path) -> Path:
+    """Exclusive writer lock beside the real SQLite file for this data root."""
+    return Path(database).resolve().parent / LOCK_FILENAME
+
+
 def instance_lock_is_database_path(path: Path | None = None) -> bool:
     """True when *path* would collide with the production SQLite file."""
     lock = (path if path is not None else instance_lock_path()).resolve()

@@ -9,4 +9,6 @@ alwaysApply: true
 
 产品不变量：`docs/contracts/SMM_PRODUCT_CONTRACT.md`。领域细则：`docs/SMM_PRODUCT_CONTRACTS.md`、`docs/SMM_CHANGE_GATES.md`、`docs/SMM_REGRESSION_CASES.md`。触及封面/生命周期/成员资格时另遵 `AGENTS.md` 既有门禁。
 
-禁止：把 Cursor 自评当作用户生产验收；改生产 SQLite / `E:\mod` / 真实游戏或 Launcher；默认跑全量测试；关键不变量失败仍标 PASS。
+触及 `frontend/web/style.css`、顶层 `<dialog>`、模态开关或工作区导航时，另遵 `AGENTS.md` 的 **DIALOG / MODAL ISOLATION** 门禁：必跑 `tests/test_dialog_display_isolation_static.py`；改开关路径/工作区导航时再跑 `tests/test_modal_isolation_webview2.py`（入口：`tools/run_tests.ps1 <上述路径>`）。环境无法跑 WebView2 时标 `NOT VERIFIED`，禁止未执行却声称 PASS。
+
+禁止：把 Cursor 自评当作用户生产验收；改生产 SQLite / `E:\mod` / 真实游戏或 Launcher；默认跑全量测试；关键不变量失败仍标 PASS；未执行门禁却标 PASS；以“已恢复”掩盖测试越界写入生产配置。Agent/非 pytest 脚本写顺序或投影必须走 `mutation_context` 隔离（见 `tests/test_mutation_isolation_order_writes.py`）。

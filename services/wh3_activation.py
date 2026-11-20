@@ -237,6 +237,9 @@ def load_saved_order(db: DatabaseManager | None = None) -> list[str]:
 
 def save_saved_order(internal_ids: list[str]) -> None:
     path = _order_path()
+    from services.mutation_context import assert_mutation_allowed
+
+    assert_mutation_allowed(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ordered: list[str] = []
     seen: set[str] = set()
@@ -1087,6 +1090,9 @@ def sync_used_mods_txt(
         existing = None
     if existing == text:
         return target, False
+    from services.mutation_context import assert_mutation_allowed
+
+    assert_mutation_allowed(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
     return target, True

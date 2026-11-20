@@ -23,6 +23,7 @@ try {
         [Environment]::SetEnvironmentVariable($name, $temporary, 'Process')
     }
     $env:PYTHONDONTWRITEBYTECODE = '1'
+    Write-Host "SMM test isolate TEMP=$temporary basetemp=$base (production config/data/mod writes must fail closed)"
     Push-Location $repository
     try {
         & python -B -m pytest --basetemp $base @args
