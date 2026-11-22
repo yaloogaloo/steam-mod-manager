@@ -779,6 +779,9 @@ def ensure_live_offline_openable(
         view = resolve_live_view_dir(mod_id=view_mod_id, index=index)
         hit = try_offline_view_hit(view, fp)
         if hit is not None:
+            from services.offline_view_cache import maybe_enforce_offline_view_lru
+
+            maybe_enforce_offline_view_lru()
             return require_offline_view_path(hit)
     cheap_candidates.sort(key=lambda item: len(item[1].assets), reverse=True)
 
@@ -794,6 +797,9 @@ def ensure_live_offline_openable(
             index, manifest, store=store, mod_id=view_mod_id
         )
         if opened is not None:
+            from services.offline_view_cache import maybe_enforce_offline_view_lru
+
+            maybe_enforce_offline_view_lru()
             return require_offline_view_path(opened)
     return None
 

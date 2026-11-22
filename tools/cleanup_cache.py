@@ -101,6 +101,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Delete entire cache/ tree (still under cache/ only)",
     )
+    parser.add_argument(
+        "--content-completion",
+        action="store_true",
+        help="Also reclaim orphaned cache/content_completion workspaces",
+    )
+    parser.add_argument(
+        "--import-cache",
+        action="store_true",
+        help="Also reclaim classifier-safe import_cache leftovers",
+    )
     parser.add_argument("--max-entries", type=int, default=DEFAULT_MAX_ENTRIES)
     parser.add_argument("--max-bytes-gb", type=float, default=10.0)
     parser.add_argument(
@@ -159,6 +169,10 @@ def main(argv: list[str] | None = None) -> int:
         ov = target_root
     _assert_under_cache(ov, cache_root)
 
+    if not args.content_completion and not args.import_cache:
+        # Default path remains offline_view LRU (existing contract).
+        pass
+
     result = enforce_offline_view_lru(
         root=ov if ov.name == "offline_view" or args.offline_view_only else offline_view_cache_dir(),
         max_entries=int(args.max_entries),
@@ -172,6 +186,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     for p in list(result.get("paths") or [])[:20]:
         print(f"  {'would remove' if args.dry_run else 'removed'} {p}")
+
+    if args.content_completion and not args.offline_view_only:
+        from services.content_completion import reclaim_orphaned_workspaces
+
+        cc_root = cache_root / "content_completion"
+        _assert_under_cache(cc_root, cache_root)
+        cc = reclaim_orphaned_workspaces(cc_root, dry_run=bool(args.dry_run))
+        print(
+            f"content_completion orphans candidates={cc['candidates']} "
+            f"removed={cc['removed']} freed_bytes={cc['freed_bytes']} "
+            f"dry_run={cc['dry_run']}"
+        )
+
+    if args.import_cache and not args.offline_view_only:
+        from services.importers.archive import reclaim_safe_import_cache_leftovers
+
+        ic = reclaim_safe_import_cache_leftovers(dry_run=bool(args.dry_run))
+        print(
+            f"import_cache leftovers deleted={ic.get('deleted', 0)} "
+            f"bytes={ic.get('bytes', 0)} dry_run={ic.get('dry_run')}"
+        )
     return 0
 
 

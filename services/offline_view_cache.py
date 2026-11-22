@@ -235,6 +235,43 @@ def enforce_offline_view_lru(
     }
 
 
+def maybe_enforce_offline_view_lru(
+    *,
+    root: Path | None = None,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> dict[str, object]:
+    """Best-effort disk prune when entry count exceeds the LRU cap.
+
+    Cheap directory count first so OPEN hits under the cap pay almost nothing.
+    Byte-only overage without entry overage is left to ``tools/cleanup_cache.py``.
+    """
+    from core.paths import offline_view_cache_dir
+
+    base = Path(root) if root is not None else offline_view_cache_dir()
+    try:
+        n = sum(1 for child in base.iterdir() if child.is_dir())
+    except OSError as exc:
+        logger.warning("offline_view LRU count failed %s: %s", base, exc)
+        return {"skipped": True, "reason": "unreadable", "entries": 0}
+    if n <= max(0, int(max_entries)):
+        return {"skipped": True, "reason": "under_entry_cap", "entries": n}
+    try:
+        result = enforce_offline_view_lru(
+            root=base,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
+            dry_run=False,
+        )
+    except Exception as exc:
+        logger.warning("offline_view LRU enforce failed %s: %s", base, exc)
+        return {"skipped": True, "reason": "error", "error": str(exc), "entries": n}
+    result = dict(result)
+    result["skipped"] = False
+    result["entries_before"] = n
+    return result
+
+
 def invalidate_view_dir(view_dir: Path | str) -> None:
     path = Path(view_dir)
     if not path.exists():

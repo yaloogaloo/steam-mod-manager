@@ -10,11 +10,22 @@ caller commits once against the original entity.
 from contextlib import contextmanager
 from pathlib import Path
 import hashlib
+import logging
+import os
 import shutil
 import stat
+import time
 from uuid import uuid4
 
 from services.archive_admission import MAX_FILES, MAX_BYTES, MAX_FILE_BYTES, safe_member
+
+logger = logging.getLogger(__name__)
+
+LEASE_FILENAME = ".smm_cc_lease"
+# Workspaces older than this with a dead/missing lease owner are reclaimable.
+DEFAULT_ORPHAN_AGE_SECONDS = 2 * 60 * 60
+# After a crash the lease PID is dead; wait briefly before reclaim (PID reuse).
+DEFAULT_DEAD_LEASE_GRACE_SECONDS = 5 * 60
 
 
 def members(source):
@@ -47,6 +58,134 @@ def directory_entries(resources, root):
             if is_dir:pending.append(path)
 
 
+def _write_lease(workspace: Path) -> None:
+    payload = f"{os.getpid()}\n{time.time():.3f}\n"
+    (workspace / LEASE_FILENAME).write_text(payload, encoding="utf-8")
+
+
+def _read_lease(workspace: Path) -> tuple[int | None, float | None]:
+    lease = workspace / LEASE_FILENAME
+    try:
+        lines = lease.read_text(encoding="utf-8").splitlines()
+        pid = int(lines[0].strip())
+        started = float(lines[1].strip()) if len(lines) > 1 else None
+        return pid, started
+    except (OSError, ValueError, IndexError):
+        return None, None
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    except Exception:
+        return False
+    return True
+
+
+def reclaim_orphaned_workspaces(
+    root: Path | None = None,
+    *,
+    max_age_seconds: float = DEFAULT_ORPHAN_AGE_SECONDS,
+    dead_lease_grace_seconds: float = DEFAULT_DEAD_LEASE_GRACE_SECONDS,
+    dry_run: bool = False,
+) -> dict[str, object]:
+    """Remove abandoned ``cache/content_completion/<hex>`` workspaces.
+
+    Active leases (live owner PID) are never removed. Crash leftovers keep a
+    lease with a dead PID; age-only orphans (pre-lease era) are removed after
+    ``max_age_seconds``. Scoped to content_completion only — not a global wipe.
+    """
+    if root is None:
+        return {
+            "candidates": 0,
+            "removed": 0,
+            "freed_bytes": 0,
+            "dry_run": bool(dry_run),
+            "paths": [],
+            "skipped": True,
+            "reason": "no_root",
+        }
+    base = Path(root)
+    if not base.is_dir():
+        return {
+            "candidates": 0,
+            "removed": 0,
+            "freed_bytes": 0,
+            "dry_run": bool(dry_run),
+            "paths": [],
+        }
+    now = time.time()
+    to_remove: list[Path] = []
+    try:
+        children = list(base.iterdir())
+    except OSError:
+        return {
+            "candidates": 0,
+            "removed": 0,
+            "freed_bytes": 0,
+            "dry_run": bool(dry_run),
+            "paths": [],
+        }
+    for child in children:
+        if not child.is_dir():
+            continue
+        try:
+            mtime = float(child.stat().st_mtime)
+        except OSError:
+            continue
+        age = now - mtime
+        pid, started = _read_lease(child)
+        if pid is not None and _pid_alive(pid):
+            continue
+        if pid is not None and not _pid_alive(pid):
+            lease_age = (now - started) if started is not None else age
+            if lease_age < float(dead_lease_grace_seconds):
+                continue
+            to_remove.append(child)
+            continue
+        # No lease (legacy crash / kill before lease existed): age gate only.
+        if age >= float(max_age_seconds):
+            to_remove.append(child)
+
+    removed = 0
+    freed = 0
+    paths: list[str] = []
+    for path in to_remove:
+        size = 0
+        try:
+            for f in path.rglob("*"):
+                if f.is_file():
+                    try:
+                        size += int(f.stat().st_size)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        paths.append(str(path))
+        if dry_run:
+            removed += 1
+            freed += size
+            continue
+        try:
+            shutil.rmtree(path)
+            removed += 1
+            freed += size
+        except OSError as exc:
+            logger.warning("content_completion orphan reclaim failed %s: %s", path, exc)
+
+    return {
+        "candidates": len(to_remove),
+        "removed": removed,
+        "freed_bytes": freed,
+        "dry_run": bool(dry_run),
+        "paths": paths,
+    }
+
+
 @contextmanager
 def prepare(resources, sources, *, platform, cancel_check=lambda:None):
     """Validate all inputs first, extract into owned cache, yield publish files."""
@@ -58,8 +197,14 @@ def prepare(resources, sources, *, platform, cancel_check=lambda:None):
     if not directory and any(not p.is_file() for p in sources):raise ValueError('多个输入必须都是压缩包')
     if not directory and len({p.name.casefold() for p in sources})!=len(sources):raise ValueError('来源包文件名重名，未覆盖')
     if sum(p.stat().st_size for p in sources if p.is_file())>MAX_BYTES:raise ValueError('输入包总体积超过限额')
-    workspace=resources.path('cache/content_completion')/uuid4().hex
+    cc_root = resources.path('cache/content_completion')
+    try:
+        reclaim_orphaned_workspaces(cc_root, dry_run=False)
+    except Exception as exc:
+        logger.warning("content_completion orphan reclaim skipped: %s", exc)
+    workspace=cc_root/uuid4().hex
     workspace.mkdir(parents=True)
+    _write_lease(workspace)
     try:
         files=[];actual_total=actual_count=0;paths=set();directories=set()
         merge_members=platform.lower()=='steam'

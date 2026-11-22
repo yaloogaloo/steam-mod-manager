@@ -164,6 +164,43 @@ def cleanup_import_cache(path: str | Path | None = None) -> bool:
     return True
 
 
+def reclaim_safe_import_cache_leftovers(*, dry_run: bool = False) -> dict:
+    """Reclaim classifier-confirmed import_cache leftovers (duplicates / deploy stubs).
+
+    Does not delete unique unconfirmed RAR staging or ``_modio_live_verify``.
+    Invoked when creating a new staging directory so crash leftovers do not
+    accumulate until a manual cleanup tool run.
+    """
+    from services.backup_storage_cleanup import (
+        classify_import_cache_leftovers,
+        delete_import_cache_leftovers,
+    )
+
+    try:
+        root = import_cache_root()
+    except OSError as exc:
+        logger.warning("import_cache reclaim skipped: %s", exc)
+        return {"deleted": 0, "bytes": 0, "errors": 0, "skipped": 1, "dry_run": dry_run}
+    classified = classify_import_cache_leftovers(root)
+    names = [row["name"] for row in classified.get("safe_delete") or []]
+    if dry_run:
+        return {
+            "deleted": 0,
+            "bytes": sum(int(row.get("bytes") or 0) for row in classified.get("safe_delete") or []),
+            "errors": 0,
+            "skipped": 0,
+            "dry_run": True,
+            "names": names,
+            "retain": [row["name"] for row in classified.get("retain") or []],
+        }
+    if not names:
+        return {"deleted": 0, "bytes": 0, "errors": 0, "skipped": 0, "dry_run": False, "names": []}
+    result = delete_import_cache_leftovers(root, names)
+    result["dry_run"] = False
+    result["names"] = names
+    return result
+
+
 def find_system_unrar_executable() -> str | None:
     """Return path to a system ``unrar`` / ``UnRAR`` binary on PATH, if any."""
     # ``os.name`` (not ``platform.system()``): the latter spawns ``cmd /c ver``
@@ -516,6 +553,11 @@ def extract_archive(
         raise FileNotFoundError(f"压缩包不存在：{src}")
     suffix = src.suffix.lower()
 
+    if dest_dir is None:
+        try:
+            reclaim_safe_import_cache_leftovers(dry_run=False)
+        except Exception as exc:
+            logger.warning("import_cache leftover reclaim skipped: %s", exc)
     out = Path(dest_dir) if dest_dir else (import_cache_root() / str(uuid.uuid4()))
     out.mkdir(parents=True, exist_ok=True)
 
@@ -890,6 +932,10 @@ def stage_archive_sources(
         raise ValueError("缺少压缩包路径")
     if on_progress is not None:
         on_progress("正在准备压缩包...")
+    try:
+        reclaim_safe_import_cache_leftovers(dry_run=False)
+    except Exception as exc:
+        logger.warning("import_cache leftover reclaim skipped: %s", exc)
     stage = import_cache_root() / str(uuid.uuid4())
     stage.mkdir(parents=True, exist_ok=False)
     specs: list[dict[str, str]] = []
