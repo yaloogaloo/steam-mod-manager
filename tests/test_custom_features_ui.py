@@ -303,7 +303,13 @@ def _assert_archive_geometry(geom: dict, *, failures: int, long_error: str = "")
     assert geom["start"]["vis"] and geom["save"]["vis"]
     assert geom["progress"]["h"] <= 40
     assert geom["log"]["h"] <= 160
-    assert geom["log"]["ch"] >= 80
+    # Idle compact logs may be short; active/failure logs keep a usable scroll area.
+    if failures or "正在" in geom.get("progressText", "") or "[ERROR]" in geom.get("logText", ""):
+        assert geom["log"]["ch"] >= 56
+        assert log_box.h >= 56
+    else:
+        assert geom["log"]["ch"] >= 24
+        assert log_box.h >= 24
     assert log_panel.y + 1 >= max(settings.bottom, records.bottom) - 8
     assert int(geom["failed"]) == failures
     assert "失败：" not in geom["progressText"]
@@ -315,7 +321,7 @@ def _assert_archive_geometry(geom: dict, *, failures: int, long_error: str = "")
         assert long_error in geom["logText"]
         assert geom["table"]["sw"] <= geom["table"]["cw"] + 2
     assert geom["log"]["sw"] <= geom["log"]["cw"] + 2
-    assert table.h >= 80 and log_box.h >= 80
+    assert table.h >= 80
     assert progress.h < 48
 
 
@@ -372,6 +378,90 @@ def _paint_failures(window, count: int, *, running: bool = False, long_error: st
     QTest.qWait(80)
 
 
+def test_archive_log_state_matches_task_and_idle_is_compact(tmp_path: Path):
+    """Running must not show idle placeholder; idle log must stay compact."""
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    app, db, window = _seed_layout_window(tmp_path)
+    window.resize(1280, 720)
+    window.show()
+    try:
+        _wait(window, "typeof S!=='undefined' && S.assets.length>=1 && !!document.getElementById('custom-nav')")
+        _evaluate(window, "document.getElementById('custom-nav').click()")
+        _wait(window, "!document.getElementById('custom-space').hidden && !!document.getElementById('archive-start')")
+        _evaluate(window, "refreshArchive = async () => {}; archivePulling = true; archiveEpoch = 1e15;")
+        _evaluate(
+            window,
+            "renderArchive("
+            + json.dumps(
+                {
+                    "stats": {"total": 0, "compressed": 0, "skipped": 0, "failed": 0},
+                    "items": [],
+                    "logs": [],
+                    "progress": "",
+                    "running": False,
+                    "page": 0,
+                    "pages": 1,
+                    "open_token": "",
+                },
+                ensure_ascii=False,
+            )
+            + ")"
+        )
+        QTest.qWait(80)
+        idle = json.loads(_evaluate(window, _LAYOUT_JS) or "{}")
+        assert "error" not in idle, idle
+        assert "尚未执行任务" in idle["logText"]
+        assert idle["log"]["h"] <= 56, idle["log"]
+        assert _evaluate(window, "document.querySelector('#custom-space .custom-log-panel').dataset.state") == "idle"
+        assert window.grab().save(str(EVIDENCE / "idle-compact-1280.png"))
+
+        _evaluate(
+            window,
+            "renderArchive("
+            + json.dumps(
+                {
+                    "stats": {"total": 0, "compressed": 0, "skipped": 0, "failed": 0},
+                    "items": [],
+                    "logs": [],
+                    "progress": "正在检查已注册 Mod…",
+                    "running": True,
+                    "page": 0,
+                    "pages": 1,
+                    "open_token": "",
+                },
+                ensure_ascii=False,
+            )
+            + ")"
+        )
+        QTest.qWait(80)
+        running = json.loads(_evaluate(window, _LAYOUT_JS) or "{}")
+        assert "error" not in running, running
+        assert "尚未执行任务" not in running["logText"]
+        assert "正在检查已注册 Mod" in running["logText"] or "正在等待日志" in running["logText"]
+        assert _evaluate(window, "document.querySelector('#custom-space .custom-log-panel').dataset.state") == "running"
+        assert running["log"]["h"] >= 56
+        assert running["start"]["vis"]
+        assert _evaluate(
+            window,
+            "(()=>{const r=document.getElementById('archive-format').getBoundingClientRect();"
+            "const b=document.querySelector('#custom-space .custom-settings-body').getBoundingClientRect();"
+            "return r.bottom<=b.bottom+1 && r.height>0;})()",
+        )
+        assert window.grab().save(str(EVIDENCE / "running-waiting-1280.png"))
+
+        # Common settings visible at 1280 without requiring advanced open.
+        assert _evaluate(window, "document.getElementById('archive-level').getBoundingClientRect().height > 0")
+        assert _evaluate(window, "!!document.querySelector('#custom-space .archive-advanced')")
+    finally:
+        window.close()
+        for _ in range(50):
+            if not window.isVisible():
+                break
+            QTest.qWait(20)
+        db.close()
+        DatabaseManager.reset_instance()
+
+
 def test_archive_failure_counts_keep_approved_layout(tmp_path: Path):
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     app, db, window = _seed_layout_window(tmp_path)
@@ -381,10 +471,11 @@ def test_archive_failure_counts_keep_approved_layout(tmp_path: Path):
         _wait(window, "typeof S!=='undefined' && S.assets.length>=1 && !!document.getElementById('custom-nav')")
         _evaluate(window, "document.getElementById('custom-nav').click()")
         _wait(window, "!document.getElementById('custom-space').hidden && !!document.getElementById('archive-start')")
-        _evaluate(window, "refreshArchive = async () => {}; archivePulling = true;")
+        _evaluate(window, "refreshArchive = async () => {}; archivePulling = true; archiveEpoch = 1e15;")
         long_error = "压缩工具退出码 1：" + ("很长错误" * 40)
         for count in (0, 1, 17, 100):
             _paint_failures(window, count, long_error=long_error if count else "")
+            _evaluate(window, "archivePulling = true; archiveEpoch = 1e15;")
             geom = json.loads(_evaluate(window, _LAYOUT_JS) or "{}")
             assert "error" not in geom, geom
             _assert_archive_geometry(geom, failures=count, long_error=long_error if count else "")

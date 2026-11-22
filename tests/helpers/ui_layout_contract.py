@@ -75,7 +75,9 @@ def archive_workspace_rects(
     settings = Rect(16, 72, 390, 520)
     records_body_h = min(420.0, row_height * max(failure_rows, 1)) if scroll_failures else row_height * max(failure_rows, 1)
     records = Rect(418, 72, vw - 434, 88 + records_body_h)
-    log = Rect(16, 608, vw - 32, 148)
+    # Idle/compact log is content-sized; active states expand up to ~160px.
+    # Geometry helpers use the active upper bound so containment checks stay valid.
+    log = Rect(16, 608, vw - 32, 160)
     page = Rect(0, 0, vw, vh)
     return {
         "page": page,

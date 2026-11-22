@@ -2,6 +2,7 @@ let acquisitionData=null, acquisitionSubmitting=false, acquisitionSignature=null
 const acquisitionPages=new Map();
 function showSpace(space) {
   if(space!=='deployment'&&typeof closeDeploymentInspector==='function')closeDeploymentInspector(false);
+  if(space!=='deployment'&&typeof closeOrderMenus==='function')closeOrderMenus();
   if($('library-filter-menu').matches(':popover-open'))$('library-filter-menu').hidePopover();
   S.space=space;
   if(bridge?.remember_session&&S.snapshot)bridge.remember_session($('game').value,space);
@@ -42,12 +43,15 @@ async function refreshAcquisition() {
     if(data.import_allowed) {
       document.querySelector('.readonly-note').textContent='资源保存在现有归档库';
     }
-    $('sync-note').textContent=data.sync_allowed?'扫描当前游戏全部本地订阅内容；原服务按 Steam 时间戳处理新增、更新与跳过，保留受保护资源。':'当前只读或未配置来源服务';
+    $('sync-note').textContent=data.sync_allowed?'扫描当前游戏本地 Workshop 订阅：按 Steam 时间戳同步新增/更新并跳过未变化项，不部署。':'当前只读或未配置 Workshop 来源目录';
     const signature=JSON.stringify([data.tasks,[...acquisitionPages]]);
     if(signature!==acquisitionSignature){
     const expanded=new Set([...$('acquisition-tasks').querySelectorAll('details[open]')].map(d=>d.dataset.taskDetail));
     acquisitionSignature=signature;
-    $('acquisition-tasks').innerHTML=data.tasks.slice().reverse().map(job=>`<article class="acquisition-task"><div><span class="badge ${job.state==='success'?'deployed':''}">${escape({running:'执行中',success:'成功',failed:'失败',duplicate:'已存在',partial:'部分完成'}[job.state]||job.state)}</span><strong>${escape(job.name)}</strong><small>${escape(job.game_name)} · ${({'import-folder':'目录导入','import-zip':'压缩包导入','registration-save':'来源注册','content-add':'补齐本体','content-rescan':'重新识别内容','source-sync':'Steam 来源元数据同步','workshop-sync':'Workshop 原生同步','offline-register':'Nexus 离线网页批量注册','batch-share-register':'智能批量注册'}[job.action]||job.action)}</small></div><p>${escape(job.message)}${job.state==='running'&&Number.isFinite(job.percent)?` · ${job.percent}%`:''}</p>${job.items?.length?`<details data-task-detail="${escape(job.id)}" ${expanded.has(job.id)?'open':''}><summary>逐项结果 · ${job.items.length}</summary>${workshopItemMarkup(job.items.slice((acquisitionPages.get(job.id)||0)*100,((acquisitionPages.get(job.id)||0)+1)*100),job.game)}${job.items.length>100?`<div class="task-pages"><button data-result-page="${escape(job.id)}" data-delta="-1" ${(acquisitionPages.get(job.id)||0)===0?'disabled':''}>上一页</button><span>${(acquisitionPages.get(job.id)||0)+1} / ${Math.ceil(job.items.length/100)}</span><button data-result-page="${escape(job.id)}" data-delta="1" ${((acquisitionPages.get(job.id)||0)+1)*100>=job.items.length?'disabled':''}>下一页</button></div>`:''}</details>`:''}${job.action==='offline-register'&&job.items?.length?`<button data-offline-result="${escape(job.id)}">查看完整注册结果</button>`:''}${job.internal_id&&job.state!=='failed'?`<button data-task-view="${escape(job.id)}">在资产库查看</button>`:''}</article>`).join('')||'<p class="quiet">尚无提交的任务。导入或同步完成后，结果会保留在这里。</p>';
+    const tasks=data.tasks||[];
+    const box=$('acquisition-tasks');
+    box.dataset.empty=tasks.length?'false':'true';
+    box.innerHTML=tasks.length?tasks.slice().reverse().map(job=>`<article class="acquisition-task" data-state="${escape(job.state||'')}"><div><span class="badge ${job.state==='success'?'deployed':''}" data-state="${escape(job.state||'')}">${escape({running:'执行中',success:'成功',failed:'失败',duplicate:'已存在',partial:'部分完成'}[job.state]||job.state)}</span><strong>${escape(job.name)}</strong><small>${escape(job.game_name)} · ${({'import-folder':'目录导入','import-zip':'压缩包导入','registration-save':'来源注册','content-add':'补齐本体','content-rescan':'重新识别内容','source-sync':'Steam 来源元数据同步','workshop-sync':'Workshop 原生同步','offline-register':'Nexus 离线网页批量注册','batch-share-register':'智能批量注册'}[job.action]||job.action)}</small></div><p>${escape(job.message)}${job.state==='running'&&Number.isFinite(job.percent)?` · ${job.percent}%`:''}</p>${job.items?.length?`<details data-task-detail="${escape(job.id)}" ${expanded.has(job.id)?'open':''}><summary>逐项结果 · ${job.items.length}</summary>${workshopItemMarkup(job.items.slice((acquisitionPages.get(job.id)||0)*100,((acquisitionPages.get(job.id)||0)+1)*100),job.game)}${job.items.length>100?`<div class="task-pages"><button data-result-page="${escape(job.id)}" data-delta="-1" ${(acquisitionPages.get(job.id)||0)===0?'disabled':''}>上一页</button><span>${(acquisitionPages.get(job.id)||0)+1} / ${Math.ceil(job.items.length/100)}</span><button data-result-page="${escape(job.id)}" data-delta="1" ${((acquisitionPages.get(job.id)||0)+1)*100>=job.items.length?'disabled':''}>下一页</button></div>`:''}</details>`:''}${job.action==='offline-register'&&job.items?.length?`<button data-offline-result="${escape(job.id)}">查看完整注册结果</button>`:''}${job.internal_id&&job.state!=='failed'?`<button data-task-view="${escape(job.id)}">在资产库查看</button>`:''}</article>`).join(''):'<p class="acquisition-empty">尚无任务。同步或注册完成后，状态会保留在这里。</p>';
     }
   } catch(error){$('acquisition-message').textContent='读取任务失败：'+error.message;}
 }
