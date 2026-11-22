@@ -134,6 +134,10 @@ class LibraryBridge(QObject):
         self._order_errors = {}
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(4)
+        # Order/snapshot writes must not queue behind cover-decode workers on the
+        # shared pool — 40+ WH3 covers otherwise pin orderSaving for tens of seconds.
+        self._order_pool = QThreadPool(self)
+        self._order_pool.setMaxThreadCount(1)
         self._lock = RLock()
         self._assets = {}
         self._requests = set()
@@ -185,6 +189,20 @@ class LibraryBridge(QObject):
                     self._generation += 1
                     self._game = str(args['game'])
                     args['_generation'] = self._generation
+            # Version-only deployment reads are part of the order-save pipeline.
+            # Running them on the shared pool under WebEngine processEvents has
+            # the same cross-thread collapse as order-save (seconds→tens of seconds).
+            if operation == 'deployment' and args.get('diagnose') is False:
+                try:
+                    result = self.execute(operation, args)
+                    message = {'request': request_id, 'result': result}
+                except Exception as exc:
+                    message = {'request': request_id, 'error': str(exc)}
+                finally:
+                    with self._lock:
+                        self._requests.discard(request_id)
+                self.response.emit(json.dumps(message, ensure_ascii=False))
+                return
             self.pool.start(_Task(self, request_id, operation, args))
         except Exception as exc:
             self.response.emit(json.dumps({'request': request_id, 'error': str(exc)}))
@@ -330,6 +348,27 @@ class LibraryBridge(QObject):
                 start_acquisition(self,request_id,action,args)
             elif action in {'deploy', 'redeploy', 'undeploy'}:
                 self._start_deploy(request_id, action, args)
+            elif action in ORDER_ACTIONS:
+                # WebChannel slots run on the GUI thread. Order-save must stay
+                # there: the same work on a QThreadPool worker collapses to
+                # tens of seconds while Qt processEvents/WebEngine pumps
+                # (cross-thread SQLite/IO under the UI event loop). Main-thread
+                # save stays ~0.1s for 43 WH3 members.
+                from contextlib import nullcontext
+                try:
+                    with self.resources.bind() if self.resources else nullcontext():
+                        result = self.execute_command(action, args)
+                    message = {'request': request_id, 'result': result}
+                except Exception as exc:
+                    message = {'request': request_id, 'error': str(exc)}
+                finally:
+                    with self._lock:
+                        self._busy.discard(args['_busy_key'])
+                        self._requests.discard(request_id)
+                self.response.emit(json.dumps(message, ensure_ascii=False))
+                return
+            elif action in SNAPSHOT_ACTIONS:
+                self._order_pool.start(_CommandTask(self, request_id, action, args))
             else:
                 self.pool.start(_CommandTask(self, request_id, action, args))
         except Exception as exc:
@@ -828,8 +867,11 @@ class LibraryBridge(QObject):
                         return result
                 raise RuntimeError('数据库正在变化，请刷新后重试')
         if operation=='deployment':
+            diagnose = args.get('diagnose', True)
+            if diagnose is not True and diagnose is not False:
+                diagnose = True
             with self._lock,self.adapter.db._lock:
-                return order_state(self,args)
+                return order_state(self,args,diagnose=bool(diagnose))
         if operation == 'app-settings':
             return app_settings_state(self)
         if operation == 'game-config':
@@ -1050,7 +1092,7 @@ class LibraryBridge(QObject):
         with self._lock:
             if self._busy or self._jobs or self._requests:
                 return True
-        return self.pool.activeThreadCount() > 0
+        return self.pool.activeThreadCount() > 0 or self._order_pool.activeThreadCount() > 0
 
     def abandon_frontend_session(self, *, reason: str = '') -> dict:
         """Drop orphaned page request ids after the renderer dies.
@@ -1066,7 +1108,12 @@ class LibraryBridge(QObject):
             jobs = len(self._jobs)
             self._requests.clear()
             bumped = False
-            if not busy and not self._jobs and self.pool.activeThreadCount() == 0:
+            if (
+                not busy
+                and not self._jobs
+                and self.pool.activeThreadCount() == 0
+                and self._order_pool.activeThreadCount() == 0
+            ):
                 self._generation += 1
                 bumped = True
         logger.info(
@@ -1087,11 +1134,12 @@ class LibraryBridge(QObject):
         if archive is not None:
             archive.stop()
         self.pool.clear()
+        self._order_pool.clear()
         # Do not kill a deployment thread midway through copy/restore. Refuse
         # the close while it finishes against its original frozen identity.
         jobs_idle = all(worker.wait(50) for worker in list(self._jobs.values()))
         archive_idle = archive.idle(3) if archive is not None else True
-        pool_idle = self.pool.waitForDone(5000)
+        pool_idle = self.pool.waitForDone(5000) and self._order_pool.waitForDone(5000)
         # Match frontend_work_active: _busy covers accepted work that has not
         # yet cleared its slot (deploy/register/archive bookkeeping).
         with self._lock:

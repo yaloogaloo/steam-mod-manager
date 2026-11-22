@@ -652,15 +652,7 @@ public partial class MainWindow : Window
                     Directory.CreateDirectory(reveal);
                     snapshot["scenario"] = RunOpenPathScenario(reveal);
                 }
-                            else if (string.Equals(_options.Scenario, "library-status-filter", StringComparison.OrdinalIgnoreCase))
-            {
-                snapshot["scenario"] = await RunLibraryStatusFilterScenarioAsync(sceneDir);
-                if (snapshot["scenario"] is Dictionary<string, object?> statusRow
-                    && statusRow.TryGetValue("ok", out var statusOk)
-                    && statusOk is true)
-                    snapshot["ok"] = true;
-            }
-            else if (string.Equals(_options.Scenario, "active-shutdown", StringComparison.OrdinalIgnoreCase))
+                else if (string.Equals(_options.Scenario, "active-shutdown", StringComparison.OrdinalIgnoreCase))
                 {
                     snapshot["activeShutdown"] = await RunActiveShutdownAsync();
                     snapshot["ok"] = snapshot["activeShutdown"] is Dictionary<string, object?> row
@@ -855,12 +847,36 @@ public partial class MainWindow : Window
                     && wh3Ok is true)
                     snapshot["ok"] = true;
             }
+            else if (string.Equals(_options.Scenario, "wh3-order-ux", StringComparison.OrdinalIgnoreCase))
+            {
+                snapshot["scenario"] = await RunWh3OrderUxScenarioAsync(sceneDir);
+                if (snapshot["scenario"] is Dictionary<string, object?> orderUx
+                    && orderUx.TryGetValue("ok", out var orderOk)
+                    && orderOk is true)
+                    snapshot["ok"] = true;
+            }
+            else if (string.Equals(_options.Scenario, "wh3-order-gui-block", StringComparison.OrdinalIgnoreCase))
+            {
+                snapshot["scenario"] = await RunWh3OrderGuiBlockScenarioAsync(sceneDir);
+                if (snapshot["scenario"] is Dictionary<string, object?> guiBlock
+                    && guiBlock.TryGetValue("ok", out var guiOk)
+                    && guiOk is true)
+                    snapshot["ok"] = true;
+            }
             else if (string.Equals(_options.Scenario, "inspector-latency", StringComparison.OrdinalIgnoreCase))
             {
                 snapshot["scenario"] = await RunInspectorLatencyScenarioAsync(sceneDir);
                 if (snapshot["scenario"] is Dictionary<string, object?> inspRow
                     && inspRow.TryGetValue("ok", out var inspOk)
                     && inspOk is true)
+                    snapshot["ok"] = true;
+            }
+            else if (string.Equals(_options.Scenario, "library-status-filter", StringComparison.OrdinalIgnoreCase))
+            {
+                snapshot["scenario"] = await RunLibraryStatusFilterScenarioAsync(sceneDir);
+                if (snapshot["scenario"] is Dictionary<string, object?> statusRow
+                    && statusRow.TryGetValue("ok", out var statusOk)
+                    && statusOk is true)
                     snapshot["ok"] = true;
             }
             else if (string.Equals(_options.Scenario, "active-shutdown", StringComparison.OrdinalIgnoreCase))
@@ -1084,6 +1100,12 @@ public partial class MainWindow : Window
 
     [DllImport("user32.dll")]
     static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("user32.dll")]
+    static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
@@ -1779,7 +1801,7 @@ public partial class MainWindow : Window
         return report;
     }
 
-        async Task<object?> RunLibraryStatusFilterScenarioAsync(string sceneDir)
+    async Task<object?> RunLibraryStatusFilterScenarioAsync(string sceneDir)
     {
         var report = new Dictionary<string, object?> { ["ok"] = false };
         try
@@ -1862,7 +1884,8 @@ public partial class MainWindow : Window
         }
         return report;
     }
-async Task<object?> RunInspectorLatencyScenarioAsync(string sceneDir)
+
+    async Task<object?> RunInspectorLatencyScenarioAsync(string sceneDir)
     {
         var report = new Dictionary<string, object?> { ["ok"] = false };
         try
@@ -2005,6 +2028,497 @@ async Task<object?> RunInspectorLatencyScenarioAsync(string sceneDir)
                 ["noAuthFalsePositives"] = summary is Dictionary<string, object?> s2 && AsNum(s2.TryGetValue("authWarnCount", out var a1) ? a1 : null) == 0,
                 ["noDomWarnings"] = summary is Dictionary<string, object?> s3 && AsNum(s3.TryGetValue("domWarn", out var d1) ? d1 : null) == 0,
             };
+        }
+        catch (Exception ex)
+        {
+            report["ok"] = false;
+            report["error"] = ex.Message;
+        }
+        return report;
+    }
+
+    async Task<object?> RunWh3OrderGuiBlockScenarioAsync(string sceneDir)
+    {
+        // Official host proof: a 2s order-save delay lives in the Python
+        // smm_runtime process. WPF UI + WebView2 renderer must keep beating.
+        var report = new Dictionary<string, object?> { ["ok"] = false };
+        var wpfBeats = new List<double>();
+        var wpfTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(50)
+        };
+        var wpfWatch = System.Diagnostics.Stopwatch.StartNew();
+        wpfTimer.Tick += (_, _) => wpfBeats.Add(wpfWatch.Elapsed.TotalMilliseconds);
+        static double AsNum(object? value) => value switch
+        {
+            null => 0,
+            double d => d,
+            float f => f,
+            int i => i,
+            long l => l,
+            decimal m => (double)m,
+            string s when double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n) => n,
+            JsonElement je when je.ValueKind == JsonValueKind.Number => je.GetDouble(),
+            JsonElement je when je.ValueKind == JsonValueKind.String && double.TryParse(je.GetString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n) => n,
+            _ => Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture)
+        };
+        try
+        {
+            if (_options.ClientWidth > 0 && _options.ClientHeight > 0)
+                await MatchCssViewportAsync();
+
+            await EvalVoid("document.getElementById('game').value='1142710';document.getElementById('game').dispatchEvent(new Event('change'));");
+            for (var i = 0; i < 120; i++)
+            {
+                var ready = await EvalObject("document.getElementById('game').value==='1142710' && Array.isArray(S.assets) && S.assets.length>=40");
+                if (ready.ValueKind is JsonValueKind.True) break;
+                await Task.Delay(100);
+            }
+            await EvalVoid("document.getElementById('deployment-nav').click();if(typeof selectWorkbench==='function')selectWorkbench('current');");
+            for (var i = 0; i < 120; i++)
+            {
+                var ready = await EvalObject("S.space==='deployment' && deploymentData && deploymentData.enabled && (deploymentData.rows||[]).length>=40");
+                if (ready.ValueKind is JsonValueKind.True) break;
+                await Task.Delay(100);
+            }
+
+            var orderPath = await EvalObject("deploymentData.order_path||''");
+            var orderPathText = orderPath.GetString() ?? "";
+            var beforeBytes = orderPathText.Length > 0 && File.Exists(orderPathText)
+                ? await File.ReadAllBytesAsync(orderPathText)
+                : Array.Empty<byte>();
+            var beforeOrder = JsonElementToObject(await EvalObject("deploymentData.order.slice()"));
+            var beforeVersion = await EvalObject("deploymentData.version");
+
+            await EvalVoid(
+                "(()=>{window.__guiHb={t:[],maxGap:0,last:performance.now()};" +
+                "window.__guiHb.timer=setInterval(()=>{const n=performance.now();" +
+                "const gap=n-window.__guiHb.last;if(gap>window.__guiHb.maxGap)window.__guiHb.maxGap=gap;" +
+                "window.__guiHb.last=n;window.__guiHb.t.push(n);},50);" +
+                "window.__guiSaveStates=[];" +
+                "window.__guiSaveTimer=setInterval(()=>{window.__guiSaveStates.push({" +
+                "t:performance.now(),state:document.getElementById('order-save-status')?.dataset.state||''," +
+                "saving:!!orderSaving,pending:!!orderPending});},80);})()");
+
+            wpfTimer.Start();
+            var mid = await EvalObject("deploymentData.order[Math.min(20,deploymentData.order.length-1)]");
+            var midId = mid.GetString() ?? "";
+            var clickAt = wpfWatch.Elapsed.TotalMilliseconds;
+            await EvalVoid(
+                "document.querySelector('[data-order-id=\"" + midId + "\"] [data-order-up]:not(:disabled)')?.click()");
+
+            // Non-dangerous UI while save is delayed: scroll + focus search + WPF resize pulse.
+            string midDelayState = "";
+            var midFileUnchanged = true;
+            var scrollOk = false;
+            var searchFocusOk = false;
+            for (var i = 0; i < 40; i++)
+            {
+                var scrollTop = 180 + (i % 5) * 20;
+                await EvalVoid(
+                    "document.getElementById('deployment-list').scrollTop=" + scrollTop + ";" +
+                    "document.getElementById('order-search')?.focus({preventScroll:true});");
+                if (i == 8)
+                {
+                    Width = Math.Abs(Width - 1728) < 0.5 ? 1700 : 1728;
+                    var st = JsonElementToObject(await EvalObject(
+                        "({state:document.getElementById('order-save-status')?.dataset.state||''," +
+                        "saving:!!orderSaving,scroll:document.getElementById('deployment-list').scrollTop," +
+                        "active:(document.activeElement&&document.activeElement.id)||''})"));
+                    if (st is Dictionary<string, object?> midMap)
+                    {
+                        midDelayState = Convert.ToString(midMap.TryGetValue("state", out var s) ? s : "") ?? "";
+                        scrollOk = AsNum(midMap.TryGetValue("scroll", out var sc) ? sc : null) >= 180;
+                        searchFocusOk = string.Equals(
+                            Convert.ToString(midMap.TryGetValue("active", out var a) ? a : ""),
+                            "order-search",
+                            StringComparison.Ordinal);
+                    }
+                    if (orderPathText.Length > 0 && File.Exists(orderPathText) && beforeBytes.Length > 0)
+                    {
+                        var midBytes = await File.ReadAllBytesAsync(orderPathText);
+                        midFileUnchanged = beforeBytes.Length == midBytes.Length
+                            && beforeBytes.SequenceEqual(midBytes);
+                    }
+                }
+                await Task.Delay(50);
+            }
+
+            for (var i = 0; i < 120; i++)
+            {
+                var settled = await EvalObject("!orderSaving && !orderPending");
+                if (settled.ValueKind is JsonValueKind.True) break;
+                await Task.Delay(50);
+            }
+            var settleAt = wpfWatch.Elapsed.TotalMilliseconds;
+            wpfTimer.Stop();
+
+            var hb = JsonElementToObject(await EvalObject(
+                "({maxGap:window.__guiHb?.maxGap||0,beats:(window.__guiHb?.t||[]).length," +
+                "states:(window.__guiSaveStates||[]).slice(),state:document.getElementById('order-save-status')?.dataset.state||''," +
+                "order:deploymentData.order.slice(),version:deploymentData.version})"));
+            await EvalVoid(
+                "clearInterval(window.__guiHb?.timer);clearInterval(window.__guiSaveTimer);" +
+                "window.__guiHb=null;window.__guiSaveStates=null;");
+
+            // Second reorder after delayed save — version ownership must still accept it.
+            var mid2 = await EvalObject("deploymentData.order[Math.min(15,deploymentData.order.length-1)]");
+            var mid2Id = mid2.GetString() ?? "";
+            await EvalVoid(
+                "document.querySelector('[data-order-id=\"" + mid2Id + "\"] [data-order-down]:not(:disabled)')?.click()");
+            for (var i = 0; i < 80; i++)
+            {
+                var settled = await EvalObject("!orderSaving && !orderPending");
+                if (settled.ValueKind is JsonValueKind.True) break;
+                await Task.Delay(50);
+            }
+            var afterSecond = JsonElementToObject(await EvalObject(
+                "({order:deploymentData.order.slice(),state:document.getElementById('order-save-status')?.dataset.state||''," +
+                "version:deploymentData.version})"));
+
+            var fileMatches = false;
+            if (orderPathText.Length > 0 && File.Exists(orderPathText) && afterSecond is Dictionary<string, object?> afterMap)
+            {
+                try
+                {
+                    var disk = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
+                        await File.ReadAllTextAsync(orderPathText));
+                    if (disk != null && disk.TryGetValue("order", out var diskOrder)
+                        && afterMap.TryGetValue("order", out var uiOrderObj))
+                    {
+                        var diskList = JsonSerializer.Deserialize<List<string>>(diskOrder.GetRawText()) ?? new();
+                        var uiList = uiOrderObj as IEnumerable<object?>;
+                        var uiStrings = uiList?.Select(x => Convert.ToString(x) ?? "").ToList() ?? new List<string>();
+                        fileMatches = diskList.SequenceEqual(uiStrings);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    report["fileError"] = ex.Message;
+                }
+            }
+
+            double wpfMaxGap = 0;
+            for (var i = 1; i < wpfBeats.Count; i++)
+                wpfMaxGap = Math.Max(wpfMaxGap, wpfBeats[i] - wpfBeats[i - 1]);
+
+            var jsMaxGap = hb is Dictionary<string, object?> hbMap
+                ? AsNum(hbMap.TryGetValue("maxGap", out var g) ? g : null)
+                : 9999;
+            var earlySaved = false;
+            if (hb is Dictionary<string, object?> hbStates
+                && hbStates.TryGetValue("states", out var statesObj)
+                && statesObj is IEnumerable<object?> states)
+            {
+                foreach (var row in states)
+                {
+                    if (row is not Dictionary<string, object?> st) continue;
+                    var state = Convert.ToString(st.TryGetValue("state", out var s) ? s : "") ?? "";
+                    var saving = st.TryGetValue("saving", out var sav) && sav is true;
+                    // Must never present「已保存」while the Bridge still holds orderSaving.
+                    if (saving && string.Equals(state, "saved", StringComparison.Ordinal))
+                        earlySaved = true;
+                }
+            }
+
+            var uiResponsive = jsMaxGap < 500 && wpfMaxGap < 500;
+            var midSaving = string.Equals(midDelayState, "saving", StringComparison.Ordinal);
+            var finalOk = fileMatches && !earlySaved && midSaving && midFileUnchanged
+                && uiResponsive && scrollOk && searchFocusOk
+                && afterSecond is Dictionary<string, object?> fin
+                && string.Equals(Convert.ToString(fin.TryGetValue("state", out var fs) ? fs : ""), "saved", StringComparison.Ordinal);
+
+            report["ok"] = finalOk;
+            report["threadModel"] = new Dictionary<string, object?>
+            {
+                ["host"] = "WPF+WebView2",
+                ["bridgeProcess"] = "desktop.smm_runtime (separate Python)",
+                ["bridgeDispatchThread"] = "Python Qt GUI thread via PipeSession QueuedConnection",
+                ["wpfUiThread"] = "does not run order-save; only forwards pipe messages",
+                ["qtWebEngineNote"] = "Qt WebChannel slots share the Qt GUI thread; not this host",
+            };
+            report["timing"] = new Dictionary<string, object?>
+            {
+                ["clickToSettleMs"] = settleAt - clickAt,
+                ["jsHeartbeatMaxGapMs"] = jsMaxGap,
+                ["wpfHeartbeatMaxGapMs"] = wpfMaxGap,
+                ["wpfBeatCount"] = wpfBeats.Count,
+            };
+            report["midDelay"] = new Dictionary<string, object?>
+            {
+                ["saveState"] = midDelayState,
+                ["fileUnchanged"] = midFileUnchanged,
+                ["scrollOk"] = scrollOk,
+                ["searchFocusOk"] = searchFocusOk,
+            };
+            report["checks"] = new Dictionary<string, object?>
+            {
+                ["uiResponsive"] = uiResponsive,
+                ["noEarlySaved"] = !earlySaved,
+                ["midSaving"] = midSaving,
+                ["midFileUnchanged"] = midFileUnchanged,
+                ["fileMatches"] = fileMatches,
+                ["secondReorderSaved"] = afterSecond is Dictionary<string, object?> a2
+                    && string.Equals(Convert.ToString(a2.TryGetValue("state", out var s2) ? s2 : ""), "saved", StringComparison.Ordinal),
+                ["versionChanged"] = !string.Equals(
+                    Convert.ToString(beforeVersion.ValueKind == JsonValueKind.String ? beforeVersion.GetString() : beforeVersion.ToString()),
+                    Convert.ToString(afterSecond is Dictionary<string, object?> a3 && a3.TryGetValue("version", out var v) ? v : null),
+                    StringComparison.Ordinal),
+            };
+            report["beforeOrder"] = beforeOrder;
+            report["afterSecond"] = afterSecond;
+            report["heartbeat"] = hb;
+            await CaptureScene(sceneDir, "wh3_order_gui_block_final");
+        }
+        catch (Exception ex)
+        {
+            report["ok"] = false;
+            report["error"] = ex.Message;
+            HostLog.Write("wh3-order-gui-block-failed", ex.Message);
+        }
+        finally
+        {
+            wpfTimer.Stop();
+        }
+        return report;
+    }
+
+    async Task<object?> RunWh3OrderUxScenarioAsync(string sceneDir)
+    {
+        var report = new Dictionary<string, object?> { ["ok"] = false };
+        try
+        {
+            if (_options.ClientWidth > 0 && _options.ClientHeight > 0)
+                await MatchCssViewportAsync();
+
+            await EvalVoid("document.getElementById('game').value='1142710';document.getElementById('game').dispatchEvent(new Event('change'));");
+            await Task.Delay(600);
+            for (var i = 0; i < 100; i++)
+            {
+                var ready = await EvalObject("document.getElementById('game').value==='1142710' && Array.isArray(S.assets) && S.assets.length>=40");
+                if (ready.ValueKind is JsonValueKind.True) break;
+                await Task.Delay(100);
+            }
+            await EvalVoid("document.getElementById('deployment-nav').click();if(typeof selectWorkbench==='function')selectWorkbench('current');");
+            await Task.Delay(500);
+            for (var i = 0; i < 100; i++)
+            {
+                var ready = await EvalObject("S.space==='deployment' && deploymentData && deploymentData.enabled && (deploymentData.rows||[]).length>=40");
+                if (ready.ValueKind is JsonValueKind.True) break;
+                await Task.Delay(100);
+            }
+
+            await CaptureScene(sceneDir, "wh3_order_ux_initial");
+
+            var layout = JsonElementToObject(await EvalObject(
+                "(()=>{const list=document.getElementById('deployment-list');" +
+                "const top0=list.getBoundingClientRect().top;" +
+                "const h0=document.querySelector('.deployment-heading').getBoundingClientRect().height;" +
+                "setOrderSaveStatus('saving','保存中…');" +
+                "const top1=list.getBoundingClientRect().top;" +
+                "setOrderSaveStatus('saved','已保存');" +
+                "const top2=list.getBoundingClientRect().top;" +
+                "setOrderSaveStatus('error','保存失败');" +
+                "const top3=list.getBoundingClientRect().top;" +
+                "setOrderSaveStatus('saved','已保存');" +
+                "const row=document.querySelector('.deployment-row')?.getBoundingClientRect();" +
+                "return {top0,top1,top2,top3,h0,h1:document.querySelector('.deployment-heading').getBoundingClientRect().height," +
+                "compact:!!document.getElementById('current-deployment-view')?.classList.contains('order-workbench-compact')," +
+                "helpHidden:!!document.getElementById('deployment-help-panel')?.hidden," +
+                "toolbar:!document.getElementById('order-toolbar')?.hidden," +
+                "rowH:row?.height||0,rowCount:(deploymentData.rows||[]).length," +
+                "hasMore:!!document.querySelector('[data-order-more]')," +
+                "hasLegacyTop:!document.querySelector('[data-order-top]')," +
+                "statusH:document.getElementById('deployment-status').getBoundingClientRect().height};})()"));
+
+            await CaptureScene(sceneDir, "wh3_order_ux_status");
+
+            // Search locate
+            await EvalVoid(
+                "(()=>{const name=deploymentData.rows[Math.min(30,deploymentData.rows.length-1)].name;" +
+                "document.getElementById('order-search').value=name;runOrderSearch(name);})()");
+            await Task.Delay(200);
+            var search = JsonElementToObject(await EvalObject(
+                "({hits:orderSearchHits.length,current:!!document.querySelector('.order-search-current')," +
+                "rows:document.querySelectorAll('.deployment-row').length,orderLen:deploymentData.order.length})"));
+            await EvalVoid("document.getElementById('order-search-clear').click()");
+
+            // Continuous up/down without list-top jump
+            await EvalVoid("document.getElementById('deployment-list').scrollTop=320;window.__uxScroll=document.getElementById('deployment-list').scrollTop;");
+            var mid = await EvalObject("deploymentData.order[Math.min(18,deploymentData.order.length-1)]");
+            var midId = mid.GetString() ?? "";
+            for (var i = 0; i < 4; i++)
+            {
+                await EvalVoid(
+                    "document.querySelector('[data-order-id=\"" + midId + "\"] [data-order-up]:not(:disabled)')?.click()");
+                await Task.Delay(60);
+            }
+            for (var i = 0; i < 80; i++)
+            {
+                var settled = await EvalObject("!orderSaving && !orderPending");
+                if (settled.ValueKind is JsonValueKind.True) break;
+                await Task.Delay(50);
+            }
+            var afterMoves = JsonElementToObject(await EvalObject(
+                "({scroll:document.getElementById('deployment-list').scrollTop," +
+                "listTop:document.getElementById('deployment-list').getBoundingClientRect().top," +
+                "order:deploymentData.order.slice(),saveState:document.getElementById('order-save-status')?.dataset.state||''})"));
+            await CaptureScene(sceneDir, "wh3_order_ux_after_moves");
+
+            // Pointer drag via DevTools Input protocol into WebView2 (not DragEvent).
+            await EvalVoid("document.getElementById('deployment-list').scrollTop=0");
+            await Task.Delay(120);
+            var dragGeom = JsonElementToObject(await EvalObject(
+                "(()=>{const rows=[...document.querySelectorAll('.deployment-row')];" +
+                "const handle=rows[3]?.querySelector('.drag-handle');" +
+                "const from=handle?.getBoundingClientRect();" +
+                "const to=rows[8]?.getBoundingClientRect();" +
+                "const hit=from?document.elementFromPoint(from.left+from.width/2, from.top+from.height/2):null;" +
+                "return {fromX:from?(from.left+from.width/2):0,fromY:from?(from.top+from.height/2):0," +
+                "toX:to?(to.left+to.width/2):0,toY:to?(to.top+to.height*0.75):0," +
+                "before:deploymentData.order.slice(),id:rows[3]?.dataset.orderId||''," +
+                "hitHandle:!!(hit&&hit.closest&&hit.closest('.drag-handle'))};})()"));
+            var dragOk = false;
+            var dropLine = false;
+            string? dragError = null;
+            if (dragGeom is Dictionary<string, object?> dg
+                && AsDouble(dg, "fromX") > 0 && AsDouble(dg, "toY") > 0
+                && WebView.CoreWebView2 is not null)
+            {
+                try
+                {
+                    var beforeOrder = dg.TryGetValue("before", out var beforeObj) ? beforeObj : null;
+                    var fx = AsDouble(dg, "fromX");
+                    var fy = AsDouble(dg, "fromY");
+                    var tx = AsDouble(dg, "toX");
+                    var ty = AsDouble(dg, "toY");
+                    await DispatchWebMouseAsync("mouseMoved", fx, fy, 0);
+                    await Task.Delay(40);
+                    await DispatchWebMouseAsync("mousePressed", fx, fy, 1);
+                    await Task.Delay(80);
+                    var pressed = await EvalObject("!!orderDrag");
+                    if (pressed.ValueKind is not JsonValueKind.True)
+                    {
+                        // Fallback: dispatch mouse events at the handle element (still not DragEvent).
+                        await EvalVoid(
+                            "(()=>{const h=document.querySelectorAll('.deployment-row')[3]?.querySelector('.drag-handle');" +
+                            "if(!h)return;const r=h.getBoundingClientRect();const x=r.left+r.width/2,y=r.top+r.height/2;" +
+                            "h.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,cancelable:true,clientX:x,clientY:y,button:0,buttons:1}));})()");
+                        await Task.Delay(40);
+                    }
+                    for (var step = 1; step <= 12; step++)
+                    {
+                        var x = fx + (tx - fx) * step / 12.0;
+                        var y = fy + (ty - fy) * step / 12.0;
+                        await DispatchWebMouseAsync("mouseMoved", x, y, 1);
+                        await EvalVoid(
+                            "document.getElementById('deployment-list').dispatchEvent(new MouseEvent('mousemove',{bubbles:true,cancelable:true,clientX:" +
+                            x.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",clientY:" +
+                            y.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",buttons:1}))");
+                        await Task.Delay(30);
+                    }
+                    dropLine = (await EvalObject("!!orderDrag && !!document.querySelector('.order-drop-before,.order-drop-after')")).ValueKind is JsonValueKind.True;
+                    await CaptureScene(sceneDir, "wh3_order_ux_drag_indicator");
+                    await DispatchWebMouseAsync("mouseReleased", tx, ty, 0);
+                    await EvalVoid(
+                        "document.getElementById('deployment-list').dispatchEvent(new MouseEvent('mouseup',{bubbles:true,cancelable:true,clientX:" +
+                        tx.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",clientY:" +
+                        ty.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",button:0,buttons:0}))");
+                    await Task.Delay(250);
+                    for (var i = 0; i < 80; i++)
+                    {
+                        var settled = await EvalObject("!orderSaving && !orderPending");
+                        if (settled.ValueKind is JsonValueKind.True) break;
+                        await Task.Delay(50);
+                    }
+                    var afterDrag = JsonElementToObject(await EvalObject("deploymentData.order.slice()"));
+                    dragOk = afterDrag is List<object?> afterList
+                        && beforeOrder is List<object?> beforeList
+                        && afterList.Count == beforeList.Count
+                        && !afterList.SequenceEqual(beforeList);
+                }
+                catch (Exception dragEx)
+                {
+                    dragError = dragEx.Message;
+                }
+            }
+            report["dragError"] = dragError;
+            report["dragGeom"] = dragGeom;
+
+            // Rules panel + more menu
+            await EvalVoid("document.getElementById('order-rules-toggle').click()");
+            await Task.Delay(120);
+            var rulesOpen = (await EvalObject("document.getElementById('order-rules-panel').matches(':popover-open')")).ValueKind is JsonValueKind.True;
+            await EvalVoid("document.getElementById('order-rules-panel').hidePopover()");
+            await EvalVoid("document.querySelectorAll('[data-order-more]')[1]?.click()");
+            await Task.Delay(120);
+            var moreOpen = (await EvalObject("document.getElementById('order-more-menu').matches(':popover-open')")).ValueKind is JsonValueKind.True;
+            await EvalVoid("document.getElementById('order-more-menu').hidePopover()");
+
+            // Snapshot tab regression
+            await EvalVoid("document.getElementById('snapshot-tab').click()");
+            await Task.Delay(250);
+            var snapOk = (await EvalObject("workbenchView==='snapshots' && !document.getElementById('order-more-menu').matches(':popover-open')")).ValueKind is JsonValueKind.True;
+            await EvalVoid("document.getElementById('current-deployment-tab').click()");
+            await Task.Delay(200);
+
+            static double AsDouble(Dictionary<string, object?> map, string key)
+                => map.TryGetValue(key, out var v) ? v switch
+                {
+                    double d => d,
+                    int i => i,
+                    long l => l,
+                    float f => f,
+                    _ => 0
+                } : 0;
+
+            static double Num(object? value) => value switch
+            {
+                double d => d,
+                int i => i,
+                long l => l,
+                float f => f,
+                _ => 0
+            };
+
+            var layoutOk = layout is Dictionary<string, object?> L
+                && Math.Abs(Num(L.GetValueOrDefault("top0")) - Num(L.GetValueOrDefault("top1"))) < 0.5
+                && Math.Abs(Num(L.GetValueOrDefault("top0")) - Num(L.GetValueOrDefault("top2"))) < 0.5
+                && Math.Abs(Num(L.GetValueOrDefault("top0")) - Num(L.GetValueOrDefault("top3"))) < 0.5
+                && L.GetValueOrDefault("compact") is true
+                && L.GetValueOrDefault("helpHidden") is true
+                && L.GetValueOrDefault("toolbar") is true
+                && L.GetValueOrDefault("hasMore") is true
+                && L.GetValueOrDefault("hasLegacyTop") is true
+                && Num(L.GetValueOrDefault("rowH")) is >= 68 and <= 90
+                && Num(L.GetValueOrDefault("statusH")) == 0
+                && Num(L.GetValueOrDefault("rowCount")) >= 40;
+
+            var searchOk = search is Dictionary<string, object?> S
+                && Num(S.GetValueOrDefault("hits")) >= 1
+                && S.GetValueOrDefault("current") is true
+                && Num(S.GetValueOrDefault("rows")) == Num(S.GetValueOrDefault("orderLen"));
+
+            report["layout"] = layout;
+            report["search"] = search;
+            report["afterMoves"] = afterMoves;
+            report["dragOk"] = dragOk;
+            report["dropLine"] = dropLine;
+            report["rulesOpen"] = rulesOpen;
+            report["moreOpen"] = moreOpen;
+            report["snapOk"] = snapOk;
+            report["ok"] = layoutOk && searchOk && dragOk && dropLine && rulesOpen && moreOpen && snapOk;
+            report["checks"] = new Dictionary<string, object?>
+            {
+                ["layoutOk"] = layoutOk,
+                ["searchOk"] = searchOk,
+                ["dragOk"] = dragOk,
+                ["dropLine"] = dropLine,
+                ["rulesOpen"] = rulesOpen,
+                ["moreOpen"] = moreOpen,
+                ["snapOk"] = snapOk,
+            };
+            await CaptureScene(sceneDir, "wh3_order_ux_final");
         }
         catch (Exception ex)
         {
@@ -2747,6 +3261,23 @@ async Task<object?> RunInspectorLatencyScenarioAsync(string sceneDir)
     }
 
     Task EvalVoid(string script) => WebView.ExecuteScriptAsync(script);
+
+    async Task DispatchWebMouseAsync(string type, double x, double y, int buttons)
+    {
+        if (WebView.CoreWebView2 is null)
+            return;
+        var payload = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["type"] = type,
+            ["x"] = x,
+            ["y"] = y,
+            ["button"] = "left",
+            ["buttons"] = buttons,
+            ["clickCount"] = type is "mousePressed" or "mouseReleased" ? 1 : 0,
+            ["pointerType"] = "mouse",
+        });
+        await WebView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", payload);
+    }
 
     static object? JsonElementToObject(JsonElement element)
     {

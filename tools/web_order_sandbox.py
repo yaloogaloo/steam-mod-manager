@@ -62,7 +62,7 @@ def verify(window,resources):
         for _ in range(600):
             if js(condition):return
             QTest.qWait(15);time.sleep(.01)
-        raise TimeoutError(condition+': '+str(js("$('deployment-status').textContent")))
+        raise TimeoutError(condition+': '+str(js("($('order-save-status')||{}).textContent+'|'+$('deployment-status').textContent")))
     def capture(name):
         window.grab().save(str(output/(name+'.png')))
         report['stages'][name]={'order':json.loads(json_path.read_text('utf8')),'projection':projection.read_text('utf8')}
@@ -75,7 +75,7 @@ def verify(window,resources):
         capture('01-workbench')
         first=js('deploymentData.order[0]');second=js('deploymentData.order[1]')
         js("document.querySelector('[data-order-down]').click()")
-        wait("!orderSaving && $('deployment-status').textContent.includes('完成游戏投影')")
+        wait("!orderSaving && ($('order-save-status').dataset.state==='saved' || ($('order-save-status').title||'').includes('投影'))")
         assert json.loads(json_path.read_text('utf8'))['order']==[second,first]
         text=projection.read_text('utf8');assert text.index('mod "campaign.pack"')<text.index('mod "native.pack"')
         assert 'add_working_directory' in text and 'undeployed.pack' not in text
@@ -84,7 +84,7 @@ def verify(window,resources):
         wait('deploymentData.order[0]==='+json.dumps(second))
         capture('03-reentered')
         # Drive the real HTML drag/drop handlers, then verify the Backend files.
-        js("{const rows=document.querySelectorAll('[data-order-id]');const transfer=new DataTransfer();rows[0].querySelector('.drag-handle').dispatchEvent(new DragEvent('dragstart',{bubbles:true,dataTransfer:transfer}));rows[1].dispatchEvent(new DragEvent('dragover',{bubbles:true,dataTransfer:transfer}));rows[1].dispatchEvent(new DragEvent('drop',{bubbles:true,dataTransfer:transfer}));}")
+        js("{const rows=document.querySelectorAll('[data-order-id]');const transfer=new DataTransfer();const box=rows[1].getBoundingClientRect();const y=box.top+box.height*0.75;rows[0].querySelector('.drag-handle').dispatchEvent(new DragEvent('dragstart',{bubbles:true,dataTransfer:transfer}));rows[1].dispatchEvent(new DragEvent('dragover',{bubbles:true,clientY:y,dataTransfer:transfer}));rows[1].dispatchEvent(new DragEvent('drop',{bubbles:true,clientY:y,dataTransfer:transfer}));}")
         wait('!orderSaving && deploymentData.order[0]==='+json.dumps(first))
         assert json.loads(json_path.read_text('utf8'))['order']==[first,second]
         capture('04-drag-roundtrip')

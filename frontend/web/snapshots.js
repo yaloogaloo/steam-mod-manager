@@ -1,5 +1,5 @@
 let workbenchView='current',snapshotData=null,snapshotSelected=null,snapshotRead=0,snapshotBusy=false,snapshotEdit=null;
-function selectWorkbench(view){closeDeploymentInspector(false);workbenchView=view;$('current-deployment-view').hidden=view!=='current';$('snapshot-view').hidden=view!=='snapshots';$('current-deployment-tab').classList.toggle('active',view==='current');$('snapshot-tab').classList.toggle('active',view==='snapshots');refreshDeployment();}
+function selectWorkbench(view){closeDeploymentInspector(false);if(typeof closeOrderMenus==='function')closeOrderMenus();workbenchView=view;$('current-deployment-view').hidden=view!=='current';$('snapshot-view').hidden=view!=='snapshots';$('current-deployment-tab').classList.toggle('active',view==='current');$('snapshot-tab').classList.toggle('active',view==='snapshots');refreshDeployment();}
 $('current-deployment-tab').onclick=()=>selectWorkbench('current');
 $('snapshot-tab').onclick=()=>selectWorkbench('snapshots');
 

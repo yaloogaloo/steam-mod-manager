@@ -21,7 +21,13 @@ def wh3_row_warning(resources,config,asset):
     return '' if probe.ok else (probe.warning or 'Workshop 资源异常：保留已部署成员，投影可能无法解析')
 
 
-def state(bridge,args):
+def state(bridge,args, *, diagnose: bool = True):
+    """Workbench snapshot.
+
+    ``diagnose=True`` (UI reads) may probe Workshop for WH3 row warnings.
+    Write admission must call ``diagnose=False``: warnings are not part of the
+    version hash, and 40+ probes under the write lock stall order-save.
+    """
     bridge._command_game(args)
     from core.other_game_group import is_other_group_key
     if is_other_group_key(args['game']):
@@ -98,7 +104,7 @@ def state(bridge,args):
         iid=asset.internal_id
         warning='已部署但未启用：按游戏既有规则不参与投影' if str(asset.mod_pk) in inactive else ''
         if iid in unresolved:warning=unresolved[iid]
-        if resources and game==1142710 and not warning:
+        if diagnose and resources and game==1142710 and not warning:
             try:
                 UUID(iid)
                 # Read-only diagnosis only. Never validate_write / never rglob-validate
@@ -127,16 +133,39 @@ def state(bridge,args):
         'retry_projection':bridge._order_errors.get(str(game),'').startswith('顺序 JSON 已保存')}
 
 
+def _probe_order_save_delay(resources) -> float:
+    """Isolation-only artificial delay for GUI-block probes. Never production."""
+    import os
+    import time
+
+    raw = (os.environ.get('SMM_PROBE_ORDER_SAVE_DELAY_MS') or '').strip()
+    if not raw:
+        return 0.0
+    if getattr(resources, 'production', False):
+        raise PermissionError('probe order-save delay refused in production')
+    ms = int(raw)
+    if ms <= 0:
+        return 0.0
+    if ms > 10_000:
+        raise ValueError('probe order-save delay capped at 10000ms')
+    time.sleep(ms / 1000.0)
+    return ms / 1000.0
+
+
 def execute(bridge,action,args):
     from core.other_game_group import is_other_group_key
     if is_other_group_key(args['game']):
         raise PermissionError('「其它」聚合视图不能保存或投影跨游戏加载顺序')
     bridge.adapter._write()
     with bridge._lock,bridge.adapter.db._lock:
-        current=state(bridge,args)
+        # Admission snapshot only — skip WH3 Workshop probes (not in version hash).
+        current=state(bridge,args,diagnose=False)
         if not current['enabled']:raise PermissionError(current['reason'])
         if args.get('version')!=current['version']:raise RuntimeError('已部署成员、顺序或投影文件已变化，请刷新后重试')
         resources=bridge.resources
+        # Delay AFTER admission / BEFORE disk write so probes can observe
+        # orderSaving=true while the order JSON is still the previous revision.
+        probe_delay_s = _probe_order_save_delay(resources) if action == 'order-save' else 0.0
         projection_scope=resources.game_projection(int(args['game']),backup=True) if int(args['game']) in (1158310,281990,1086940) and getattr(resources,'production',False) else nullcontext()
         with resources.bind(),projection_scope:
             backend=get_order_backend(int(args['game']))
@@ -159,5 +188,16 @@ def execute(bridge,action,args):
                 bridge._order_errors[str(args['game'])]='顺序 JSON 已保存，但游戏投影失败；请修复后重试投影：'+str(exc)
                 raise RuntimeError(bridge._order_errors[str(args['game'])]) from exc
             bridge._order_errors.pop(str(args['game']),None)
-        warning=any(row['warning'] for row in current['rows'])
-        return {'game':str(args['game']),'success':True,'message':'顺序已保存；可用资源已投影，请查看成员警告' if warning else '顺序已保存并完成游戏投影'}
+        # Admission snapshot after write — diagnose=False keeps the GUI-thread
+        # save path fast and returns the version the next pending flush needs.
+        latest = state(bridge, args, diagnose=False)
+        payload = {
+            'game': str(args['game']),
+            'success': True,
+            'message': '顺序已保存并完成游戏投影',
+            'version': latest['version'],
+        }
+        # Probe metadata only when an isolation delay was explicitly requested.
+        if probe_delay_s:
+            payload['probe'] = {'delay_s': round(probe_delay_s, 4)}
+        return payload

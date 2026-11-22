@@ -101,14 +101,23 @@ function coverMarkup(a, klass = '') {
 
 function queueCover(a) {
   if (S.covers.has(a.token) || S.coverPending.has(a.token)) return;
+  // WH3/order workbench may rebuild rows while a save is in flight; do not
+  // enqueue more cover reads that contend for the same Bridge/db lock.
+  if (typeof orderSaving !== 'undefined' && (orderSaving || (typeof orderFlushQueued !== 'undefined' && orderFlushQueued))) {
+    if (!S.coverQueue.some(item => item.token === a.token)) S.coverQueue.push(a);
+    return;
+  }
   S.coverPending.add(a.token);
   S.coverQueue.push(a);
   pumpCovers();
 }
 
 function pumpCovers() {
+  if (typeof orderSaving !== 'undefined' && (orderSaving || (typeof orderFlushQueued !== 'undefined' && orderFlushQueued))) return;
   while (S.coverActive < 4 && S.coverQueue.length) {
     const a = S.coverQueue.shift();
+    if (S.covers.has(a.token)) continue;
+    S.coverPending.add(a.token);
     S.coverActive++;
     rpc('cover', {
       token: a.token
