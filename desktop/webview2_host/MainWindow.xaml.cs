@@ -652,7 +652,15 @@ public partial class MainWindow : Window
                     Directory.CreateDirectory(reveal);
                     snapshot["scenario"] = RunOpenPathScenario(reveal);
                 }
-                else if (string.Equals(_options.Scenario, "active-shutdown", StringComparison.OrdinalIgnoreCase))
+                            else if (string.Equals(_options.Scenario, "library-status-filter", StringComparison.OrdinalIgnoreCase))
+            {
+                snapshot["scenario"] = await RunLibraryStatusFilterScenarioAsync(sceneDir);
+                if (snapshot["scenario"] is Dictionary<string, object?> statusRow
+                    && statusRow.TryGetValue("ok", out var statusOk)
+                    && statusOk is true)
+                    snapshot["ok"] = true;
+            }
+            else if (string.Equals(_options.Scenario, "active-shutdown", StringComparison.OrdinalIgnoreCase))
                 {
                     snapshot["activeShutdown"] = await RunActiveShutdownAsync();
                     snapshot["ok"] = snapshot["activeShutdown"] is Dictionary<string, object?> row
@@ -1771,7 +1779,90 @@ public partial class MainWindow : Window
         return report;
     }
 
-    async Task<object?> RunInspectorLatencyScenarioAsync(string sceneDir)
+        async Task<object?> RunLibraryStatusFilterScenarioAsync(string sceneDir)
+    {
+        var report = new Dictionary<string, object?> { ["ok"] = false };
+        try
+        {
+            if (_options.ClientWidth > 0 && _options.ClientHeight > 0)
+                await MatchCssViewportAsync();
+            await EvalVoid("document.getElementById('library-nav')?.click();");
+            await Task.Delay(250);
+            for (var i = 0; i < 50; i++)
+            {
+                var ready = await EvalObject("Array.isArray(S.assets) && S.assets.length > 0");
+                if (ready.ValueKind is JsonValueKind.True) break;
+                await Task.Delay(100);
+            }
+            await EvalVoid(
+                "window.__smmStatusFilter=null;(async()=>{" +
+                "const wait=ms=>new Promise(r=>setTimeout(r,ms));" +
+                "S.browse='all';" +
+                "document.querySelectorAll('[data-browse]').forEach(el=>el.classList.toggle('active',el.dataset.browse==='all'));" +
+                "document.getElementById('search').value='';" +
+                "document.getElementById('type').value='';" +
+                "document.getElementById('platform').value='';" +
+                "document.getElementById('collection').value='';" +
+                "document.getElementById('collection').hidden=true;" +
+                "const opts=[...document.querySelectorAll('#status option')].map(o=>o.value);" +
+                "const allowed=['all','deployed','undeployed','content_missing','disabled'];" +
+                "const removed=['anomaly','invalid','conflict','offline_present','offline_missing','error'];" +
+                "const menuOk=allowed.every(v=>opts.includes(v)) && removed.every(v=>!opts.includes(v)) && opts.length===5;" +
+                "document.getElementById('status').value='offline_present';" +
+                "if(typeof sanitizeLibraryStatusFilter==='function')sanitizeLibraryStatusFilter();" +
+                "filter(); await wait(40);" +
+                "const legacyReset=document.getElementById('status').value==='all';" +
+                "const counts={};" +
+                "for(const value of allowed){" +
+                "  document.getElementById('status').value=value; filter(); await wait(40);" +
+                "  counts[value]=Array.isArray(S.rows)?S.rows.length:0;" +
+                "}" +
+                "document.getElementById('status').value='all'; filter(); await wait(20);" +
+                "const deployedOk=(counts.deployed||0)>=1;" +
+                "const undeployedOk=(counts.undeployed||0)>=1;" +
+                "const missingOk=(counts.content_missing||0)>=1;" +
+                "const disabledOk=(counts.disabled||0)>=1;" +
+                "const allOk=(counts.all||0)>=4;" +
+                "window.__smmStatusFilter={" +
+                "  ok:menuOk&&legacyReset&&allOk&&deployedOk&&undeployedOk&&missingOk&&disabledOk," +
+                "  menuOk,legacyReset,opts,counts,total:S.assets.length,browse:S.browse" +
+                "};" +
+                "})()");
+            Dictionary<string, object?>? summary = null;
+            for (var i = 0; i < 80; i++)
+            {
+                var ready = await EvalObject("window.__smmStatusFilter");
+                if (ready.ValueKind is JsonValueKind.Object)
+                {
+                    summary = JsonElementToObject(ready) as Dictionary<string, object?>;
+                    break;
+                }
+                await Task.Delay(50);
+            }
+            await CaptureScene(sceneDir, "library_status_filter");
+            report["summary"] = summary;
+            report["ok"] = summary is not null
+                && summary.TryGetValue("ok", out var okFlag)
+                && okFlag is true;
+            report["checks"] = new Dictionary<string, object?>
+            {
+                ["menu"] = summary is not null
+                    && summary.TryGetValue("menuOk", out var menu)
+                    && menu is true,
+                ["legacy"] = summary is not null
+                    && summary.TryGetValue("legacyReset", out var legacy)
+                    && legacy is true,
+            };
+        }
+        catch (Exception ex)
+        {
+            report["error"] = ex.Message;
+            report["ok"] = false;
+            HostLog.Write("library-status-filter-scenario-failed", ex.Message);
+        }
+        return report;
+    }
+async Task<object?> RunInspectorLatencyScenarioAsync(string sceneDir)
     {
         var report = new Dictionary<string, object?> { ["ok"] = false };
         try

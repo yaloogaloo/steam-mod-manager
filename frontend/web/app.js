@@ -258,6 +258,7 @@ async function load() {
   closeFileTypeMenu(false);
   closeMoreMenu(false);
   syncGamePicker();
+  sanitizeLibraryStatusFilter();
   S.detailCache.clear();
   const epoch = ++S.epoch;
   const previousCollection = $('collection').value;
@@ -319,9 +320,17 @@ async function load() {
   }
 }
 
+// Primary library status menu only. Removed keys still may exist on assets
+// (filter_keys) for diagnostics, but selecting them must not blank the grid.
+const LIBRARY_STATUS_FILTERS = new Set(['all', 'deployed', 'undeployed', 'content_missing', 'disabled']);
+function sanitizeLibraryStatusFilter() {
+  if (!LIBRARY_STATUS_FILTERS.has($('status').value)) $('status').value = 'all';
+}
+
 function filter() {
   const keptIds = S.selectionIds;
   S.selectionIds = null;
+  sanitizeLibraryStatusFilter();
   const rebuilt = syncSessionOrder();
   const view = viewSignature();
   const viewChanged = view !== S.viewSignature;
