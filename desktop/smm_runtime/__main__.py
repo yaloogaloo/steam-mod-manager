@@ -57,7 +57,12 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("WorkshopLibrary")
 
     from desktop.smm_runtime.winpipe import connect_client
-    handle = connect_client(args.pipe)
+    try:
+        handle = connect_client(args.pipe)
+    except OSError as exc:
+        logging.error("SMM_RUNTIME pipe-open-failed pid=%d pipe=%s win_error=%s",
+                      os.getpid(), args.pipe, getattr(exc, "winerror", None) or exc.errno)
+        return 1
 
     db = None
     resources = None
@@ -160,11 +165,19 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "disconnect":
             if bridge.shutdown():
                 app.quit()
+            else:
+                QTimer.singleShot(200, lambda: dispatch(message))
             return
         try:
             if cmd == "request":
                 bridge.request(params["request_id"], params["operation"], _text(params["arguments"]))
             elif cmd == "command":
+                if params.get("action") == "cloud-command" and request_id.startswith("oauth-"):
+                    from services.cloud_backup.import_trace import trace
+
+                    if params.get("request_id") != request_id:
+                        raise ValueError("OAuth 导入请求 ID 不匹配。")
+                    trace(request_id, "runtime-command", "received")
                 bridge.command(params["request_id"], params["action"], _text(params["arguments"]))
             elif cmd == "acknowledge":
                 bridge.acknowledge(params["request_id"])

@@ -1,11 +1,21 @@
 """Batch browser-save registration in the existing shared Add Mod flow."""
 import json
+import logging
 import time
+from collections import Counter
 from secrets import token_urlsafe
 from PySide6.QtCore import QObject, Slot, Qt
-from services.importers.offline_admission import inspect_page,MissingNexusURL
+from services.importers.offline_admission import OfflinePageRejection, inspect_page
+
+logger = logging.getLogger(__name__)
 
 ACTIONS={'offline-register','pick-offline-pages'}
+CANDIDATE_LABELS={
+    'new':'可注册', 'confirmation':'需确认归属', 'existing':'已存在', 'repeated':'重复网页',
+    'unsupported_format':'格式不支持', 'size_limit':'超出大小限制', 'parse_failed':'解析失败',
+    'file_unavailable':'文件不可用', 'resource_rejected':'资源引用被拒绝',
+    'identity_unrecognized':'来源身份无法识别', 'game_conflict':'游戏归属冲突', 'failed':'检查失败',
+}
 
 
 def preview(bridge,args):
@@ -28,12 +38,18 @@ def preview(bridge,args):
                 repeated=page['url'] in seen;seen.add(page['url']);expected[str(index)]=page
                 row.update(page,state='repeated' if repeated else 'existing' if duplicate else 'confirmation' if page['identity_confirmation']['required'] else 'new',enabled=True,
                            message='同来源有多个网页，请确认保留一个' if repeated else '已存在，提交仅跳过' if duplicate else '待确认归属 · 本体未提供' if page['identity_confirmation']['required'] else '可注册 · 本体未提供')
-            except MissingNexusURL as exc:row.update(message=str(exc),can_supply_url=True)
-            except Exception as exc:row['message']=str(exc)
+            except OfflinePageRejection as exc:
+                row.update(state=exc.state,format=exc.page_format,message=str(exc),can_supply_url=exc.can_supply_url)
+            except Exception:
+                logger.exception('Unexpected Nexus offline preview failure')
+                row['message']='无法完成离线网页检查，请查看运行日志'
+            row['status_label']=CANDIDATE_LABELS[row['state']]
             rows.append(row)
     token=token_urlsafe(24)
     bridge._offline_previews={token:{'game':str(args['game']),'snapshot':args['snapshot'],'created':time.monotonic(),'rows':rows,'expected':expected}}
-    return {'preview':token,'rows':rows,'game':str(args['game'])}
+    counts=Counter(row['state'] for row in rows)
+    summary=[{'state':state,'label':label,'count':counts[state]} for state,label in CANDIDATE_LABELS.items() if counts[state]]
+    return {'preview':token,'rows':rows,'summary':summary,'game':str(args['game'])}
 
 
 def start(bridge,request_id,action,args):

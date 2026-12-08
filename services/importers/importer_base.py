@@ -50,7 +50,7 @@ class ImportContext:
     def is_complete(self) -> bool:
         ctx = self.normalized()
         return (
-            ctx.game_id > 0
+            ctx.game_id != 0
             and bool(ctx.game_name)
             and not is_invalid_game_name(ctx.game_name)
         )
@@ -158,12 +158,15 @@ def require_import_context(
     game_id: int = 0,
     game_name: str = "",
     app_id: int = 0,
+    db: DatabaseManager | None = None,
 ) -> ImportContext | ImportResult:
     """Return a complete context, or an error :class:`ImportResult`."""
     ctx = coerce_import_context(
         context, game_id=game_id, game_name=game_name, app_id=app_id
     )
     if ctx is None or not ctx.is_complete():
+        return ImportResult(success=False, error=MISSING_GAME_CONTEXT)
+    if ctx.game_id < 0 and db is not None and db.get_game(ctx.game_id) is None:
         return ImportResult(success=False, error=MISSING_GAME_CONTEXT)
     return ctx
 
@@ -189,7 +192,7 @@ def resolve_game_for_import(
     if is_invalid_game_name(name):
         name = ""
     if require_context:
-        if gid <= 0 or not name:
+        if gid == 0 or not name:
             return ImportResult(success=False, error=MISSING_GAME_CONTEXT)
         return gid, name
     # Soft path (Steam): prefer context, else keep caller game_name even if

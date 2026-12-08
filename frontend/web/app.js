@@ -70,16 +70,64 @@ const S = {
 };
 let bridge, serial = 0;
 const requests = new Map();
+const requestSession = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+let bridgeTransportError;
 
-function rpc(operation, args = {}, writable = false) {
+function rpc(operation, args = {}, writable = false, options = {}) {
   return new Promise((resolve, reject) => {
-    const id = String(++serial);
-    requests.set(id, {
-      resolve,
-      reject
-    });
-    bridge[writable ? "command" : "request"](id, operation, JSON.stringify(args));
+    if (bridgeTransportError) {
+      reject(bridgeTransportError);
+      return;
+    }
+    const id = options.trace ? `${options.trace}-${requestSession}-${++serial}` : String(++serial);
+    let timer;
+    const settle = (error, result) => {
+      if (!requests.delete(id)) return;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const deadline = milliseconds => {
+      if (!milliseconds) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        settle(Object.assign(new Error('等待 SMM 处理结果超时。请检查文件选择窗口或配置状态后重试。'),
+          {code: 'request_timeout'}));
+      }, milliseconds);
+    };
+    requests.set(id, {settle, progress: phase => {
+      if (phase === 'validating' || phase === 'saving') deadline(options.processingTimeout);
+      options.onProgress?.(phase);
+    }});
+    try {
+      options.onStart?.(id);
+      deadline(options.timeout);
+      bridge[writable ? 'command' : 'request'](id, operation, JSON.stringify(args));
+    } catch (error) {
+      settle(error);
+    }
   });
+}
+
+window.addEventListener('smm-bridge-disconnected', () => {
+  bridgeTransportError = Object.assign(new Error('SMM 后端连接已断开，请重新启动 SMM 后重试。'),
+    {code: 'pipe_disconnected'});
+  for (const pending of requests.values()) pending.settle(bridgeTransportError);
+});
+
+function receiveBridgeResponse(raw) {
+  let message;
+  try { message = JSON.parse(raw); } catch { return; }
+  const pending = requests.get(message?.request);
+  if (!pending) return;
+  if (typeof message.progress === 'string') {
+    pending.progress(message.progress);
+    return;
+  }
+  if (!Object.hasOwn(message, 'error') && !Object.hasOwn(message, 'result')) return;
+  const error = message.error ? Object.assign(new Error(message.error), {code: message.code}) : null;
+  pending.settle(error, message.result);
+  try { bridge.acknowledge(message.request); } catch { /* result already delivered */ }
 }
 
 function size(value) {
@@ -1220,7 +1268,7 @@ document.addEventListener('keydown', e => {
     selectionUI();
     renderGrid();
   }
-  if (e.key === 'Escape' && !$('detail').open) closeInspector();
+  if (e.key === 'Escape' && !$('detail').open && !$('editor').open) closeInspector();
 });
 document.addEventListener('click', e => {
   if (e.target.closest('.description a')) e.preventDefault();
@@ -1283,14 +1331,7 @@ $('library-nav').onclick = () => {
 };
 new QWebChannel(qt.webChannelTransport, async channel => {
   bridge = channel.objects.library;
-  bridge.response.connect(raw => {
-    const message = JSON.parse(raw),
-      pending = requests.get(message.request);
-    if (!pending) return;
-    requests.delete(message.request);
-    bridge.acknowledge(message.request);
-    message.error ? pending.reject(new Error(message.error)) : pending.resolve(message.result);
-  });
+  bridge.response.connect(receiveBridgeResponse);
   try {
     const result = await rpc('bootstrap');
     S.readOnly = result.readOnly;
@@ -1316,26 +1357,124 @@ new QWebChannel(qt.webChannelTransport, async channel => {
 });
 
 let editingAsset;
-function openEditor() {
-  if (S.readOnly || S.busy || !S.details || !S.current) return;
-  editingAsset = {asset: S.current, snapshot: S.snapshot, game: $('game').value, epoch: S.epoch};
-  $('edit-name').value = S.details.editable.display_name;
-  $('edit-description').value = S.details.editable.custom_description;
-  $('edit-notes').value = S.details.editable.user_notes;
-  if(typeof loadAdvancedEditor==='function')loadAdvancedEditor();
-  $('edit-error').textContent = '';
-  $('editor').showModal();
-  if(typeof loadEditorTypes==='function')loadEditorTypes();
-  $('edit-name').focus();
+const editorTextFields = {
+  display_name: 'edit-name', custom_description: 'edit-description', user_notes: 'edit-notes',
+};
+
+function editorFields(target) {
+  const fields = Object.fromEntries(Object.entries(editorTextFields).map(([key, id]) => [key, $(id).value]));
+  Object.assign(fields, advancedEditorValues());
+  if (target.typeValue !== target.originalType) fields.type_id = target.typeValue;
+  return fields;
 }
-$('edit-cancel').onclick = () => $('editor').close();
+
+function editorIsDirty(target, fields = editorFields(target)) {
+  return Object.entries(fields).some(([key, value]) => !Object.hasOwn(editorTextFields, key) || value !== target.text[key]);
+}
+
+function updateEditorState() {
+  const target = editingAsset;
+  if (!target) return;
+  const locked = target.saving || target.picking || target.discarding;
+  const dirty = editorIsDirty(target);
+  $('edit-fields').disabled = locked;
+  $('edit-close').disabled = target.saving || target.picking || target.discarding;
+  $('edit-cancel').disabled = target.saving || target.picking;
+  $('edit-custom-clear').disabled = !$('edit-custom-path').value;
+  $('edit-type').disabled = !target.typeVersion;
+  $('edit-save').disabled = locked || !dirty || (target.typeValue !== target.originalType && !target.typeVersion);
+  $('edit-save').textContent = target.saving ? '正在保存…' : '保存';
+  $('edit-status').textContent = target.saving ? '正在保存 Mod 信息' : dirty ? '有未保存的修改' : '';
+  $('edit-actions').hidden = target.discarding;
+  $('edit-discard').hidden = !target.discarding;
+}
+
+function showEditorError(message = '') {
+  $('edit-error').textContent = message;
+  $('edit-error').hidden = !message;
+}
+
+function openEditor() {
+  if (S.readOnly || S.busy || !S.details || !S.current || $('editor').open) return;
+  const originalType = S.details.type_id ?? null;
+  const text = Object.fromEntries(Object.keys(editorTextFields).map(key => [key, S.details.editable[key] ?? '']));
+  editingAsset = {asset: S.current, snapshot: S.snapshot, game: $('game').value, epoch: S.epoch,
+    text, originalType, typeValue: originalType, opener: document.activeElement,
+    saving: false, picking: false, discarding: false, typeVersion: null};
+  for (const [key, id] of Object.entries(editorTextFields)) $(id).value = text[key];
+  loadAdvancedEditor();
+  $('edit-type').replaceChildren(new Option('正在读取…', ''));
+  $('edit-type-feedback').hidden = true;
+  showEditorError();
+  updateEditorState();
+  $('editor').showModal();
+  $('edit-scroll').scrollTop = 0;
+  $('edit-name').focus({preventScroll: true});
+  loadEditorTypes();
+}
+
+function requestEditorClose() {
+  const target = editingAsset;
+  if (!target || target.saving || target.picking) return;
+  if (!editorIsDirty(target)) return $('editor').close();
+  if (target.discarding) return keepEditingMod();
+  target.resumeFocus = document.activeElement;
+  target.discarding = true;
+  updateEditorState();
+  $('edit-keep').focus({preventScroll: true});
+}
+
+function keepEditingMod() {
+  if (!editingAsset) return;
+  editingAsset.discarding = false;
+  updateEditorState();
+  editingAsset.resumeFocus?.focus({preventScroll: true});
+}
+
+$('edit-close').onclick = $('edit-cancel').onclick = requestEditorClose;
+$('edit-keep').onclick = keepEditingMod;
+$('edit-discard-confirm').onclick = () => $('editor').close();
+$('editor').addEventListener('cancel', event => {
+  event.preventDefault();
+  requestEditorClose();
+});
+$('editor').addEventListener('close', () => {
+  if ($('editor').open || !editingAsset) return;
+  const {opener, epoch, asset} = editingAsset;
+  editingAsset = null;
+  if (opener?.isConnected && epoch === S.epoch) opener.focus({preventScroll: true});
+  else if (S.current?.internal_id === asset.internal_id) {
+    document.querySelector('[data-command="edit"]')?.focus({preventScroll: true});
+  }
+});
+$('edit-fields').addEventListener('input', updateEditorState);
+$('edit-fields').addEventListener('change', updateEditorState);
 $('edit-form').onsubmit = async event => {
   event.preventDefault();
   const target = editingAsset;
-  $('edit-save').disabled = true;
-  const ok = await runCommand('metadata-save', {fields: {display_name: $('edit-name').value, custom_description: $('edit-description').value, user_notes: $('edit-notes').value,...(typeof advancedEditorValues==='function'?advancedEditorValues():{})}}, target);
-  $('edit-save').disabled = false;
-  if (ok && editingAsset === target) $('editor').close();
+  if (!target || !$('editor').open || $('edit-save').disabled || S.busy) return;
+  const fields = editorFields(target);
+  if (fields.source_url && !/^https?:\/\//i.test(fields.source_url)) {
+    showEditorError('请输入完整的 HTTP 或 HTTPS 来源链接。');
+    $('edit-source-url').focus();
+    return;
+  }
+  const focused = document.activeElement;
+  target.saving = true;
+  showEditorError();
+  updateEditorState();
+  try {
+    if (await runCommand('metadata-save', {fields, type_version: target.typeVersion}, target)) {
+      if (editingAsset === target) $('editor').close();
+    }
+  } finally {
+    if (editingAsset === target && $('editor').open) {
+      target.saving = false;
+      updateEditorState();
+      if ($('edit-error').textContent.startsWith('类型目录已变化')) showEditorTypeError('类型目录已变化，请重新加载。');
+      focused?.focus({preventScroll: true});
+    }
+  }
 };
 function syncFavoriteControls(){for(const b of document.querySelectorAll('[data-favorite]'))b.disabled=S.readOnly||S.busy;if($('batch-edit'))$('batch-edit').disabled=$('batch-type').disabled=S.readOnly||S.busy;}
 async function runCommand(action, values, target = {asset:S.current,snapshot:S.snapshot,game:$('game').value,epoch:S.epoch}) {
@@ -1347,12 +1486,18 @@ async function runCommand(action, values, target = {asset:S.current,snapshot:S.s
     const result = await rpc(action, {...values,token:target.asset.token,internal_id:target.asset.internal_id,game:target.game,snapshot:target.snapshot}, true);
     if (result.internal_id !== target.asset.internal_id || result.game !== target.game) throw new Error('响应身份不匹配');
     if (target.epoch === S.epoch && target.game === $('game').value) {
-      if (!await refreshCommandView()) return true;
-      $('results').hidden = false; $('results').textContent = result.message || (['deploy','redeploy','undeploy'].includes(action)?'操作成功':'保存成功');
+      if (!await refreshCommandView()) {
+        if (action === 'metadata-save' && target.game === $('game').value) {
+          $('results').hidden = false;
+          $('results').textContent = (result.message || 'Mod 信息已保存。') + ' 刷新资产库失败，请手动刷新。';
+        }
+        return true;
+      }
+      $('results').hidden = false; $('results').textContent = result.message || (action === 'metadata-save'?'Mod 信息已保存':['deploy','redeploy','undeploy'].includes(action)?'操作成功':'保存成功');
     }
     return true;
   } catch (error) {
-    if (target.epoch === S.epoch && target.game === $('game').value) { if (['deploy','redeploy','undeploy'].includes(action) && !await refreshCommandView()) return false; $('results').hidden=false;$('results').textContent=(['deploy','redeploy','undeploy'].includes(action)?'操作失败：':'保存失败：')+error.message; if ($('editor').open) $('edit-error').textContent=error.message; }
+    if (target.epoch === S.epoch && target.game === $('game').value) { if (['deploy','redeploy','undeploy'].includes(action) && !await refreshCommandView()) return false; $('results').hidden=false;$('results').textContent=(['deploy','redeploy','undeploy'].includes(action)?'操作失败：':'保存失败：')+error.message; if (action === 'metadata-save' && $('editor').open) showEditorError(error.message); }
     return false;
   } finally { S.busy=false;syncFavoriteControls(); if(S.current && S.details)drawInspector(S.current,S.details); }
 }

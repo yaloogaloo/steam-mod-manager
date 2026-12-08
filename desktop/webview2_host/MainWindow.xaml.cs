@@ -19,6 +19,7 @@ public partial class MainWindow : Window
     readonly object _ipcGate = new();
     readonly Queue<byte[]> _pendingWebMessages = new();
     bool _ipcReady;
+    bool _ipcEnded;
     bool _pageReady;
     bool _closing;
     bool _readerStop;
@@ -79,6 +80,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            NotifyBackendDisconnected();
             HostLog.Write("startup-failed", ex.Message);
             WriteEvidence(new Dictionary<string, object?>
             {
@@ -198,15 +200,29 @@ public partial class MainWindow : Window
                 return;
             }
             var bytes = System.Text.Encoding.UTF8.GetBytes(text);
-            lock (_ipcGate)
+            var oauth = OAuthId(text, "id");
+            if (oauth is not null)
+                HostLog.Write("oauth-webmessage", oauth, new Dictionary<string, object?> { ["status"] = "received" });
+            try
             {
-                if (!_ipcReady || _pipe is null)
+                lock (_ipcGate)
                 {
-                    if (_pendingWebMessages.Count < 32)
-                        _pendingWebMessages.Enqueue(bytes);
-                    return;
+                    if (_ipcEnded)
+                        return;
+                    if (!_ipcReady || _pipe is null)
+                    {
+                        if (_pendingWebMessages.Count < 32)
+                            _pendingWebMessages.Enqueue(bytes);
+                        return;
+                    }
+                    _pipe.WriteRaw(bytes);
                 }
-                _pipe.WriteRaw(bytes);
+                if (oauth is not null)
+                    HostLog.Write("oauth-pipe-request", oauth, new Dictionary<string, object?> { ["status"] = "sent" });
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException)
+            {
+                NotifyBackendDisconnected();
             }
         };
 
@@ -361,6 +377,11 @@ public partial class MainWindow : Window
     {
         var name = "smm-" + Guid.NewGuid().ToString("N");
         _pipe = new PipeHost(name);
+        HostLog.Write("pipe-server-created", name, new Dictionary<string, object?>
+        {
+            ["acl"] = _pipe.HasAppContainerGrant ? "current-user-and-current-appcontainer" : "current-user",
+            ["processSession"] = Process.GetCurrentProcess().SessionId
+        });
         var pythonLog = Path.Combine(logDir, "python-backend.log");
         var backend = InstallPaths.ResolveBackend(_options.Python);
         var bundled = InstallPaths.IsBundledBackend(backend);
@@ -427,7 +448,7 @@ public partial class MainWindow : Window
             throw new InvalidOperationException(_handshakeError);
         }
         HostLog.Write("pipe-connected");
-        var hello = await Task.Run(() => _pipe.ReadMessage());
+        var hello = await Task.Run(() => _pipe.ReadMessage()).WaitAsync(handshake);
         if (hello is null || !hello.TryGetValue("type", out var type) || type.GetString() != "hello")
         {
             _handshakeError = "named pipe 未完成 hello 握手";
@@ -441,7 +462,15 @@ public partial class MainWindow : Window
             while (_pendingWebMessages.Count > 0)
                 _pipe.WriteRaw(_pendingWebMessages.Dequeue());
         }
-        _ = Task.Run(ReadBackend);
+        _ = Task.Run(() =>
+        {
+            try { ReadBackend(); }
+            catch (Exception ex)
+            {
+                HostLog.Write("pipe-reader-failed", ex.GetType().Name);
+            }
+            finally { NotifyBackendDisconnected(); }
+        });
         if (Dispatcher.CheckAccess())
             TryStartProbe();
         else
@@ -490,11 +519,33 @@ public partial class MainWindow : Window
                 var cmd = message["cmd"].GetString() ?? "";
                 var id = message["id"].GetString() ?? "";
                 var args = message.TryGetValue("params", out var rawParams) ? rawParams : default;
-                Dispatcher.Invoke(() =>
+                var oauth = cmd == "dialog.file" && args.ValueKind == JsonValueKind.Object
+                    && args.TryGetProperty("oauth_trace", out var tag) && tag.ValueKind == JsonValueKind.String
+                    ? tag.GetString() : null;
+                if (IsOAuthId(oauth))
                 {
-                    var result = NativeDialogs.Handle(cmd, args);
-                    _pipe?.WriteMessage(new { v = 1, type = "host_res", id, result });
-                });
+                    // Keep the pipe reader available for EOF and shutdown while the native modal is open.
+                    Dispatcher.BeginInvoke(() => ReplyOAuthPicker(id, args, oauth!));
+                    continue;
+                }
+                Dictionary<string, object?> result;
+                try
+                {
+                    result = Dispatcher.Invoke(() => NativeDialogs.Handle(cmd, args));
+                }
+                catch (Exception ex)
+                {
+                    HostLog.Write("host-call-failed", cmd, new Dictionary<string, object?> { ["errorType"] = ex.GetType().Name });
+                    result = new Dictionary<string, object?> { ["error"] = "Windows 原生操作未能完成。" };
+                }
+                _pipe?.WriteMessage(new { v = 1, type = "host_res", id, result });
+                if (_options.Probe && cmd == "dialog.file")
+                    HostLog.Write("native-file-reply", id, new Dictionary<string, object?>
+                    {
+                        ["cancelled"] = result.GetValueOrDefault("cancelled") is true,
+                        ["pathReturned"] = result.GetValueOrDefault("path") is string path && path.Length > 0,
+                        ["error"] = result.ContainsKey("error")
+                    });
                 continue;
             }
             if (message.TryGetValue("type", out var kind) && kind.GetString() is "evt" or "res")
@@ -525,10 +576,112 @@ public partial class MainWindow : Window
                         return;
                     }
                     WebView.CoreWebView2.PostWebMessageAsString(JsonSerializer.Serialize(message));
+                    if (name == "bridge.response" && message.TryGetValue("payload", out var payload)
+                        && payload.ValueKind == JsonValueKind.String)
+                    {
+                        var oauth = OAuthId(payload.GetString() ?? "", "request");
+                        if (oauth is not null)
+                            HostLog.Write("oauth-webmessage-reply", oauth, new Dictionary<string, object?>
+                            {
+                                ["status"] = "sent", ["messageType"] = "bridge.response"
+                            });
+                    }
                     if (kind.GetString() == "res")
                         HostLog.Write("ipc-res", id);
                 });
             }
+        }
+    }
+
+    static bool IsOAuthId(string? id) =>
+        id is { Length: > 6 and <= 80 } && id.StartsWith("oauth-", StringComparison.Ordinal)
+        && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    static string? OAuthId(string text, string key)
+    {
+        if (!text.Contains("oauth-", StringComparison.Ordinal))
+            return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty(key, out var id)
+                && id.ValueKind == JsonValueKind.String && IsOAuthId(id.GetString()))
+                return id.GetString();
+        }
+        catch (JsonException) { }
+        return null;
+    }
+
+    void NotifyBackendDisconnected()
+    {
+        lock (_ipcGate)
+        {
+            if (_ipcEnded) return;
+            _ipcEnded = true;
+            _ipcReady = false;
+            _pendingWebMessages.Clear();
+        }
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_closing || WebView.CoreWebView2 is null) return;
+            try
+            {
+                WebView.CoreWebView2.PostWebMessageAsString(
+                    """{"v":1,"type":"evt","name":"bridge.disconnected","payload":{"code":"pipe_disconnected"}}""");
+            }
+            catch (InvalidOperationException) { }
+        });
+    }
+
+    void ReplyOAuthPicker(string id, JsonElement args, string requestId)
+    {
+        lock (_ipcGate)
+        {
+            if (_ipcEnded) return;
+        }
+        var timer = Stopwatch.StartNew();
+        HostLog.Write("oauth-native-picker", requestId, new Dictionary<string, object?>
+        {
+            ["status"] = "start", ["hostId"] = id
+        });
+        Dictionary<string, object?> result;
+        try
+        {
+            result = NativeDialogs.Handle("dialog.file", args);
+        }
+        catch (Exception)
+        {
+            result = new Dictionary<string, object?> { ["error"] = "Windows 原生操作未能完成。" };
+        }
+        var error = result.ContainsKey("error");
+        var cancelled = result.GetValueOrDefault("cancelled") is true;
+        var pathReturned = result.GetValueOrDefault("path") is string path && path.Length > 0;
+        HostLog.Write("oauth-native-picker", requestId, new Dictionary<string, object?>
+        {
+            ["status"] = error || (!cancelled && !pathReturned) ? "failed" : cancelled ? "cancelled" : "selected",
+            ["code"] = error ? "native_picker_failed" : !cancelled && !pathReturned ? "missing_path" : "-",
+            ["hostId"] = id, ["pathReturned"] = pathReturned, ["elapsedMs"] = timer.ElapsedMilliseconds
+        });
+        try
+        {
+            lock (_ipcGate)
+            {
+                if (_ipcEnded || _pipe is null) return;
+                _pipe.WriteMessage(new { v = 1, type = "host_res", id, result });
+            }
+            HostLog.Write("oauth-host-res", requestId, new Dictionary<string, object?>
+            {
+                ["status"] = "sent", ["hostId"] = id, ["elapsedMs"] = timer.ElapsedMilliseconds
+            });
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        {
+            HostLog.Write("oauth-host-res", requestId, new Dictionary<string, object?>
+            {
+                ["status"] = "failed", ["code"] = "pipe_write_failed", ["hostId"] = id,
+                ["elapsedMs"] = timer.ElapsedMilliseconds
+            });
+            NotifyBackendDisconnected();
         }
     }
 
@@ -622,6 +775,41 @@ public partial class MainWindow : Window
             snapshot["session"] = HostLog.SessionId;
             snapshot["bgEnv"] = Environment.GetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR");
             snapshot["browserPid"] = WebView.CoreWebView2 is null ? 0 : (int)WebView.CoreWebView2.BrowserProcessId;
+
+            if (_options.Scenario is "oauth-json-import" or "oauth-json-restart" or "oauth-json-cancel" or "oauth-json-malformed")
+            {
+                if (string.IsNullOrEmpty(_options.IsolatedRoot) || !string.IsNullOrEmpty(_options.HostStub))
+                    throw new InvalidOperationException("OAuth probe requires an isolated root and a real file picker.");
+                var reopen = _options.Scenario == "oauth-json-restart";
+                var expected = _options.Scenario switch
+                {
+                    "oauth-json-cancel" => "cancelled",
+                    "oauth-json-malformed" => "failed",
+                    _ => "imported"
+                };
+                await EvalVoid("window.__smmScenario=null;$('cloud-nav').click();" +
+                    (reopen
+                        ? "void (async()=>{const state=await rpc('cloud-state');window.__smmScenario={ok:state.client===true&&state.connection==='disconnected'};})()"
+                        : "$('cloud-link-actions').querySelector('details').open=true;$('cloud-import').click();" +
+                          "void (async()=>{while(cloudView.importing) await new Promise(resolve=>setTimeout(resolve,50));" +
+                          "const status=$('cloud-client-status');" +
+                          $"const expected={JsonSerializer.Serialize(expected)};" +
+                          "const outcome=status.dataset.phase;const ready=!$('cloud-import').disabled;" +
+                          "const valid=expected==='imported'?cloudView.state?.client===true&&!$('cloud-connect').hidden:" +
+                          "expected==='failed'?status.textContent.includes('不是有效的 JSON'):!status.textContent;" +
+                          "window.__smmScenario={ok:outcome===expected&&ready&&valid,outcome,ready};})()"));
+                var result = await WaitScenarioAsync(reopen ? 50 : 1350);
+                snapshot["scenario"] = result;
+                snapshot["ok"] = result is Dictionary<string, object?> oauth && oauth.GetValueOrDefault("ok") is true;
+                if (!string.IsNullOrEmpty(_options.Evidence))
+                {
+                    await using var screenshot = File.Create(Path.Combine(_options.Evidence, "oauth-terminal.png"));
+                    await WebView.CoreWebView2!.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, screenshot);
+                }
+                WriteEvidence(snapshot);
+                Close();
+                return;
+            }
 
             if (string.Equals(_options.Scenario, "busy-shutdown", StringComparison.OrdinalIgnoreCase))
             {
@@ -821,6 +1009,14 @@ public partial class MainWindow : Window
                 if (snapshot["scenario"] is Dictionary<string, object?> otherRow
                     && otherRow.TryGetValue("ok", out var otherOk)
                     && otherOk is true)
+                    snapshot["ok"] = true;
+            }
+            else if (string.Equals(_options.Scenario, "other-registration-e2e", StringComparison.OrdinalIgnoreCase))
+            {
+                snapshot["scenario"] = await RunOtherRegistrationE2EScenarioAsync(sceneDir);
+                if (snapshot["scenario"] is Dictionary<string, object?> regE2eRow
+                    && regE2eRow.TryGetValue("ok", out var regE2eOk)
+                    && regE2eOk is true)
                     snapshot["ok"] = true;
             }
             else if (string.Equals(_options.Scenario, "other-import", StringComparison.OrdinalIgnoreCase))
@@ -1586,6 +1782,183 @@ public partial class MainWindow : Window
         {
             report["error"] = ex.Message;
             report["ok"] = false;
+        }
+        return report;
+    }
+
+    async Task<object?> RunOtherRegistrationE2EScenarioAsync(string sceneDir)
+    {
+        var report = new Dictionary<string, object?> { ["ok"] = false };
+        try
+        {
+            if (_options.ClientWidth > 0 && _options.ClientHeight > 0)
+                await MatchCssViewportAsync();
+
+            await EvalVoid("window.__promptCalled=false;window.prompt=function(){window.__promptCalled=true;return null;};");
+            await EvalVoid("document.getElementById('game').value='__other__';document.getElementById('game').dispatchEvent(new Event('change'));");
+            await Task.Delay(450);
+            await EvalVoid("document.getElementById('library-add')?.click();");
+            await Task.Delay(400);
+            await CaptureScene(sceneDir, "01_step1_initial");
+
+            // 1. Open inline create game, test cancel & validation (empty, duplicate), then create.
+            await EvalVoid("document.getElementById('other-create-game').click();");
+            await Task.Delay(120);
+            await EvalVoid("document.getElementById('other-create-cancel').click();");
+            await Task.Delay(100);
+            var afterCancel = JsonElementToObject(await EvalObject("({inlineHidden:document.getElementById('other-create-inline').hidden,promptCalled:window.__promptCalled})"));
+            report["after_cancel"] = afterCancel;
+
+            await EvalVoid("document.getElementById('other-create-game').click();");
+            await Task.Delay(100);
+            await EvalVoid("document.getElementById('other-create-submit').click();");
+            await Task.Delay(100);
+            var emptyErr = (await EvalObject("document.getElementById('other-create-error').textContent||''")).GetString() ?? "";
+            report["empty_error"] = emptyErr;
+
+            await EvalVoid("document.getElementById('other-create-name').value='小众游戏 A';document.getElementById('other-create-submit').click();");
+            await Task.Delay(120);
+            var dupErr = (await EvalObject("document.getElementById('other-create-error').textContent||''")).GetString() ?? "";
+            report["dup_error"] = dupErr;
+
+            await EvalVoid("document.getElementById('other-create-name').value='杀戮尖塔 2';");
+            await Task.Delay(100);
+            var step1Rect = JsonElementToObject(await EvalObject(
+                "(()=>{const r=id=>document.getElementById(id).getBoundingClientRect();" +
+                "const sel=r('other-belonging-select'),btn=r('other-create-game'),mgr=r('other-manage-games');" +
+                "const cin=r('other-create-name'),can=r('other-create-cancel'),sub=r('other-create-submit');" +
+                "const sc=document.getElementById('wizard-scroll');" +
+                "return {selTop:sel.top,selBot:sel.bottom,selH:sel.height,btnTop:btn.top,btnBot:btn.bottom,btnH:btn.height,mgrTop:mgr.top,mgrH:mgr.height," +
+                "cinTop:cin.top,cinBot:cin.bottom,cinH:cin.height,canTop:can.top,canBot:can.bottom,canH:can.height,subTop:sub.top,subBot:sub.bottom,subH:sub.height," +
+                "overflowX:sc.scrollWidth>sc.clientWidth+1};})()"
+            ));
+            report["step1_rect"] = step1Rect;
+            await CaptureScene(sceneDir, "02_inline_create_game");
+
+            await EvalVoid("document.getElementById('other-create-submit').click();");
+            await Task.Delay(450);
+            var createdState = JsonElementToObject(await EvalObject("({selected:document.getElementById('other-belonging-select').value,inlineHidden:document.getElementById('other-create-inline').hidden,promptCalled:window.__promptCalled})"));
+            report["created_state"] = createdState;
+
+            // 2. Switch to URL mode, capture step 1.
+            await EvalVoid("document.querySelector('#registration-mode-group [data-reg-mode=\"url\"]').click();");
+            await Task.Delay(150);
+            await CaptureScene(sceneDir, "03_step1_url_mode");
+
+            // 3. Go to Step 2, fill Other platform + title + URL.
+            await EvalVoid("document.getElementById('registration-next').click();");
+            await Task.Delay(200);
+            await EvalVoid(
+                "(()=>{const p=document.getElementById('registration-platform');p.value='Other';p.dispatchEvent(new Event('change'));" +
+                "document.getElementById('registration-name').value='测试 Mod 111';" +
+                "document.getElementById('registration-url').value='https://example.com/mods/350';})()"
+            );
+            await Task.Delay(150);
+            var step2Rect = JsonElementToObject(await EvalObject(
+                "(()=>{const r=id=>document.getElementById(id).getBoundingClientRect();" +
+                "const lp=r('wizard-url-platform-label'),ln=r('wizard-reg-name-label');" +
+                "const sp=r('registration-platform'),sn=r('registration-name'),su=r('registration-url');" +
+                "const sc=document.getElementById('wizard-scroll');" +
+                "return {vw:window.innerWidth,lpTop:lp.top,lnTop:ln.top," +
+                "spTop:sp.top,spBot:sp.bottom,spH:sp.height,snTop:sn.top,snBot:sn.bottom,snH:sn.height," +
+                "suW:su.width,overflowX:sc.scrollWidth>sc.clientWidth+1};})()"
+            ));
+            report["step2_rect"] = step2Rect;
+            await CaptureScene(sceneDir, "04_step2_fill_info");
+
+            // 4. Back to Step 1 and forward again -> verify form values preserved.
+            await EvalVoid("document.getElementById('registration-back').click();");
+            await Task.Delay(150);
+            await EvalVoid("document.getElementById('registration-next').click();");
+            await Task.Delay(150);
+            var preserved = JsonElementToObject(await EvalObject(
+                "({platform:document.getElementById('registration-platform').value," +
+                "name:document.getElementById('registration-name').value," +
+                "url:document.getElementById('registration-url').value," +
+                "belonging:document.getElementById('other-belonging-select').value})"
+            ));
+            report["preserved"] = preserved;
+
+            // 5. Preview (Step 3).
+            await EvalVoid("document.getElementById('registration-next').click();");
+            await Task.Delay(500);
+            var previewText = (await EvalObject("document.getElementById('registration-preview').innerText||''")).GetString() ?? "";
+            var errText = (await EvalObject("document.getElementById('registration-error').textContent||''")).GetString() ?? "";
+            report["preview_text"] = previewText;
+            report["preview_error"] = errText;
+            await CaptureScene(sceneDir, "05_step3_confirm");
+
+            // 6. Confirm registration -> verify dialog closed & asset appears in library.
+            await EvalVoid("document.getElementById('registration-confirm').click();");
+            for (int i = 0; i < 40; i++)
+            {
+                await Task.Delay(200);
+                var open = (await EvalObject("String(document.getElementById('registration-dialog').open)")).GetString() ?? "";
+                if (open == "false") break;
+            }
+            await Task.Delay(400);
+            var afterConfirm = JsonElementToObject(await EvalObject(
+                "({dialogOpen:document.getElementById('registration-dialog').open," +
+                "error:document.getElementById('registration-error').textContent||''," +
+                "caption:document.getElementById('game-caption').textContent||''," +
+                "assets:S.assets.map(a=>({name:a.name,game:a.game_name,platform:a.platform,url:a.source_url}))})"
+            ));
+            report["after_confirm"] = afterConfirm;
+            await CaptureScene(sceneDir, "06_after_register_library");
+
+            // 7. Error preservation check: open again for existing game, try Nexus invalid URL, verify inputs stay intact.
+            await EvalVoid("document.getElementById('library-add')?.click();");
+            await Task.Delay(350);
+            await EvalVoid("document.getElementById('other-belonging-select').value='杀戮尖塔 2';document.getElementById('other-belonging-select').dispatchEvent(new Event('change'));");
+            await EvalVoid("document.querySelector('#registration-mode-group [data-reg-mode=\"url\"]').click();");
+            await Task.Delay(120);
+            await EvalVoid("document.getElementById('registration-next').click();");
+            await Task.Delay(150);
+            await EvalVoid(
+                "(()=>{const p=document.getElementById('registration-platform');p.value='Nexus';p.dispatchEvent(new Event('change'));" +
+                "document.getElementById('registration-name').value='失败保留测试';" +
+                "document.getElementById('registration-url').value='https://evil.example/not-nexus';})()"
+            );
+            await EvalVoid("document.getElementById('registration-next').click();");
+            await Task.Delay(400);
+            var failState = JsonElementToObject(await EvalObject(
+                "({stage:document.getElementById('registration-dialog').dataset.stage," +
+                "error:document.getElementById('registration-error').textContent||''," +
+                "name:document.getElementById('registration-name').value," +
+                "url:document.getElementById('registration-url').value})"
+            ));
+            report["fail_state"] = failState;
+            await EvalVoid("if(document.getElementById('registration-dialog').open)document.getElementById('registration-dialog').close();");
+
+            static double Num(Dictionary<string, object?> d, string k) =>
+                d.TryGetValue(k, out var v) && v is IConvertible c ? Convert.ToDouble(c) : double.NaN;
+            bool step1GeomOk = step1Rect is Dictionary<string, object?> s1
+                && Math.Abs(Num(s1, "selTop") - Num(s1, "btnTop")) <= 2.0
+                && Math.Abs(Num(s1, "selBot") - Num(s1, "btnBot")) <= 2.0
+                && Math.Abs(Num(s1, "cinTop") - Num(s1, "subTop")) <= 2.0
+                && Math.Abs(Num(s1, "cinBot") - Num(s1, "subBot")) <= 2.0
+                && s1["overflowX"] is false;
+            bool step2GeomOk = step2Rect is Dictionary<string, object?> s2
+                && s2["overflowX"] is false
+                && (Num(s2, "vw") <= 1280.0
+                    || (Math.Abs(Num(s2, "spTop") - Num(s2, "snTop")) <= 2.0
+                        && Math.Abs(Num(s2, "spBot") - Num(s2, "snBot")) <= 2.0
+                        && Math.Abs(Num(s2, "spH") - Num(s2, "snH")) <= 2.0
+                        && Math.Abs(Num(s2, "lpTop") - Num(s2, "lnTop")) <= 2.0));
+
+            bool ok = step1GeomOk && step2GeomOk
+                && afterCancel is Dictionary<string, object?> ac && ac["inlineHidden"] is true && ac["promptCalled"] is false
+                && !string.IsNullOrEmpty(emptyErr) && !string.IsNullOrEmpty(dupErr)
+                && createdState is Dictionary<string, object?> cs && (cs["selected"] as string) == "杀戮尖塔 2" && cs["promptCalled"] is false
+                && preserved is Dictionary<string, object?> pr && (pr["name"] as string) == "测试 Mod 111" && (pr["url"] as string) == "https://example.com/mods/350"
+                && previewText.Contains("杀戮尖塔 2") && previewText.Contains("https://example.com/mods/350")
+                && afterConfirm is Dictionary<string, object?> af && af["dialogOpen"] is false
+                && failState is Dictionary<string, object?> fs && (fs["name"] as string) == "失败保留测试" && (fs["url"] as string) == "https://evil.example/not-nexus" && !string.IsNullOrEmpty(fs["error"] as string);
+            report["ok"] = ok;
+        }
+        catch (Exception ex)
+        {
+            report["exception"] = ex.ToString();
         }
         return report;
     }

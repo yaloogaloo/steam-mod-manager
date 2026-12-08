@@ -1,29 +1,78 @@
-let editingAdvanced=null;
-function loadAdvancedEditor(){
- editingAdvanced=S.details.advanced||{};
- const labels={steam:'Steam',nexus:'Nexus Mods',github:'GitHub',modio:'mod.io',other:'其他 / 本地'};
- $('edit-platform').replaceChildren(...(S.registrationSources?.[$('game').value]||[]).map(p=>new Option(labels[p]||p,p)));
- $('edit-platform').value=String(editingAdvanced.platform||'').toLowerCase().replace('mod.io','modio');
- $('edit-source-url').value=editingAdvanced.source_url||'';
- $('edit-custom-path').value=editingAdvanced.custom_deploy_path||'';
- $('edit-game-version-label').hidden=!editingAdvanced.witcher3;
- $('edit-game-version').value=editingAdvanced.game_version||'next_gen';
- // Source editing is a primary existing operation, not a hidden migration option.
- $('edit-advanced').open=true;
-}
-function advancedEditorValues(){
- if(!editingAdvanced)return{};const fields={};
- const oldPlatform=String(editingAdvanced.platform||'').toLowerCase().replace('mod.io','modio');
- if($('edit-platform').value!==oldPlatform)fields.platform=$('edit-platform').value;
- if($('edit-source-url').value!==editingAdvanced.source_url)fields.source_url=$('edit-source-url').value;
- if($('edit-custom-path').value!==editingAdvanced.custom_deploy_path)fields.custom_deploy_path=$('edit-custom-path').value;
- if(editingAdvanced.witcher3&&$('edit-game-version').value!==editingAdvanced.game_version)fields.game_version=$('edit-game-version').value;
- return fields;
-}
-$('edit-custom-pick').onclick=async()=>{
- const target=editingAsset;if(!target||S.busy)return;$('edit-custom-pick').disabled=true;
- try{const result=await rpc('custom-deploy-pick',{game:target.game,snapshot:target.snapshot,token:target.asset.token,internal_id:target.asset.internal_id},true);if(editingAsset===target&&!result.cancelled)$('edit-custom-path').value=result.path;}
- catch(e){$('edit-error').textContent=e.message;}
- finally{$('edit-custom-pick').disabled=false;}
+const advancedEditorControlIds = {
+  platform: 'edit-platform', source_url: 'edit-source-url',
+  custom_deploy_path: 'edit-custom-path', game_version: 'edit-game-version',
 };
-$('edit-custom-clear').onclick=()=>$('edit-custom-path').value='';
+
+function updateEditorSourceHelp() {
+  const help = $('edit-source-help');
+  const isOther = $('edit-platform').value === 'other';
+  help.hidden = !isOther;
+  help.textContent = !isOther ? '' : $('edit-source-url').value.trim()
+    ? '此 Mod 关联其他网站的来源链接。'
+    : '链接可留空。纯本地文件可使用此来源。';
+}
+
+function updateEditorDeploySummary() {
+  $('edit-deploy-summary').textContent = $('edit-custom-path').value ? '自定义目录' : '使用游戏部署策略';
+  $('edit-custom-path').title = $('edit-custom-path').value;
+}
+
+function loadAdvancedEditor() {
+  const advanced = S.details.advanced || {};
+  const platform = String(advanced.platform || '').toLowerCase().replace('mod.io', 'modio');
+  const allowed = S.registrationSources?.[editingAsset.game] || [];
+  const otherLabel = $('local-platform').querySelector('option[value="Other"]').textContent;
+  const labels = {steam: 'Steam', nexus: 'Nexus Mods', github: 'GitHub', modio: 'mod.io', other: otherLabel};
+  const platforms = [...new Set([platform, ...allowed])];
+  $('edit-platform').replaceChildren(...platforms.map(value => new Option(labels[value] || value || '未设置', value)));
+  $('edit-platform').value = platform;
+  $('edit-source-url').value = advanced.source_url || '';
+  $('edit-custom-path').value = advanced.custom_deploy_path || '';
+  $('edit-game-version-label').hidden = !advanced.witcher3;
+  $('edit-game-version').value = advanced.game_version || 'next_gen';
+  $('edit-advanced').open = false;
+  editingAsset.advanced = Object.fromEntries(Object.entries(advancedEditorControlIds)
+    .filter(([key]) => key !== 'game_version' || advanced.witcher3)
+    .map(([key, id]) => [key, $(id).value]));
+  updateEditorSourceHelp();
+  updateEditorDeploySummary();
+}
+
+function advancedEditorValues() {
+  const fields = {};
+  for (const [key, baseline] of Object.entries(editingAsset.advanced)) {
+    const value = $(advancedEditorControlIds[key]).value;
+    if (value !== baseline) fields[key] = value;
+  }
+  return fields;
+}
+
+$('edit-platform').addEventListener('change', updateEditorSourceHelp);
+$('edit-source-url').addEventListener('input', updateEditorSourceHelp);
+$('edit-custom-pick').onclick = async () => {
+  const target = editingAsset;
+  if (!target || S.busy || target.picking) return;
+  target.picking = true;
+  showEditorError();
+  updateEditorState();
+  try {
+    const {game, snapshot, asset} = target;
+    const result = await rpc('custom-deploy-pick', {game, snapshot, token: asset.token, internal_id: asset.internal_id}, true);
+    if (editingAsset === target && !result.cancelled) $('edit-custom-path').value = result.path;
+  } catch (error) {
+    if (editingAsset === target) showEditorError(error.message);
+  } finally {
+    if (editingAsset === target && $('editor').open) {
+      target.picking = false;
+      updateEditorDeploySummary();
+      updateEditorState();
+      $('edit-custom-pick').focus({preventScroll: true});
+    }
+  }
+};
+$('edit-custom-clear').onclick = () => {
+  $('edit-custom-path').value = '';
+  updateEditorDeploySummary();
+  updateEditorState();
+  $('edit-custom-pick').focus({preventScroll: true});
+};

@@ -168,4 +168,17 @@ Longer notes: `docs/architecture/UI_LIFECYCLE_AND_COVER_OWNERSHIP.md`.
 
 Agent 测试优先通过 `tools/run_tests.ps1 <测试路径>` 执行；该入口仅设置子进程临时环境，不修改 Windows 全局配置。
 
+## Nexus offline registration regression gate
+
+Changes to registration, Bridge, ImportWorker, Importers, offline parsing, or
+source identity / file admission must run:
+
+    tools/run_tests.ps1 tests/test_offline_registration_contract.py
+
+The gate uses actual MIME files, Bridge preview and submit, ImportWorker,
+SQLite, sidecars, and offline archive manifests in an isolated subprocess.
+It includes a valid browser-save-shaped MHTML above 32 MiB and checks that
+parse, size, and identity rejections remain distinct from duplicates.
+Run the dialog gates above when the change also touches the wizard UI.
+
 临时 Git worktree 使用 `_tmp/worktrees/<任务标识>`，不得使用会在项目外自动生成工作树的入口。

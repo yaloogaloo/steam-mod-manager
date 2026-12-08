@@ -1,5 +1,7 @@
 # Steam Mod Manager
 
+Google Drive 云端备份与隔离恢复见 [云端备份合同](CLOUD_BACKUP_CONTRACT.md)。
+
 正式启动：`python main.py`（默认 **WPF + WebView2**，正常可写）。安全只读：`python main.py --read-only`。临时回退旧宿主：`python main.py --host qt`。沿用现有数据库、游戏路径及 `paths/target_dir` 指定的 Mod 归档，不迁移本体。开发入口说明见 [WebView2 Python 入口](docs/development/WEBVIEW2_PYTHON_ENTRY.md)；前端业务说明见 [前端运行说明](frontend/README.md)。
 
 一个面向 Steam 游戏玩家的本地 Mod 管理工具。

@@ -34,7 +34,9 @@ def test_real_html_mhtml_batch_and_repeat(batch):
     preview=b.execute('offline-preview',{**context,'paths':paths})
     assert sum(row['state']=='new' for row in preview['rows'])==3,preview
     assert sum(row['state']=='repeated' for row in preview['rows'])==1
-    assert sum(row['state']=='failed' for row in preview['rows'])==3
+    assert {row['state'] for row in preview['rows'] if not row['enabled']} == {
+        'identity_unrecognized', 'game_conflict', 'resource_rejected',
+    }
     ids=[row['id'] for row in preview['rows'] if row['state']=='new']
     repeated=next(row['id'] for row in preview['rows'] if row['state']=='repeated')
     assert 'error' in submit(app,b,context,preview['preview'],[ids[0],repeated])

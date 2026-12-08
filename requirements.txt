@@ -12,6 +12,8 @@ py7zr>=0.21.0
 rarfile>=4.2
 psutil>=5.9.0
 pypinyin>=0.51.0,<1
+google-auth>=2.63.3,<3
+google-auth-oauthlib>=1.5.0,<2
 
 # Optional dev/test:
 # pytest>=9.0

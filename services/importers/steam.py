@@ -13,6 +13,7 @@ from typing import Any
 
 from core.mod_platform import PLATFORM_STEAM, ModFilesBundle, steam_workshop_url
 from services.importers.importer_base import (
+    MISSING_GAME_CONTEXT,
     ImportContext,
     ImportResult,
     ModImporter,
@@ -79,6 +80,8 @@ class SteamImporter(ModImporter):
             resolved_game = ctx.game_name
 
         db = self._database()
+        if int(resolved_app_id or 0) < 0 and db.get_game(int(resolved_app_id)) is None:
+            return ImportResult(success=False, error=MISSING_GAME_CONTEXT, platform=self.platform)
         url = steam_workshop_url(mid)
         from services.importers.duplicate_check import check_import_duplicate
 

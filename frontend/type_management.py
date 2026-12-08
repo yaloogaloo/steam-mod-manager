@@ -36,20 +36,26 @@ def state(bridge,args):
             'belonging_app_id':game}
 
 
+def validate_type_selection(current, version, type_id):
+    if version != current['version']:
+        raise RuntimeError('类型目录已变化，请重新加载类型选项')
+    if type_id is not None and (
+        type(type_id) is not int or not any(row['type_id'] == type_id for row in current['types'])
+    ):
+        raise ValueError('类型不存在或不属于当前游戏')
+
+
 def execute(bridge,action,args):
     with bridge._lock,bridge.adapter.db._lock,bridge.resources.bind():
         bridge._command_game(args)
         asset = bridge._command_asset(args)[0] if action=='type-set' or args.get('token') else None
         current=state(bridge,args)
-        if args.get('version')!=current['version']:raise RuntimeError('类型目录已变化，请重新打开编辑器')
-        store=catalog(bridge);game=_type_scope_app_id(bridge,args,asset)
         raw=args.get('type_id')
-        if action!='type-create':
-            if raw is not None and (type(raw) is not int or store.get(game,raw) is None):
-                raise ValueError('类型不存在或不属于当前游戏')
+        validate_type_selection(current, args.get('version'), None if action == 'type-create' else raw)
         if action=='type-set':
             bridge.adapter.db.set_mod_type_id(asset.mod_pk,raw)
         else:
+            store=catalog(bridge);game=_type_scope_app_id(bridge,args,asset)
             bridge.resources.validate_write(store.path)
             if store.path.is_file():
                 from uuid import uuid4

@@ -6,13 +6,56 @@ import logging
 import re
 from email import policy
 from email.message import Message
-from email.parser import BytesParser
+from email.parser import BytesFeedParser
 from pathlib import Path
 from urllib.parse import unquote
 
 logger = logging.getLogger(__name__)
 
 MHTML_SUFFIXES = {".mhtml", ".mht"}
+MAX_HTML_BYTES = 32 * 1024 * 1024
+MAX_MHTML_BYTES = 64 * 1024 * 1024
+MAX_OFFLINE_RESOURCES = 4096
+MAX_OFFLINE_RESOURCE_BYTES = 256 * 1024 * 1024
+READ_CHUNK_BYTES = 256 * 1024
+
+
+class OfflineSizeLimit(ValueError):
+    """The snapshot exceeded an input or resource budget."""
+
+
+def require_page_size(size: int, *, mhtml: bool) -> None:
+    limit = MAX_MHTML_BYTES if mhtml else MAX_HTML_BYTES
+    if size > limit:
+        kind = "MHTML 容器" if mhtml else "HTML 文件"
+        raise OfflineSizeLimit(f"{kind}超过 {limit // (1024 * 1024)} MiB（实际 {size:,} 字节）")
+
+
+def _read_mime(path: Path) -> Message:
+    """Feed bounded chunks to the standard MIME parser, which retains a MIME tree."""
+    require_page_size(path.stat().st_size, mhtml=True)
+    nodes = 0
+
+    def new_message(**kwargs):
+        nonlocal nodes
+        nodes += 1
+        if nodes > MAX_OFFLINE_RESOURCES + 2:
+            raise OfflineSizeLimit("MHTML MIME 部分超过数量限制")
+        return policy.default.message_factory(**kwargs)
+
+    parser = BytesFeedParser(new_message, policy=policy.default)
+    total = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(READ_CHUNK_BYTES):
+            total += len(chunk)
+            require_page_size(total, mhtml=True)
+            try:
+                parser.feed(chunk)
+            except RecursionError as exc:
+                raise ValueError("MHTML MIME 嵌套过深") from exc
+    if not total:
+        raise ValueError("MHTML 文件为空")
+    return parser.close()
 
 _CID_ATTR_RE = re.compile(
     r"""(?P<attr>\b(?:src|href)\s*=\s*)(?P<q>["'])cid:(?P<cid>[^"']+)(?P=q)""",
@@ -182,20 +225,17 @@ def extract_mhtml(mhtml_path: Path | str) -> tuple[str, dict[str, bytes], dict[s
     ``cid_to_asset_name`` also includes Content-Location URLs / basenames so Chrome
     MHTML absolute ``src`` values can be rewritten offline.
     """
-    path = Path(mhtml_path)
-    data = path.read_bytes()
-    if not data.strip():
-        raise ValueError("MHTML 文件为空")
-
-    msg = BytesParser(policy=policy.default).parsebytes(data)
+    msg = _read_mime(Path(mhtml_path))
+    if any(part.defects for part in msg.walk() if part.get_content_maintype() == "multipart"):
+        raise ValueError("MHTML multipart 边界不完整或无效")
     html_text = ""
     assets: dict[str, bytes] = {}
     cid_map: dict[str, str] = {}
     used_names: set[str] = set()
     part_index = 0
+    resource_bytes = 0
 
-    parts = list(msg.walk()) if msg.is_multipart() else [msg]
-    for part in parts:
+    for part in msg.walk():
         if part.is_multipart():
             continue
         content_type = (part.get_content_type() or "application/octet-stream").lower()
@@ -205,9 +245,14 @@ def extract_mhtml(mhtml_path: Path | str) -> tuple[str, dict[str, bytes], dict[s
         part_index += 1
 
         if content_type in {"text/html", "application/xhtml+xml"} and not html_text:
+            if len(payload) > MAX_HTML_BYTES:
+                raise OfflineSizeLimit("MHTML 主 HTML 超过 32 MiB")
             html_text = _decode_html_bytes(payload, part)
             continue
 
+        resource_bytes += len(payload)
+        if len(assets) >= MAX_OFFLINE_RESOURCES or resource_bytes > MAX_OFFLINE_RESOURCE_BYTES:
+            raise OfflineSizeLimit("MHTML 内嵌资源超过 4096 个文件或 256 MiB")
         location = str(part.get("Content-Location") or "").strip()
         loc_basename = ""
         if location:

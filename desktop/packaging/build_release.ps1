@@ -20,6 +20,8 @@ function Assert-DotnetOfficial {
 }
 
 Assert-DotnetOfficial
+python -B -c "from google.auth.transport.requests import AuthorizedSession; from google_auth_oauthlib.flow import InstalledAppFlow"
+if ($LASTEXITCODE -ne 0) { throw "Install the Google Drive runtime dependencies from requirements.txt before packaging." }
 
 Write-Host "=== P3-A PyInstaller SmmRuntime ==="
 python -m PyInstaller --noconfirm --clean `
@@ -55,8 +57,10 @@ if (Test-Path $iconSrc) {
     Copy-Item -Force $iconSrc (Join-Path $Payload "resources\app.ico")
 }
 
+$payloadPrefix = [IO.Path]::GetFullPath($Payload).TrimEnd('\') + '\'
 $forbidden = Get-ChildItem -Recurse $Payload -File -ErrorAction SilentlyContinue | Where-Object {
-    $_.Name -eq "mod_manager.db" -or $_.FullName -match "\\_tmp\\"
+    $_.Name -in @("mod_manager.db", "credentials.dpapi", "cloud-queue.sqlite3") -or
+    $_.FullName.Substring($payloadPrefix.Length) -match '(^|[\\/])_tmp([\\/]|$)'
 }
 if ($forbidden) { throw ("payload contains forbidden data: " + ($forbidden.FullName -join "; ")) }
 if (-not (Test-Path (Join-Path $Payload "SmmDesktop.exe"))) { throw "payload missing SmmDesktop.exe" }

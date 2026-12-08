@@ -52,10 +52,11 @@ function openOtherRegistration(target = null) {
   $('registration-game').hidden = true;
   if ($('wizard-belonging')) $('wizard-belonging').hidden = !!target;
   if ($('belonging-game-field')) $('belonging-game-field').hidden = true;
-  $('local-platform').value = 'Other';
-  if (typeof updateLocalPlatform === 'function') updateLocalPlatform();
-  if (!target && typeof setWizardInputMode === 'function') {
-    setWizardInputMode('folder', { clearSource: false });
+  closeOtherCreateInline({ restoreFocus: false });
+  const saved = S.registrationPreferences?.['__other__'] || {};
+  if (!saved.localPlatform) {
+    $('local-platform').value = 'Other';
+    if (typeof updateLocalPlatform === 'function') updateLocalPlatform();
   }
   loadOtherCustomGames();
   refreshAcquisition().then(() => {
@@ -77,18 +78,93 @@ function restoreOtherInputStage() {
   if ($('wizard-belonging')) $('wizard-belonging').hidden = false;
 }
 
-async function createOtherBelongingGame() {
-  const name = prompt('新建所属游戏名称：', '');
-  if (name == null) return;
-  const trimmed = name.trim();
-  if (!trimmed) return;
-  const result = await rpc('other-game-create', {
-    ...registrationContext,
-    name: trimmed,
-  }, true);
-  otherCustomGames = result.games || otherCustomGames;
-  S.customGames = otherCustomGames.slice();
-  fillOtherBelongingSelect(result.game?.name || trimmed);
+function setOtherCreateError(message = '') {
+  const err = $('other-create-error');
+  if (!err) return;
+  err.textContent = message;
+  err.hidden = !message;
+}
+
+function openOtherCreateInline() {
+  const panel = $('other-create-inline');
+  if (!panel) return;
+  panel.hidden = false;
+  setOtherCreateError('');
+  const input = $('other-create-name');
+  if (input) {
+    input.value = '';
+    input.focus();
+  }
+}
+
+function closeOtherCreateInline({ restoreFocus = true } = {}) {
+  const panel = $('other-create-inline');
+  if (!panel) return;
+  panel.hidden = true;
+  setOtherCreateError('');
+  if ($('other-create-name')) $('other-create-name').value = '';
+  if (restoreFocus && $('other-create-game') && !$('other-create-game').hidden) {
+    $('other-create-game').focus();
+  }
+}
+
+function normalizeOtherGameKey(name) {
+  return String(name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function existingOtherGameNames() {
+  return [
+    ...otherCustomGames.map(g => g.name),
+    ...(S.customGames || []).map(g => g.name),
+    ...S.assets.map(a => a.game_name).filter(Boolean),
+  ];
+}
+
+async function submitOtherCreateInline() {
+  const input = $('other-create-name');
+  const submitBtn = $('other-create-submit');
+  const cancelBtn = $('other-create-cancel');
+  if (!input || !submitBtn) return;
+  const trimmed = input.value.trim().replace(/\s+/g, ' ');
+  if (!trimmed) {
+    setOtherCreateError('请输入所属游戏名称');
+    input.focus();
+    return;
+  }
+  if (trimmed.length > 200 || /[\x00-\x1f]/.test(trimmed)) {
+    setOtherCreateError('游戏名称最多 200 个字符，且不能包含控制字符');
+    input.focus();
+    return;
+  }
+  const key = normalizeOtherGameKey(trimmed);
+  const clash = existingOtherGameNames().find(n => normalizeOtherGameKey(n) === key);
+  if (clash) {
+    setOtherCreateError(`已存在同名所属游戏「${clash}」，请直接选择或换一个名称`);
+    input.focus();
+    return;
+  }
+  submitBtn.disabled = true;
+  if (cancelBtn) cancelBtn.disabled = true;
+  setOtherCreateError('');
+  try {
+    const result = await rpc('other-game-create', {
+      ...registrationContext,
+      name: trimmed,
+    }, true);
+    otherCustomGames = result.games || otherCustomGames;
+    S.customGames = otherCustomGames.slice();
+    fillOtherBelongingSelect(result.game?.name || trimmed);
+    if (typeof invalidateRegistration === 'function') invalidateRegistration();
+    $('registration-error').textContent = '';
+    closeOtherCreateInline({ restoreFocus: false });
+    if ($('other-belonging-select')) $('other-belonging-select').focus();
+  } catch (error) {
+    setOtherCreateError(error.message || '新建游戏失败');
+    input.focus();
+  } finally {
+    submitBtn.disabled = false;
+    if (cancelBtn) cancelBtn.disabled = false;
+  }
 }
 
 async function manageOtherBelongingGames() {
@@ -111,9 +187,31 @@ async function manageOtherBelongingGames() {
     if (typeof invalidateRegistration === 'function') invalidateRegistration();
   };
   if ($('other-create-game')) {
-    $('other-create-game').onclick = () => createOtherBelongingGame().catch(error => {
-      $('registration-error').textContent = error.message;
+    $('other-create-game').onclick = () => {
+      const panel = $('other-create-inline');
+      if (panel && !panel.hidden) closeOtherCreateInline({ restoreFocus: false });
+      else openOtherCreateInline();
+    };
+  }
+  if ($('other-create-cancel')) {
+    $('other-create-cancel').onclick = () => closeOtherCreateInline({ restoreFocus: true });
+  }
+  if ($('other-create-submit')) {
+    $('other-create-submit').onclick = () => submitOtherCreateInline();
+  }
+  if ($('other-create-name')) {
+    $('other-create-name').addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        submitOtherCreateInline();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeOtherCreateInline({ restoreFocus: true });
+      }
     });
+    $('other-create-name').addEventListener('input', () => setOtherCreateError(''));
   }
   if ($('other-manage-games')) {
     $('other-manage-games').onclick = () => manageOtherBelongingGames().catch(error => {

@@ -188,7 +188,7 @@ def preview(bridge,args):
             'description':candidates.description if candidates else '', 'has_content':kind=='local',
             'duplicate':bool(duplicate),'duplicate_pk':str(duplicate.mod_id) if duplicate else None,
             'operation':'关联已有对象，不覆盖归档' if duplicate else '注册并归档本体' if kind=='local' else '注册身份及空托管目录 · 待补齐内容',
-            'metadata_note':('纯本地 Other 无来源身份：每次导入都会创建新的 Mod，不按名称或目录合并。' if kind=='local' and platform=='Other' and not url else
+            'metadata_note':('Other（无特定平台）且未填写来源链接：每次导入都会创建新的 Mod，不按名称或目录合并。' if kind=='local' and platform=='Other' and not url else
                 '仅解析本地页面；不执行脚本、不加载远端资源；离线页面归档另待迁移' if candidates else '仅使用来源身份和填写的名称；未联网获取元数据或下载本体')}
 
 

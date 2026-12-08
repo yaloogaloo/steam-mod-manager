@@ -62,11 +62,11 @@ function setRegistrationStage(stage) {
     $('registration-confirm').hidden = true;
   } else if (stage === 'input') {
     $('registration-next').hidden = false;
-    $('registration-next').textContent = '下一步：核对信息';
+    $('registration-next').textContent = '下一步：填写信息';
     $('registration-confirm').hidden = true;
   } else if (stage === 'review') {
     $('registration-next').hidden = false;
-    $('registration-next').textContent = '下一步：注册与归档';
+    $('registration-next').textContent = '下一步：确认预览';
     $('registration-confirm').hidden = true;
   } else {
     $('registration-next').hidden = true;
@@ -277,14 +277,19 @@ $('registration-platform').onchange = () => {
   const platform = $('registration-platform').value;
   $('registration-url-label').textContent = platform === 'Steam'
     ? 'Workshop ID / 来源链接'
-    : platform === 'Other' ? '来源链接（可选）' : '来源 URL / ID';
+    : platform === 'Other' ? '来源链接（可选，支持任意网站 URL）' : '来源 URL / ID';
   $('registration-url').placeholder = ({
     Steam: 'Workshop ID 或 Steam 创意工坊链接',
     Nexus: 'https://www.nexusmods.com/游戏/mods/123',
     'mod.io': 'https://mod.io/g/游戏/m/标识',
     GitHub: 'https://github.com/owner/repository',
-    Other: '来源链接可选；没有本体时只登记本地身份',
+    Other: 'https://example.com/mod/123（可留空，仅登记名称）',
   })[platform];
+  if ($('registration-name')) {
+    $('registration-name').placeholder = platform === 'Other'
+      ? '填写 Mod 显示名称（无链接时必填）'
+      : '留空则按来源规则命名';
+  }
   invalidateRegistration();
 };
 
@@ -395,7 +400,13 @@ function validateInputStage() {
 function validateReviewStage(args) {
   if (args.kind === 'url') {
     const platform = args.platform;
-    if (platform !== 'Other' && !String(args.url || '').trim()) {
+    const hasUrl = Boolean(String(args.url || '').trim());
+    const hasTitle = Boolean(String(args.title || '').trim());
+    if (platform === 'Other') {
+      if (!hasUrl && !hasTitle) {
+        throw Error('使用 Other 来源时，请至少填写 Mod 显示名称或来源链接');
+      }
+    } else if (!hasUrl) {
       throw Error('请填写来源 URL 或平台 ID');
     }
   }
@@ -405,20 +416,39 @@ function validateReviewStage(args) {
   }
 }
 
+const WIZARD_MODE_LABEL = {
+  folder: 'Mod 文件夹',
+  zip: 'Mod 压缩包',
+  batch: '批量目录导入',
+  url: '来源 URL 登记',
+  offline: '离线网页解析',
+  workshop: 'Workshop 同步',
+};
+
 function renderRegistrationPreview(preview, args, belonging) {
-  const gameLabel = registrationContext.game === '__other__'
+  const isOther = registrationContext.game === '__other__';
+  const gameLabel = isOther
     ? (belonging + '（其它）')
     : $('game').selectedOptions[0].text;
-  const archiveNote = acquisitionData?.archive_root
-    ? `归档根目录：${acquisitionData.archive_root}`
+  const root = String(S.archiveRoot || acquisitionData?.archive_root || '').replace(/[\\/]+$/, '');
+  const archiveTarget = root
+    ? (isOther && typeof otherGameFolderName === 'function'
+      ? `${root}\\${otherGameFolderName(belonging)}`
+      : root)
     : '当前未配置可写归档根目录';
+  const actualUrl = String(preview.source_url || args.url || '').trim();
+  const modeLabel = WIZARD_MODE_LABEL[wizardInputMode] || wizardInputMode;
+  const platformLabel = preview.platform === 'Other'
+    ? 'Other（其他网站 / 无特定平台）'
+    : preview.platform;
   $('registration-preview').innerHTML = `<h3>确认注册与归档</h3><dl class="facts">`
     + `<dt>目标游戏</dt><dd>${escape(gameLabel)}</dd>`
-    + `<dt>来源 / 身份</dt><dd>${escape(preview.platform)} · ${escape(preview.external_id || '注册时分配本地身份')}</dd>`
-    + `<dt>名称</dt><dd>${escape(preview.title || '由原来源规则自动命名')}</dd>`
-    + `<dt>输入方式</dt><dd>${escape(wizardInputMode)}</dd>`
-    + `<dt>本体</dt><dd>${preview.has_content ? '有本地内容' : '无本体 · 待补齐内容'}</dd>`
-    + `<dt>归档</dt><dd>${escape(archiveNote)}</dd>`
+    + `<dt>来源平台</dt><dd>${escape(platformLabel)} · ${escape(preview.external_id || '注册时分配本地身份')}</dd>`
+    + `<dt>来源链接</dt><dd>${escape(actualUrl || '未填写（仅登记本地身份）')}</dd>`
+    + `<dt>Mod 名称</dt><dd>${escape(preview.title || '由原来源规则自动命名')}</dd>`
+    + `<dt>导入方式</dt><dd>${escape(modeLabel)}</dd>`
+    + `<dt>资源状态</dt><dd>${preview.has_content ? '有本地内容' : '无本体 · 待补齐内容'}</dd>`
+    + `<dt>目标归档路径</dt><dd>${escape(archiveTarget)}</dd>`
     + `<dt>封面</dt><dd>${escape(preview.attachments?.cover_source || '未选择；不会覆盖已有对象的用户封面')}</dd>`
     + `<dt>附加离线网页</dt><dd>${escape(preview.attachments?.offline_html_path || '未选择')}</dd>`
     + `<dt>重复检查</dt><dd>${preview.duplicate ? '已有对象：仅关联，不覆盖' : '未发现重复对象'}</dd></dl>`

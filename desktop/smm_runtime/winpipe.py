@@ -9,6 +9,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
+PIPE_CLIENT_ACCESS = 0x00100003  # SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA
 OPEN_EXISTING = 3
 PIPE_ACCESS_DUPLEX = 0x00000003
 PIPE_TYPE_BYTE = 0x00000000
@@ -19,6 +20,7 @@ ERROR_IO_PENDING = 997
 ERROR_PIPE_CONNECTED = 535
 ERROR_BROKEN_PIPE = 109
 ERROR_NO_DATA = 232
+ERROR_ACCESS_DENIED = 5
 
 
 class OVERLAPPED(ctypes.Structure):
@@ -60,7 +62,7 @@ kernel32.CloseHandle.restype = wintypes.BOOL
 def full_name(name: str) -> str:
     if name.startswith("\\\\"):
         return name
-    return r"\\.\pipe\\" + name
+    return "\\\\.\\pipe\\" + name
 
 
 class PipeIO:
@@ -163,10 +165,12 @@ def connect_client(name: str, retries: int = 80):
     last = 0
     for _ in range(max(1, retries)):
         handle = kernel32.CreateFileW(
-            path, GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None,
+            path, PIPE_CLIENT_ACCESS, 0, None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None,
         )
         if handle not in (0, INVALID_HANDLE_VALUE, None):
             return PipeIO(handle)
         last = ctypes.get_last_error()
+        if last == ERROR_ACCESS_DENIED:
+            break
         kernel32.WaitNamedPipeW(path, 250)
     raise OSError(last or 2, "CreateFile named pipe failed")

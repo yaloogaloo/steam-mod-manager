@@ -307,18 +307,43 @@ class ProductionResources(BusinessResources):
         if managed==self.library or not managed.is_relative_to(self.library):
             raise PermissionError('Mod 归档不属于当前资源库')
         if strategy=='warhammer3_pack':
+            from services.steam_sync_junction import is_junction
             from services.wh3_activation import workshop_content_root
+            from services.wh3_workshop_probe import admit_wh3_workshop_source
+            # Same AppID latch as BusinessResources: never admit Junction source
+            # reads for a non-WH3 game that somehow carries warhammer3_pack.
+            if int(info.app_id) != 1142710:
+                raise PermissionError('WH3 策略与游戏身份不匹配')
             if not config.install_path:raise PermissionError('WH3 缺少游戏安装目录，无法投影 used_mods.txt')
             self.validate_write(Path(config.install_path)/'used_mods.txt')
             workshop=workshop_content_root(config.workshop_path)
             wid=str(row.get('workspace_id') or '')
             if workshop is None or not wid.isascii() or not wid.isdigit():
                 raise PermissionError('WH3 缺少有效 Workshop 目录或来源身份')
-            native=self.validate(workshop/wid)
-            if require_payload and (not native.is_dir() or not any(native.rglob('*.pack'))):
-                raise PermissionError('该 Mod 缺少原生 Workshop .pack；压缩包部署需单独校验解包目标')
-            if scan and native.is_dir():
-                for path in native.rglob('*'):self.validate(path)
+            # Workshop content root stays an ordinary authorized path. Member
+            # leaves may be Steam→library Junctions — admit via probe, never
+            # checked_resource_path on the reparse leaf (source read only).
+            self.validate(workshop)
+            native_path=workshop/wid
+            if is_junction(native_path):
+                probe=admit_wh3_workshop_source(
+                    workshop_path=str(config.workshop_path or workshop),
+                    workspace_id=wid,
+                    managed_path=str(managed),
+                    library_root=self.library,
+                    require_payload=require_payload,
+                )
+                if require_payload:
+                    real=Path(probe.real_root)
+                    self.validate(real)
+                    if scan and real.is_dir():
+                        for path in real.rglob('*'):self.validate(path)
+            else:
+                native=self.validate(native_path)
+                if require_payload and (not native.is_dir() or not any(native.rglob('*.pack'))):
+                    raise PermissionError('该 Mod 缺少原生 Workshop .pack；压缩包部署需单独校验解包目标')
+                if scan and native.is_dir():
+                    for path in native.rglob('*'):self.validate(path)
         elif strategy=='folder_copy':
             if not config.mod_path:raise PermissionError('请先配置当前游戏的 Mod 部署目录')
             self.validate_write(config.mod_path)

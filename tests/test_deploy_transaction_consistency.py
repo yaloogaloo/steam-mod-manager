@@ -148,7 +148,7 @@ def test_case2_deploy_fail_rollback_fail_keeps_recovery(
     assert info.deploy_status == DEPLOY_STATUS_FAILED
 
 
-def test_case3_db_update_fail_still_success_with_warning(
+def test_case3_db_update_fail_returns_failure_and_reconciles_forward(
     tmp_path: Path, db: DatabaseManager
 ) -> None:
     library = tmp_path / "library"
@@ -165,10 +165,24 @@ def test_case3_db_update_fail_still_success_with_warning(
     with patch.object(db, "update_mod_deploy_status", side_effect=_update_fail):
         out = ModDeployer(library_root=library, db=db).deploy_mod(frozen_from_pk(db, pk))
 
-    assert out["success"] is True
-    assert out.get("warning") == "database_update_failed"
+    assert out["success"] is False
+    assert out.get("error_code") == "database_update_failed"
+    assert out.get("recovery_required") is True
     assert (mods / "DbWarn" / "file1.txt").read_text(encoding="utf-8") == "NEW"
     assert load_manifest(mod_dir) is not None
+    txn_path = transaction_path_for(mod_dir)
+    assert txn_path.is_file()
+    info = db.get_mod_deploy_info(pk)
+    assert info is not None
+    assert info.deploy_status != DEPLOY_STATUS_DEPLOYED
+
+    # Next startup recovery reconciles DB forward cleanly.
+    reports = ModDeployer(library_root=library, db=db).recover_stale_deploy_transactions()
+    assert any(r.get("action") == "reconciled_forward" for r in reports)
+    assert not txn_path.is_file()
+    info_after = db.get_mod_deploy_info(pk)
+    assert info_after is not None
+    assert info_after.deploy_status == DEPLOY_STATUS_DEPLOYED
 
 
 def test_case4_prepare_overwrite_error_marks_txn_failed(

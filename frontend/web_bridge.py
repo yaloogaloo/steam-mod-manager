@@ -24,7 +24,7 @@ from .mod_operations import ACTIONS as MOD_ACTIONS, execute as execute_mod_opera
 from .game_configuration import ACTIONS as GAME_ACTIONS, state as game_config_state, pick as pick_game_directory, save as save_game_config, create as create_game
 from .game_configuration import check_paths as check_game_paths
 from .snapshots import ACTIONS as SNAPSHOT_ACTIONS, state as snapshot_state, execute as execute_snapshot
-from .type_management import ACTIONS as TYPE_ACTIONS, state as type_state, execute as execute_type
+from .type_management import ACTIONS as TYPE_ACTIONS, state as type_state, execute as execute_type, validate_type_selection
 from .asset_management import ACTIONS as ASSET_ACTIONS, state as asset_state, execute as execute_asset
 from .asset_management import conflict_report
 from .deregistration import state as removal_state,execute as deregister_mod
@@ -151,6 +151,10 @@ class LibraryBridge(QObject):
         self._busy = set()
         self._offline_launcher=_OfflineLauncher(self)
         self.offline_ready.connect(self._offline_launcher.open,Qt.QueuedConnection)
+        from frontend.cloud_backup import init_cloud
+        self._oauth_import = None
+        self._oauth_cancel = None
+        self.cloud = init_cloud(self)
 
     def _launch_offline(self,request_id,args,result):
         try:
@@ -174,7 +178,7 @@ class LibraryBridge(QObject):
         if self._closed:
             return
         try:
-            if operation not in {'bootstrap', 'library', 'detail', 'detail-preview', 'ensure-managed-files', 'cover', 'tags', 'acquisition','deployment','deployment-snapshots','registration-preview','workshop-scan','offline-preview','batch-share-preview','game-config','app-settings','game-path-check','mod-types','asset-management','conflict-report','batch-management','deregister-preview','archive-state'}:
+            if operation not in {'bootstrap', 'library', 'detail', 'detail-preview', 'ensure-managed-files', 'cover', 'tags', 'acquisition','deployment','deployment-snapshots','registration-preview','workshop-scan','offline-preview','batch-share-preview','game-config','app-settings','game-path-check','mod-types','asset-management','conflict-report','batch-management','deregister-preview','archive-state','cloud-state'}:
                 raise PermissionError('Unsupported read capability')
             if len(arguments) > (400000 if operation in ('offline-preview','batch-management','batch-share-preview') else 2048) or len(request_id) > 100:
                 raise ValueError('Request too large')
@@ -241,6 +245,17 @@ class LibraryBridge(QObject):
             if self._closed:
                 raise RuntimeError('窗口正在关闭')
             self.adapter._write()
+            if action == 'cloud-command':
+                if len(arguments) > 70000 or len(request_id) > 100:
+                    raise ValueError('Request too large')
+                from frontend.cloud_backup import cloud_command
+                def complete(**outcome):
+                    self.response.emit(json.dumps({'request': request_id, **outcome}, ensure_ascii=False))
+
+                result = cloud_command(self, json.loads(arguments), complete, request_id=request_id)
+                if result is not None:
+                    complete(result=result)
+                return
             from frontend.custom_archive import ARCHIVE_ACTIONS, archive_command
             from frontend.other_game_ops import ACTIONS as OTHER_GAME_ACTIONS
             if action not in MOD_ACTIONS | ASSET_ACTIONS | BATCH_ACTIONS | TYPE_ACTIONS | GAME_ACTIONS | OTHER_GAME_ACTIONS | {'settings-save'} | ORGANIZE_ACTIONS | ACQUISITION_ACTIONS | ORDER_ACTIONS | SNAPSHOT_ACTIONS | REGISTRATION_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | BATCH_SHARE_ACTIONS | {'favorite-set', 'metadata-save', 'deploy', 'redeploy', 'undeploy','mod-deregister'} | ARCHIVE_ACTIONS:
@@ -490,11 +505,14 @@ class LibraryBridge(QObject):
                 fields = args.get('fields')
                 limits = {'display_name': 300, 'custom_description': 50000, 'user_notes': 10000, 'category': 200,
                           'platform':30,'source_url':4000,'custom_deploy_path':4000,'game_version':30}
-                if not isinstance(fields, dict) or not {'display_name','custom_description','user_notes'}<=set(fields) or set(fields)-set(limits):
+                if not isinstance(fields, dict) or not {'display_name','custom_description','user_notes'}<=set(fields) or set(fields)-(set(limits)|{'type_id'}):
                     raise ValueError('编辑字段不符合白名单')
                 for key, value in fields.items():
+                    if key == 'type_id':
+                        validate_type_selection(type_state(self, args), args.get('type_version'), value)
+                        continue
                     limit=limits[key]
-                    if not isinstance(fields[key], str) or len(fields[key]) > limit:
+                    if not isinstance(value, str) or len(value) > limit:
                         raise ValueError('编辑内容超出允许长度')
                 if 'platform' in fields:
                     from core.mod_platform import normalize_platform_if_known,get_available_sources
@@ -516,19 +534,24 @@ class LibraryBridge(QObject):
             else:
                 raise PermissionError('Unsupported business command')
             self.adapter.db.update_mod_user_metadata(asset.mod_pk, payload)
+            projection_ok = True
             if action=='metadata-save' and self.resources is not None:
-                with self.resources.bind():
-                    try:
-                        folder=self.adapter.folder(asset)
-                    except FileNotFoundError:
-                        from services.mod_presence import persist_entity_metadata_to_backup
-                        persist_entity_metadata_to_backup(asset.mod_pk,db=self.adapter.db)
-                    else:
-                        from services.info_sidecar import write_sidecar_for_mod
-                        if write_sidecar_for_mod(folder,asset.mod_pk,db=self.adapter.db) is None:
-                            raise RuntimeError('数据库已保存，但元数据侧车未保存；请重新读取并重试')
+                try:
+                    with self.resources.bind():
+                        try:
+                            folder=self.adapter.folder(asset)
+                        except FileNotFoundError:
+                            from services.mod_presence import persist_entity_metadata_to_backup
+                            projection_ok = persist_entity_metadata_to_backup(asset.mod_pk,db=self.adapter.db)
+                        else:
+                            from services.info_sidecar import write_sidecar_for_mod
+                            projection_ok = write_sidecar_for_mod(folder,asset.mod_pk,db=self.adapter.db) is not None
+                except Exception:
+                    logger.exception('Mod %s saved, but metadata projection failed', asset.mod_pk)
+                    projection_ok = False
             return {'internal_id': asset.internal_id, 'game': self._game,
-                    'snapshot': self._generation, 'action': action, 'success': True}
+                    'snapshot': self._generation, 'action': action, 'success': True,
+                    **({'message': 'Mod 信息已保存到资产库，归档元数据同步失败。'} if not projection_ok else {})}
 
     def _command_game(self, args):
         if (self._closed or args.get('snapshot') != self._generation
@@ -824,6 +847,9 @@ class LibraryBridge(QObject):
                 ]}
 
     def execute(self, operation, args):
+        if operation == 'cloud-state':
+            from frontend.cloud_backup import cloud_state
+            return cloud_state(self, args)
         if operation == 'archive-state':
             from frontend.custom_archive import archive_state
             return archive_state(self, args)
@@ -1130,6 +1156,8 @@ class LibraryBridge(QObject):
 
     def shutdown(self):
         self._closed = True
+        if self.cloud is not None:
+            self.cloud.stop()
         archive = getattr(self, '_archive_controller', None)
         if archive is not None:
             archive.stop()
@@ -1144,4 +1172,5 @@ class LibraryBridge(QObject):
         # yet cleared its slot (deploy/register/archive bookkeeping).
         with self._lock:
             marked_busy = bool(self._busy or self._jobs)
-        return pool_idle and jobs_idle and archive_idle and not marked_busy
+        cloud_idle = self.cloud is None or self.cloud.idle(0.05)
+        return pool_idle and jobs_idle and archive_idle and cloud_idle and not marked_busy

@@ -69,7 +69,7 @@ def test_unknown_mapping_batch_confirmation_persists_and_repeats(registration):
     source=page(r.path('incoming/framework.mhtml'),mhtml=True)
     broken=r.path('incoming/invalid.html');broken.write_text('<html>No Nexus identity</html>')
     preview=b.execute('offline-preview',{**args,'paths':[str(source),str(broken)]})
-    assert [row['state'] for row in preview['rows']]==['confirmation','failed']
+    assert [row['state'] for row in preview['rows']]==['confirmation','identity_unrecognized']
     assert preview['rows'][0]['identity_confirmation']['game_slug']=='dragonsdogma2'
     denied=submit(app,b,'offline-register',{**args,'preview':preview['preview'],'ids':['0']})
     assert '确认' in denied['error'] and not b.adapter.assets(2054972)

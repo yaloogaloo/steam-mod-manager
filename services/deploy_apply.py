@@ -102,7 +102,45 @@ class ApplyResult:
     group_timings_ms: list[dict[str, object]] = field(default_factory=list)
 
 
-def _copy_one(entry: DeployFilePlanEntry) -> tuple[str | None, int]:
+def _record_missing_parent_dirs(journal: Any | None, dst: Path) -> None:
+    """Record directories that do not exist yet before mkdir creates them."""
+    if journal is None:
+        return
+    missing: list[Path] = []
+    cur = dst.parent
+    while cur and str(cur) not in ("", str(cur.parent)):
+        try:
+            if cur.exists():
+                break
+        except OSError:
+            break
+        missing.append(cur)
+        cur = cur.parent
+    for directory in reversed(missing):
+        journal.record_created_dir(directory)
+
+
+def _file_sha256_safe(path: Path) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _copy_one(
+    entry: DeployFilePlanEntry,
+    *,
+    journal: Any | None = None,
+) -> tuple[str | None, int]:
     """Copy *entry* to its target.
 
     Returns ``(sha256 or None, source size)``. Size comes from the source
@@ -119,6 +157,15 @@ def _copy_one(entry: DeployFilePlanEntry) -> tuple[str | None, int]:
     src = Path(entry.source)
     dst = Path(entry.target_absolute)
     rel = str(entry.source_relative or entry.target_relative or dst.name).replace("\\", "/")
+    if journal is not None:
+        rec = journal.ensure_record(
+            dst,
+            op=entry.op or OP_COPY,
+            existed_before=None if str(dst) in {r.target for r in journal.records.values()} else dst.is_file(),
+        )
+        if rec.existed_before and not rec.rollback_backup_path:
+            raise RuntimeError(f"拒绝危险覆盖：目标文件缺少可靠回滚点 ({dst})")
+        _record_missing_parent_dirs(journal, dst)
     mkdir_ms = ensure_dir(dst.parent)
     size = 0
     stat_ms = 0.0
@@ -135,6 +182,8 @@ def _copy_one(entry: DeployFilePlanEntry) -> tuple[str | None, int]:
         digest = hashlib.sha256()
         hash_ms = 0.0
         t_loop = time.perf_counter()
+        if journal is not None:
+            journal.mark_written(dst, op=entry.op or OP_COPY)
         with src.open("rb") as inf, dst.open("wb") as outf:
             while True:
                 block = inf.read(1024 * 1024)
@@ -172,8 +221,13 @@ def _copy_one(entry: DeployFilePlanEntry) -> tuple[str | None, int]:
                 chmod=os.name != "nt",
             )
         )
-        return digest.hexdigest(), size
+        out_hex = digest.hexdigest()
+        if journal is not None:
+            journal.mark_written(dst, post_hash=out_hex, op=entry.op or OP_COPY)
+        return out_hex, size
     t_copy = time.perf_counter()
+    if journal is not None:
+        journal.mark_written(dst, op=entry.op or OP_COPY)
     shutil.copy2(src, dst)
     copy2_ms = (time.perf_counter() - t_copy) * 1000.0
     record_op("copy2", copy2_ms, bytes_count=size, path=str(src))
@@ -224,6 +278,8 @@ def extract_members_via_core(
 def _apply_extract_group(
     archive: Path,
     entries: list[DeployFilePlanEntry],
+    *,
+    journal: Any | None = None,
 ) -> tuple[int, int]:
     """Stream planned archive members directly to FilePlan targets.
 
@@ -238,10 +294,25 @@ def _apply_extract_group(
         dest = Path(entry.target_absolute)
         if not str(entry.target_absolute or "").strip():
             raise RuntimeError(f"缺少 archive member：{member}")
+        if journal is not None:
+            rec = journal.ensure_record(dest, op=OP_EXTRACT_MEMBER)
+            if rec.existed_before and not rec.rollback_backup_path:
+                raise RuntimeError(f"拒绝危险覆盖：目标文件缺少可靠回滚点 ({dest})")
+            _record_missing_parent_dirs(journal, dest)
         planned.append((member, dest))
 
     t0 = time.perf_counter()
-    extracted = extract_members_via_core(archive, planned)
+    try:
+        extracted = extract_members_via_core(archive, planned)
+    finally:
+        if journal is not None:
+            for _member, dest in planned:
+                if dest.is_file():
+                    journal.mark_written(
+                        dest,
+                        post_hash=_file_sha256_safe(dest),
+                        op=OP_EXTRACT_MEMBER,
+                    )
     from services.deploy_op_profile import record_op
 
     record_op(
@@ -262,6 +333,7 @@ def apply_file_plan(
     plan: DeployFilePlan,
     *,
     staging_parent: Path | None = None,
+    journal: Any | None = None,
 ) -> ApplyResult:
     """
     Execute FilePlan filesystem mutation (copy / extract_member).
@@ -349,7 +421,7 @@ def apply_file_plan(
                 len(group),
                 archive_bytes,
             )
-            copied, nbytes = _apply_extract_group(archive, group)
+            copied, nbytes = _apply_extract_group(archive, group, journal=journal)
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             applied += copied
             total_bytes += nbytes
@@ -389,7 +461,7 @@ def apply_file_plan(
                 if debug_files:
                     log_deploy_file_start(source=src, target=dst, mode="copy")
                 try:
-                    digest, nbytes = _copy_one(entry)
+                    digest, nbytes = _copy_one(entry, journal=journal)
                     key = str(src)
                     source_sizes[key] = int(nbytes)
                     if digest:

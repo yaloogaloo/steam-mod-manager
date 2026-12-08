@@ -134,8 +134,10 @@ def test_real_ui_favorite_editor_refresh_and_cancel(business, tmp_path):
         js("document.querySelector('[data-favorite]').click()")
         wait('!S.busy && !!S.current && S.current.favorite')
         js("document.querySelector('[data-command=edit]').click();$('edit-name').value='取消的名称';$('edit-cancel').click();")
+        assert js("!$('edit-discard').hidden && $('editor').open")
+        js("$('edit-discard-confirm').click();")
         assert business.db.get_mod_display_info(142).user_display_name != '取消的名称'
-        js("document.querySelector('[data-command=edit]').click();$('edit-name').value='用户名称';$('edit-description').value='用户描述';$('edit-notes').value='用户备注';$('edit-form').requestSubmit();")
+        js("document.querySelector('[data-command=edit]').click();$('edit-name').value='用户名称';$('edit-description').value='用户描述';$('edit-notes').value='用户备注';$('edit-name').dispatchEvent(new Event('input',{bubbles:true}));$('edit-form').requestSubmit();")
         wait("!S.busy && ! $('editor').open && !!S.current && S.current.name==='用户名称'")
         info = business.db.get_mod_display_info(142)
         assert info.user_display_name == '用户名称'

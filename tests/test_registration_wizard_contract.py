@@ -13,10 +13,11 @@ def test_wizard_html_has_unified_modes_and_steps():
     dialog = html[html.index('id="registration-dialog"') : html.index("</dialog>", html.index('id="registration-dialog"'))]
     for mode in ("folder", "zip", "batch", "url", "offline", "workshop"):
         assert f'data-reg-mode="{mode}"' in dialog
-    assert "选择内容" in dialog
-    assert "核对信息" in dialog
-    assert "注册与归档" in dialog
-    assert "下一步：核对信息" in dialog
+    assert "选择来源与方式" in dialog
+    assert "填写 Mod 信息" in dialog
+    assert "确认并注册" in dialog
+    assert "下一步：填写信息" in dialog
+    assert 'id="other-create-inline"' in dialog
     assert "预览注册" in dialog  # hidden sync submit retained for pipeline
     # Duplicate visible selectors removed
     assert "导入本地内容" not in dialog
@@ -29,7 +30,7 @@ def test_wizard_js_mode_maps_to_pipeline():
     assert "setWizardInputMode" in js
     assert "选择 Mod 压缩包" in js
     assert "选择批量父目录" in js
-    assert "下一步：注册与归档" in js
+    assert "下一步：确认预览" in js
     # Must keep existing RPC actions
     for action in ("registration-preview", "import-folder", "import-zip", "registration-save"):
         assert action in js
@@ -39,6 +40,7 @@ def test_other_reuses_common_wizard():
     other = (WEB / "other_registration.js").read_text(encoding="utf-8")
     assert "wizard-belonging" in other or "fillOtherBelongingSelect" in other
     assert "other-import-panel" not in other
+    assert "prompt(" not in other
     assert "openOtherRegistration" in other
     html = (WEB / "index.html").read_text(encoding="utf-8")
     assert "other-import-panel" not in html

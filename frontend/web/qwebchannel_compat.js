@@ -17,6 +17,8 @@
     }
     if (message.type === 'evt' && message.name === 'bridge.response') {
       listeners.forEach(function (fn) { fn(message.payload); });
+    } else if (message.type === 'evt' && message.name === 'bridge.disconnected') {
+      window.dispatchEvent(new Event('smm-bridge-disconnected'));
     }
   });
   const library = {

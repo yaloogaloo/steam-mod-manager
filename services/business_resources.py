@@ -488,7 +488,9 @@ class BusinessResources:
         if config.workshop_path:
             self.validate(config.workshop_path)
         if strategy == 'warhammer3_pack':
+            from services.steam_sync_junction import is_junction
             from services.wh3_activation import workshop_content_root
+            from services.wh3_workshop_probe import admit_wh3_workshop_source
             if info.app_id != 1142710:
                 raise PermissionError('WH3 策略与游戏身份不匹配')
             workshop = workshop_content_root(config.workshop_path)
@@ -497,15 +499,28 @@ class BusinessResources:
             wid = str(row.get('workspace_id') or '')
             if not wid.isascii() or not wid.isdigit():
                 raise PermissionError('WH3 Workshop 身份无效')
-            native = self.validate(workshop / wid)
-            # Only native Workshop packs are admitted. Archive extraction has
-            # a separate native resource boundary and is not yet approved.
-            if require_payload and (not native.is_dir() or not any(native.rglob('*.pack'))):
-                raise PermissionError('当前 WH3 仅准入原生 Workshop .pack，缺失内容或压缩包解包尚未准入')
-            # Projection evaluates all deployed members, not just this Mod.
-            if scan:
-                for path in workshop.rglob('*'):
-                    self.validate(path)
+            # Admit legitimate Workshop→library Junctions for source read.
+            # Do not run checked_resource_path on the Junction leaf, and do not
+            # scan sibling Workshop members (foreign Junctions would false-fail).
+            self.validate(workshop)
+            native_path = workshop / wid
+            if is_junction(native_path):
+                probe = admit_wh3_workshop_source(
+                    workshop_path=str(config.workshop_path or workshop),
+                    workspace_id=wid,
+                    managed_path=str(managed),
+                    library_root=self.path('mod'),
+                    require_payload=require_payload,
+                )
+                if require_payload:
+                    real = Path(probe.real_root)
+                    self.validate(real)
+            else:
+                native = self.validate(native_path)
+                # Only native Workshop packs are admitted. Archive extraction has
+                # a separate native resource boundary and is not yet approved.
+                if require_payload and (not native.is_dir() or not any(native.rglob('*.pack'))):
+                    raise PermissionError('当前 WH3 仅准入原生 Workshop .pack，缺失内容或压缩包解包尚未准入')
             self.validate(Path(config.install_path) / 'used_mods.txt')
         # Catch an in-tree link before plans normalize its path away.
         if scan:

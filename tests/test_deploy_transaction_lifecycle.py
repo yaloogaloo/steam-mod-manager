@@ -160,7 +160,7 @@ def test_case2_residual_txn_recover_does_not_overwrite_error(
 def test_case3_deployed_only_after_transaction_commit(
     tmp_path: Path, db: DatabaseManager
 ) -> None:
-    """DB DEPLOYED is written only after mark_deployed / txn cleared."""
+    """SQLite DEPLOYED is committed while MANIFEST_WRITTEN txn still exists; mark_deployed/clear runs after."""
     library = tmp_path / "library"
     _setup_game(db, tmp_path)
     mod_dir, pk, iid = _make_mod(library, db, mid="97003")
@@ -170,10 +170,10 @@ def test_case3_deployed_only_after_transaction_commit(
 
     def _mark(self: BackupManager, prep, *, mod_id: str = "") -> None:  # noqa: ANN001
         order.append("mark_deployed")
-        # Transaction still present before commit helper finishes.
+        assert "db_deployed" in order
         assert self.load_transaction() is not None
         mid_info = db.get_mod_deploy_info(pk)
-        assert mid_info is None or mid_info.deploy_status != DEPLOY_STATUS_DEPLOYED
+        assert mid_info is not None and mid_info.deploy_status == DEPLOY_STATUS_DEPLOYED
         real_mark(self, prep, mod_id=mod_id)
         order.append("txn_cleared")
         assert self.load_transaction() is None
@@ -184,8 +184,9 @@ def test_case3_deployed_only_after_transaction_commit(
         status = str(kwargs.get("deploy_status") or "")
         if status == DEPLOY_STATUS_DEPLOYED:
             order.append("db_deployed")
-            assert "txn_cleared" in order
-            assert not transaction_path_for(mod_dir).is_file()
+            # Transaction log must still be present during DB commit so crash
+            # or DB failure can deterministically reconcile forward.
+            assert transaction_path_for(mod_dir).is_file()
         return real_update(mod_id, **kwargs)
 
     with (
@@ -195,8 +196,8 @@ def test_case3_deployed_only_after_transaction_commit(
         out = ModDeployer(library_root=library, db=db).deploy_mod(iid)
 
     assert out["success"] is True
-    assert order.index("mark_deployed") < order.index("db_deployed")
-    assert order.index("txn_cleared") < order.index("db_deployed")
+    assert order.index("db_deployed") < order.index("mark_deployed")
+    assert order.index("db_deployed") < order.index("txn_cleared")
     info = db.get_mod_deploy_info(pk)
     assert info is not None
     assert info.deploy_status == DEPLOY_STATUS_DEPLOYED

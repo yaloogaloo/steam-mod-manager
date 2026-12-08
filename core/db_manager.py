@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from .cloud_game_identity import migrate_cloud_game_identity
 from .game_info import GameInfo
 from .models import ModMetadata
 from .mod_platform import (
@@ -836,6 +837,7 @@ class DatabaseManager:
             self._conn.executescript(_SCHEMA)
             self._migrate_games_table()
             self._migrate_mods_table()
+            self.ensure_cloud_game_identity()
             self._backfill_witcher3_game_version()
             self._backfill_steam_platform_fields()
             self._backfill_workspace_ids()
@@ -861,6 +863,15 @@ class DatabaseManager:
                 (_utc_now(),),
             )
             self._conn.commit()
+
+    def ensure_cloud_game_identity(self) -> None:
+        """Upgrade the canonical identity fields on a writable library connection."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            migrate_cloud_game_identity(self._conn)
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_mods_cloud_uuid ON mods(lower(internal_id))"
+            )
 
     def _migrate_games_table(self) -> None:
         """Add deploy-config columns to existing databases (idempotent)."""
@@ -3575,6 +3586,9 @@ class DatabaseManager:
         resolved_app = int(app_id or 0)
         resolved_game = str(game_name or "").strip()
 
+        if resolved_app < 0 and self.get_game(resolved_app) is None:
+            raise ValueError(MISSING_GAME_CONTEXT)
+
         if plat != PLATFORM_STEAM:
             # 0 = unassigned sentinel. Negative = custom game identity for 「其它」.
             if resolved_app == 0:
@@ -3586,7 +3600,7 @@ class DatabaseManager:
                 requested = int(mod_id)
                 if requested <= 0:
                     raise ValueError(f"invalid mod_id: {mod_id!r}")
-            if resolved_game:
+            if resolved_game and resolved_app > 0:
                 self.upsert_game(
                     GameInfo(
                         app_id=resolved_app,
@@ -4157,7 +4171,7 @@ class DatabaseManager:
         mod_id: int | str,
         data: Mapping[str, Any],
     ) -> ModDisplayInfo:
-        """Patch only explicitly supplied user fields; identity and type are separate."""
+        """Patch supplied user fields, including an optional validated type binding."""
         mid = int(mod_id)
         text_fields = {
             "display_name": True, "custom_description": False, "user_notes": False,
@@ -4173,6 +4187,11 @@ class DatabaseManager:
             values["favorite"] = int(data["favorite"] in (True, 1, "1", "true", "True"))
         if "platform" in data:
             values["platform"] = normalize_platform(str(data["platform"] or ""))
+        if "type_id" in data:
+            type_id = data["type_id"]
+            if type_id is not None and (type(type_id) is not int or type_id <= 0):
+                raise ValueError("invalid Mod type ID")
+            values["type_id"] = type_id
         with self._lock, self._conn:
             existing = self._conn.execute(
                 f"SELECT {_MOD_SELECT_COLS} FROM mods WHERE mod_id = ?", (mid,)

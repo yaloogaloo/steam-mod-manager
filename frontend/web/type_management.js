@@ -1,4 +1,4 @@
-let typeContext=null,typeData=null,inspectorTypeContext=null,typePickerToken=0;
+let inspectorTypeContext=null,typePickerToken=0;
 function invalidateInspectorTypePicker(){
   typePickerToken+=1;
   const menu=$('inspector-type-menu');
@@ -8,17 +8,48 @@ function fillTypeOptions(select,data,selected){
  select.replaceChildren(new Option('未设置类型',''),...data.types.map(t=>new Option(t.name,String(t.type_id))));
  select.value=selected==null?'':String(selected);
 }
-async function loadEditorTypes(){
- const target=editingAsset;if(!target)return;
- typeContext=null;typeData=null;$('edit-type').disabled=true;document.querySelector('[data-type-action=type-set]').disabled=true;
- const context={game:target.game,snapshot:target.snapshot,token:target.asset.token,internal_id:target.asset.internal_id};
- try{
-  const data=await rpc('mod-types',context);
-  if(editingAsset!==target||!$('editor').open)return;
-  typeContext=context;typeData=data;fillTypeOptions($('edit-type'),data,S.details.type_id);$('type-message').textContent='';
- }catch(e){$('type-message').textContent=e.message;}
- finally{if(editingAsset===target){$('edit-type').disabled=!typeContext;document.querySelector('[data-type-action=type-set]').disabled=!typeContext||S.readOnly;}}
+function showEditorTypeError(message) {
+  if (!editingAsset) return;
+  editingAsset.typeVersion = null;
+  $('type-message').textContent = message;
+  $('edit-type-feedback').hidden = false;
+  updateEditorState();
 }
+
+async function loadEditorTypes() {
+  const target = editingAsset;
+  if (!target || target.typeLoading) return;
+  const {game, snapshot, asset} = target;
+  target.typeLoading = true;
+  $('edit-type-reload').disabled = true;
+  try {
+    const data = await rpc('mod-types', {game, snapshot, token: asset.token, internal_id: asset.internal_id});
+    if (editingAsset !== target || !$('editor').open) return;
+    const select = $('edit-type');
+    fillTypeOptions(select, data, target.typeValue);
+    if (target.typeValue !== null && select.selectedIndex < 0) {
+      const missing = new Option('原选类型已不可用', String(target.typeValue), false, true);
+      missing.disabled = true;
+      select.add(missing);
+      select.value = missing.value;
+    }
+    target.typeVersion = data.version;
+    $('edit-type-feedback').hidden = true;
+    if ($('edit-error').textContent.startsWith('类型目录已变化')) showEditorError();
+    updateEditorState();
+  } catch (error) {
+    if (editingAsset === target && $('editor').open) showEditorTypeError(error.message);
+  } finally {
+    if (editingAsset === target) {
+      target.typeLoading = false;
+      $('edit-type-reload').disabled = false;
+    }
+  }
+}
+$('edit-type-reload').onclick = loadEditorTypes;
+$('edit-type').onchange = event => {
+  if (editingAsset) editingAsset.typeValue = event.target.value ? Number(event.target.value) : null;
+};
 function closeInspectorTypeMenu(restoreFocus = true) {
   const menu = $('inspector-type-menu');
   if (!menu?.matches(':popover-open')) return;
@@ -58,7 +89,7 @@ async function openInspectorTypePicker(){
    event.stopPropagation();
    const value=option.dataset.value;
    if(option.getAttribute('aria-selected')==='true')return closeInspectorTypeMenu();
-   saveModType(inspectorTypeContext.context,inspectorTypeContext.data,value,true);
+   saveModType(inspectorTypeContext.context,inspectorTypeContext.data,value);
   };
   trigger.setAttribute('aria-expanded','true');
   menu.showPopover();
@@ -67,31 +98,19 @@ async function openInspectorTypePicker(){
  }catch(e){if(token===typePickerToken){$('results').hidden=false;$('results').textContent=e.message;}}
  finally{if(menu.dataset.pending===String(token))delete menu.dataset.pending;}
 }
-async function saveModType(context,data,raw,fromInspector){
+async function saveModType(context,data,raw){
  if(S.readOnly||S.busy)return;S.busy=true;
- const message=fromInspector?null:$('type-message'),target=editingAsset;
- if(message)message.textContent='正在保存类型…';
- if($('edit-type'))$('edit-type').disabled=true;
- if(fromInspector)closeInspectorTypeMenu(false);
+ closeInspectorTypeMenu(false);
  try{
   await rpc('type-set',{...context,version:data.version,type_id:raw?Number(raw):null},true);
   if(context.game!==$('game').value||context.snapshot!==S.snapshot)return;
-  if(!await refreshCommandView())return;
-  if(!fromInspector&&editingAsset===target){
-   const asset=S.assets.find(a=>a.internal_id===context.internal_id);
-   if(asset){editingAsset={asset,snapshot:S.snapshot,game:context.game,epoch:S.epoch};await loadEditorTypes();}
-  }
-  if(message)message.textContent='类型已保存；用户标签未改变。';
+  await refreshCommandView();
  }catch(e){
-  if(fromInspector){$('results').hidden=false;$('results').textContent='保存失败：'+e.message;}
-  else if(message)message.textContent='保存失败：'+e.message;
+  $('results').hidden=false;$('results').textContent='保存失败：'+e.message;
  }
- finally{S.busy=false;if($('edit-type'))$('edit-type').disabled=false;syncFavoriteControls();if(S.current&&S.details)drawInspector(S.current,S.details);
-  if(fromInspector&&S.current?.internal_id===context.internal_id)$('inspector-type-action')?.focus({preventScroll:true});}
+ finally{S.busy=false;syncFavoriteControls();if(S.current&&S.details)drawInspector(S.current,S.details);
+  if(S.current?.internal_id===context.internal_id)$('inspector-type-action')?.focus({preventScroll:true});}
 }
-document.addEventListener('click',event=>{
- if(event.target.closest('[data-type-action="type-set"]')&&typeContext&&typeData)saveModType(typeContext,typeData,$('edit-type').value,false);
-});
 
 // Game catalog management reuses the original Type ID service.
 let catalogContext=null,catalogData=null,catalogBusy=false;

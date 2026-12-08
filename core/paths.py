@@ -48,6 +48,9 @@ _PROTECTED_DATA_NAMES = frozenset(
         "identity_repair_quarantine",
         MOD_TYPES_FILENAME,
         "mod_types.legacy_migrated",
+        "deploy_ownership_ledger.json",
+        ".deploy_ownership_ledger.lock",
+        ".target_locks",
     }
 )
 
@@ -130,6 +133,11 @@ def get_cache_dir() -> Path:
     Does **not** scan cache contents on startup. Legacy ``data/`` cache trees
     are relocated with a directory-level rename when still present.
     """
+    iso = _test_isolate_base()
+    if iso is not None:
+        path = iso / CACHE_DIR_NAME
+        path.mkdir(parents=True, exist_ok=True)
+        return path
     from services.business_resources import resource_path, current_resources
     path = resource_path(CACHE_DIR_NAME, project_root() / CACHE_DIR_NAME)
     path.mkdir(parents=True, exist_ok=True)

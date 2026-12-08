@@ -6,37 +6,68 @@ from pathlib import Path
 from urllib.parse import urlsplit, unquote
 
 from bs4 import BeautifulSoup
+from services.offline.manual_import import UnsupportedOfflineFormat, detect_source_format
+from services.offline.mhtml import (
+    MAX_HTML_BYTES,
+    MAX_OFFLINE_RESOURCES,
+    MAX_OFFLINE_RESOURCE_BYTES,
+    READ_CHUNK_BYTES,
+    OfflineSizeLimit,
+    extract_mhtml,
+    require_page_size,
+)
 
 
-class MissingNexusURL(ValueError):
-    """A page has a Mod identity but needs the user's full source link."""
+class OfflinePageRejection(ValueError):
+    """An expected preview rejection, with a machine-readable candidate state."""
 
-def input_files(resources, value):
-    source=resources.validate(value)
-    if not resources.input_allowed(source) or not source.is_file():
-        raise PermissionError('请选择当前隔离 incoming 内的离线网页')
-    if source.suffix.lower() not in ('.html','.htm','.mhtml','.mht') or source.stat().st_size>32*1024*1024:
-        raise ValueError('仅支持不超过 32 MiB 的 HTML/MHTML')
+    def __init__(self, state, message, *, can_supply_url=False):
+        super().__init__(message)
+        self.state = state
+        self.page_format = None
+        self.can_supply_url = can_supply_url
+
+
+def input_files(resources, source, *, mhtml):
+    require_page_size(source.stat().st_size, mhtml=mhtml)
     from services.offline.html_rewriter import companion_files_dir
-    companion=companion_files_dir(source) if source.suffix.lower() in ('.html','.htm') else None
+    companion=companion_files_dir(source) if not mhtml else None
     files=[source]
     if companion:
         for path in companion.rglob('*'):
             resources.validate(path)
-            if path.is_file():files.append(path)
-    if len(files)>4096 or sum(p.stat().st_size for p in files)>256*1024*1024:
-        raise ValueError('页面资源超过 4096 文件或 256 MiB')
+            if path.is_file():
+                files.append(path)
+                if len(files)>MAX_OFFLINE_RESOURCES:
+                    raise OfflineSizeLimit('页面资源超过 4096 个文件')
+    if sum(p.stat().st_size for p in files)>MAX_OFFLINE_RESOURCE_BYTES:
+        raise OfflineSizeLimit('页面资源超过 256 MiB')
     digest=hashlib.sha256()
+    total=0
     for path in sorted(files):
-        digest.update(str(path).encode());digest.update(path.read_bytes())
-    return source,companion,digest.hexdigest()
+        digest.update(str(path).encode())
+        size=0
+        with path.open('rb') as stream:
+            while block := stream.read(READ_CHUNK_BYTES):
+                size+=len(block)
+                total+=len(block)
+                if path==source:
+                    require_page_size(size,mhtml=mhtml)
+                if total>MAX_OFFLINE_RESOURCE_BYTES:
+                    raise OfflineSizeLimit('页面资源超过 256 MiB')
+                digest.update(block)
+    return companion,digest.hexdigest()
 
 
 def page_candidates(resources,source):
     from services.offline.nexus_html_parser import parse_nexus_offline_html
-    if source.suffix.lower() not in ('.mhtml','.mht'):return parse_nexus_offline_html(source)
-    from services.offline.mhtml import extract_mhtml
+    if detect_source_format(source)=='html':return parse_nexus_offline_html(source)
     html,_,_=extract_mhtml(source)
+    return _html_candidates(resources,html)
+
+
+def _html_candidates(resources,html):
+    from services.offline.nexus_html_parser import parse_nexus_offline_html
     temp=resources.path('cache/temp');temp.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='nexus_metadata_',dir=temp) as root:
         index=Path(root)/'index.html';index.write_text(html,encoding='utf8')
@@ -83,17 +114,46 @@ def resolve_directory_nexus_identity(resources, folder):
 
 
 def inspect_page(resources,value,game,*,source_url=''):
-    source,companion,digest=input_files(resources,value)
+    page_format=None
+    try:
+        source=resources.validate(value)
+        if not resources.input_allowed(source) or not source.is_file():
+            raise OfflinePageRejection('file_unavailable','请选择已授权且仍然存在的离线网页')
+        page_format=detect_source_format(source)
+        return _inspect_page(resources,source,game,page_format,source_url)
+    except OfflinePageRejection as exc:
+        exc.page_format=page_format.upper() if page_format else None
+        raise
+    except (UnsupportedOfflineFormat, OfflineSizeLimit, OSError) as exc:
+        state=('size_limit' if isinstance(exc,OfflineSizeLimit) else
+               'unsupported_format' if isinstance(exc,UnsupportedOfflineFormat) else 'file_unavailable')
+        rejected=OfflinePageRejection(state,str(exc))
+        rejected.page_format=page_format.upper() if page_format else None
+        raise rejected from exc
+
+
+def _inspect_page(resources,source,game,page_format,source_url):
+    mhtml=page_format=='mhtml'
+    companion,digest=input_files(resources,source,mhtml=mhtml)
     from services.offline.nexus_html_parser import parse_nexus_offline_html
-    from services.offline.mhtml import extract_mhtml
+    from services.importers.nexus_registration_identity import check_game, nexus_identity
     assets={};cid={}
-    if source.suffix.lower() in ('.mhtml','.mht'):
-        html,assets,cid=extract_mhtml(source)
-        if len(assets)>4096 or sum(len(a) for a in assets.values())>256*1024*1024:
-            raise ValueError('MHTML 内嵌资源超过限制')
-    else:html=source.read_text(encoding='utf8',errors='replace')
+    try:
+        if mhtml:
+            html,assets,cid=extract_mhtml(source)
+        else:
+            with source.open('rb') as stream:
+                raw=stream.read(MAX_HTML_BYTES+1)
+            require_page_size(len(raw),mhtml=False)
+            html=raw.decode('utf8',errors='replace')
+    except OfflineSizeLimit:
+        raise
+    except ValueError as exc:
+        raise OfflinePageRejection('parse_failed',str(exc)) from exc
     # Parsing never renders HTML. Only the selected page and its companion may be read.
     soup=BeautifulSoup(html,'html.parser')
+    if not soup.find(True):
+        raise OfflinePageRejection('parse_failed','文件为空或没有可解析的 HTML 文档')
     for node in soup.find_all(True):
         for attr in ('src','href','poster','srcset','data'):
             raw=str(node.get(attr) or '').strip()
@@ -104,41 +164,49 @@ def inspect_page(resources,value,game,*,source_url=''):
                 if attr=='href' and node.name=='a' and not parsed.scheme and not value.startswith(('\\','file:')):continue
                 if parsed.scheme.lower() in ('http','https','data','cid','mailto','javascript') or value.startswith(('#','//')):continue
                 local=unquote(parsed.path).replace('\\','/')
-                if source.suffix.lower() in ('.mhtml','.mht'):
+                if mhtml:
                     if local in assets:continue
-                    raise ValueError('MHTML 含未授权本地资源引用')
+                    raise OfflinePageRejection('resource_rejected','MHTML 含未授权本地资源引用')
                 candidate=Path(local[1:] if re.match(r'^/[A-Za-z]:/',local) else local)
-                candidate=resources.validate(candidate if candidate.is_absolute() else source.parent/candidate)
-                if companion is None or not candidate.is_relative_to(companion):
-                    raise ValueError('HTML 资源引用不属于所选网页伴随目录')
-    temp=resources.path('cache/temp');temp.mkdir(parents=True,exist_ok=True)
+                try:
+                    candidate=resources.validate(candidate if candidate.is_absolute() else source.parent/candidate)
+                    if companion is None or not candidate.is_relative_to(companion):
+                        raise PermissionError
+                except PermissionError as exc:
+                    raise OfflinePageRejection('resource_rejected','HTML 资源引用不属于所选网页伴随目录') from exc
     # MHTML uses the original MIME extractor before the original Nexus metadata parser.
-    if assets or source.suffix.lower() in ('.mhtml','.mht'):
-        with tempfile.TemporaryDirectory(prefix='nexus_preview_',dir=temp) as root:
-            index=Path(root)/'index.html';index.write_text(html,encoding='utf8')
-            candidates=parse_nexus_offline_html(index)
-    else:candidates=parse_nexus_offline_html(source)
+    if mhtml:
+        candidates=_html_candidates(resources,html)
+    else:candidates=parse_nexus_offline_html(source,html_text=html)
     resolved_url=candidates.source_url or ''
     if not resolved_url and candidates.external_id and candidates.title:
-        from services.importers.nexus_registration_identity import nexus_identity
         if 'nexus' not in soup.get_text(' ',strip=True).lower() and 'nexusmods.com' not in html.lower():
-            raise ValueError('页面无法识别为有效 Nexus 页面')
-        if not source_url:raise MissingNexusURL('页面包含 Mod ID，但缺少完整 Nexus 来源链接；请补充后重新解析')
-        slug,identity=nexus_identity(source_url)
-        if not slug or identity!=candidates.external_id:raise ValueError('补充链接与页面中的 Mod ID 不一致')
+            raise OfflinePageRejection('identity_unrecognized','页面无法识别为有效 Nexus 页面')
+        if not source_url:
+            raise OfflinePageRejection('identity_unrecognized','页面包含 Mod ID，但缺少完整 Nexus 来源链接；请补充后重新解析',can_supply_url=True)
+        try:
+            slug,identity=nexus_identity(source_url)
+        except ValueError as exc:
+            raise OfflinePageRejection('identity_unrecognized',str(exc),can_supply_url=True) from exc
+        if not slug or identity!=candidates.external_id:
+            raise OfflinePageRejection('identity_unrecognized','补充链接与页面中的 Mod ID 不一致',can_supply_url=True)
         resolved_url=source_url
     elif source_url and source_url!=resolved_url:
-        raise ValueError('页面已有来源链接；不能用补充链接替换其身份')
-    url=urlsplit(resolved_url)
-    parts=url.path.strip('/').split('/')
-    if (url.scheme!='https' or url.hostname not in ('www.nexusmods.com','nexusmods.com') or url.port or url.username
-        or len(parts)!=3 or parts[1]!='mods' or not parts[2].isascii() or not parts[2].isdigit() or int(parts[2])<=0
-        or candidates.external_id!=parts[2]):raise ValueError('不能确认可信 Nexus 游戏及 Mod 身份')
-    from services.importers.nexus_registration_identity import check_game
-    confirmation=check_game(resources.db,game,resolved_url)
-    if not candidates.title or len(candidates.title)>200:raise ValueError('页面缺少可用的 Mod 名称')
-    return {'source':str(source),'fingerprint':digest,'name':candidates.title,'url':f'https://www.nexusmods.com/{parts[0]}/mods/{parts[2]}',
-            'external_id':parts[2],'supplied_url':source_url,'identity_confirmation':confirmation,'format':'MHTML' if source.suffix.lower() in ('.mhtml','.mht') else 'HTML',
+        raise OfflinePageRejection('identity_unrecognized','页面已有来源链接；不能用补充链接替换其身份')
+    try:
+        slug,identity=nexus_identity(resolved_url)
+        if not slug or candidates.external_id!=identity:
+            raise ValueError('Nexus 游戏或 Mod ID 不一致')
+    except ValueError as exc:
+        raise OfflinePageRejection('identity_unrecognized','不能确认可信 Nexus 游戏及 Mod 身份') from exc
+    try:
+        confirmation=check_game(resources.db,game,resolved_url)
+    except ValueError as exc:
+        raise OfflinePageRejection('game_conflict',str(exc)) from exc
+    if not candidates.title or len(candidates.title)>200:
+        raise OfflinePageRejection('identity_unrecognized','页面缺少可用的 Mod 名称')
+    return {'source':str(source),'fingerprint':digest,'name':candidates.title,'url':f'https://www.nexusmods.com/{slug}/mods/{identity}',
+            'external_id':identity,'supplied_url':source_url,'identity_confirmation':confirmation,'format':page_format.upper(),
             'description':bool(candidates.description),'resources':len(assets) if assets else sum(1 for p in companion.rglob('*') if p.is_file()) if companion else 0,
             'cover':bool(candidates.cover_asset_path) or any(Path(k).suffix.lower() in ('.png','.jpg','.jpeg','.webp') for k in assets)}
 

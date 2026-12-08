@@ -87,7 +87,7 @@ class NexusImporter(ModImporter):
         **_kwargs: Any,
     ) -> ImportResult:
         required = require_import_context(
-            context, game_id=app_id, game_name=game_name, app_id=app_id
+            context, game_id=app_id, game_name=game_name, app_id=app_id, db=self._database()
         )
         if isinstance(required, ImportResult):
             return required

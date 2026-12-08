@@ -106,9 +106,9 @@ class IsolatedBackend:
             self._errors.append(exc)
             self._ready.set()
 
-    def call(self, cmd: str, params: dict, *, timeout: float = 20) -> dict:
+    def call(self, cmd: str, params: dict, *, timeout: float = 20, request_id: str | None = None) -> dict:
         self._serial += 1
-        request_id = str(self._serial)
+        request_id = request_id or str(self._serial)
         payload = dict(params)
         if cmd == "request":
             payload.setdefault("request_id", request_id)
@@ -121,7 +121,7 @@ class IsolatedBackend:
             for item in list(self.events):
                 if item and item.get("name") == "bridge.response":
                     body = json.loads(item["payload"])
-                    if str(body.get("request")) == request_id:
+                    if str(body.get("request")) == request_id and ("result" in body or "error" in body):
                         self.events.remove(item)
                         return body
             time.sleep(0.02)

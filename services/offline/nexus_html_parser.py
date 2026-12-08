@@ -388,10 +388,12 @@ def _extract_description(soup) -> str:
 # Public parser
 # ---------------------------------------------------------------------------
 
-def parse_nexus_offline_html(index_html_path: Path) -> NexusOfflineCandidates:
+def parse_nexus_offline_html(
+    index_html_path: Path, *, html_text: str | None = None
+) -> NexusOfflineCandidates:
     """Parse a Nexus offline ``index.html`` and return metadata candidates.
 
-    Reads the HTML file and resolves captured local resources. Writes no Mod
+    Reads the HTML file when no snapshot text is supplied and resolves captured local resources. Writes no Mod
     cover, touches no DB, makes no network requests.
 
     This function MUST only be invoked from the offline-HTML-import path
@@ -405,11 +407,12 @@ def parse_nexus_offline_html(index_html_path: Path) -> NexusOfflineCandidates:
         logger.warning("[NEXUS_SCRAPER] BeautifulSoup unavailable; skipping parse")
         return NexusOfflineCandidates()
 
-    try:
-        html_text = index_html_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        logger.warning("[NEXUS_SCRAPER] cannot read %s: %s", index_html_path, exc)
-        return NexusOfflineCandidates()
+    if html_text is None:
+        try:
+            html_text = index_html_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            logger.warning("[NEXUS_SCRAPER] cannot read %s: %s", index_html_path, exc)
+            return NexusOfflineCandidates()
 
     try:
         soup = BeautifulSoup(html_text, "html.parser")

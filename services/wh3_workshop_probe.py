@@ -234,3 +234,58 @@ def probe_wh3_workshop_member(
         via_junction=via_junction,
         real_root=str(real_root),
     )
+
+
+_DEPLOY_SOURCE_REASONS = {
+    "bad_workspace_id": "WH3 Workshop 身份无效",
+    "no_workshop": "WH3 缺少有效 Workshop 目录",
+    "workshop_missing": "Workshop 目录不可访问",
+    "workshop_root_reparse": "Workshop 根路径包含未授权链接",
+    "missing_dir": "Workshop 包缺失",
+    "broken_junction": "Workshop 链接失效或目标不存在",
+    "loop_junction": "Workshop 链接存在循环或不安全链",
+    "out_of_root": "Workshop 链接目标越出已授权资源库",
+    "target_mismatch": "Workshop 链接目标与已登记资源路径不一致",
+    "path_reparse": "Workshop 路径包含未授权链接",
+    "escape": "Workshop 路径逃逸配置目录",
+    "missing_pack": "该 Mod 缺少原生 Workshop .pack；压缩包部署需单独校验解包目标",
+}
+
+
+def deploy_source_reason(result: Wh3WorkshopProbeResult) -> str:
+    """User-facing deploy refusal text (not order-workbench diagnostics)."""
+    if result.ok:
+        return ""
+    return _DEPLOY_SOURCE_REASONS.get(result.code) or (
+        result.warning or "WH3 Workshop 来源不可用"
+    )
+
+
+def admit_wh3_workshop_source(
+    *,
+    workshop_path: str,
+    workspace_id: str,
+    managed_path: str,
+    library_root: str | Path,
+    require_payload: bool = True,
+) -> Wh3WorkshopProbeResult:
+    """Authorize a WH3 Workshop member for *source read* during deploy gates.
+
+    Reuses :func:`probe_wh3_workshop_member`. Legitimate library-backed
+    Junctions are admitted for reading packs. This never grants write and
+    never replaces ``checked_resource_path`` / ``validate_write``.
+
+    When ``require_payload`` is true (deploy / redeploy), a failed probe
+    raises ``PermissionError`` with a deploy-facing reason. Soft gates and
+    undeploy pass ``require_payload=False`` so a Junction leaf is not forced
+    through write-oriented reparse rejection.
+    """
+    result = probe_wh3_workshop_member(
+        workshop_path=workshop_path,
+        workspace_id=workspace_id,
+        managed_path=managed_path,
+        library_root=library_root,
+    )
+    if require_payload and not result.ok:
+        raise PermissionError(deploy_source_reason(result))
+    return result

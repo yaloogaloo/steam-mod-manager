@@ -126,12 +126,8 @@ _conflict_scan_shutdown = False
 
 MISSING_CONTENT_DEPLOY_ERROR = DEPLOY_BLOCKED_CONTENT_MISSING
 
-# Games whose strategy may map several Mods onto one shared target file.
-# Undeploy of an older Mod must not delete or restore over a later owner's
-# file (services.deploy_ownership, one shared mechanism for every game here).
-_SHARED_TARGET_OWNERSHIP_DEPLOY_TYPES = frozenset(
-    {DEPLOY_TYPE_STELLAR_BLADE, DEPLOY_TYPE_CYBERPUNK_2077}
-)
+# Ownership protection now applies uniformly to all content-file deployments via
+# services.deploy_ownership (no per-game allowlist).
 
 
 def _sql_pk(ctx: DeployContext) -> str:
@@ -1707,12 +1703,53 @@ class ModDeployer:
         )
         unregister_active_deploy_transaction(manifest_root)
 
-        if rollback_ok and prep is not None:
+        if rollback_ok and prep is not None and getattr(prep, "journal", None) is None:
             self._prune_failed_new_wrapper(prep)
 
         if not rollback_ok:
             self._mark_failed(pk, internal_id=frozen, app_id=app_id, error=msg)
             return False
+
+        journal = getattr(prep, "journal", None) if prep is not None else None
+        redeploy_restored = bool(
+            journal is not None
+            and getattr(journal, "is_redeploy", False)
+            and str(getattr(journal, "prior_deploy_status", "") or "").lower() == DEPLOY_STATUS_DEPLOYED
+            and load_manifest(manifest_root) is not None
+            and not getattr(journal, "rollback_conflicts", None)
+        )
+        if redeploy_restored:
+            try:
+                backup_mgr.clear_transaction()
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "[DEPLOY] internal_id=%s mod_pk=%s clear_transaction after redeploy rollback failed",
+                    frozen,
+                    pk,
+                )
+            try:
+                self._database().update_mod_deploy_status(
+                    pk,
+                    deploy_status=DEPLOY_STATUS_DEPLOYED,
+                    deploy_path=str(getattr(journal, "prior_deploy_path", "") or ""),
+                    deploy_time=str(getattr(journal, "prior_deploy_time", "") or ""),
+                    deploy_error=f"重新部署失败（已回滚恢复旧版本）：{msg}",
+                    app_id=app_id,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "[DEPLOY] internal_id=%s mod_pk=%s restore prior deployed status failed",
+                    frozen,
+                    pk,
+                )
+            logger.warning(
+                "[DEPLOY] internal_id=%s mod_pk=%s abort_failed_redeploy rollback_ok=1 "
+                "prior_manifest_preserved=1 deploy_status=deployed error=%s",
+                frozen,
+                pk,
+                msg,
+            )
+            return True
 
         try:
             delete_manifest(manifest_root)
@@ -1785,6 +1822,7 @@ class ModDeployer:
             logger.exception("[DEPLOY] stale transaction scan failed to list mods")
             return reports
 
+        from services.deploy_ownership import acquire_target_paths_lock
         from services.deploy_txn import (
             compose_recover_deploy_error,
             is_active_deploy_transaction,
@@ -1795,84 +1833,203 @@ class ModDeployer:
             txn = mgr.load_transaction()
             if not txn:
                 continue
-            # Concurrent deploy holds this managed path — do not recover it.
-            if is_active_deploy_transaction(folder):
-                logger.info(
-                    "[DEPLOY] skip stale txn recovery; active deploy managed=%s",
-                    folder,
-                )
-                reports.append(
-                    {
-                        "mod_id": str(txn.get("mod_id") or "").strip(),
-                        "managed_path": str(folder),
-                        "action": "skipped_active",
-                        "status": str(txn.get("status") or ""),
-                        "message": "active deploy transaction — reconcile skipped",
-                    }
-                )
-                continue
-            result = mgr.recover_interrupted_transaction(auto_rollback=True)
-            mid = str(txn.get("mod_id") or "").strip()
-            if not mid.isdigit():
-                try:
-                    from services.file_ops import read_info_metadata_dict
-                    from services.mod_identity import read_internal_id
+            txn_targets = [
+                str(t) for t in (txn.get("targets") or []) if str(t).strip()
+            ]
+            with acquire_target_paths_lock(txn_targets):
+                txn = mgr.load_transaction()
+                if not txn:
+                    continue
+                # Concurrent deploy holds this managed path — do not recover it.
+                if is_active_deploy_transaction(folder):
+                    logger.info(
+                        "[DEPLOY] skip stale txn recovery; active deploy managed=%s",
+                        folder,
+                    )
+                    reports.append(
+                        {
+                            "mod_id": str(txn.get("mod_id") or "").strip(),
+                            "managed_path": str(folder),
+                            "action": "skipped_active",
+                            "status": str(txn.get("status") or ""),
+                            "message": "active deploy transaction — reconcile skipped",
+                        }
+                    )
+                    continue
+                result = mgr.recover_interrupted_transaction(auto_rollback=True)
+                mid = str(txn.get("mod_id") or "").strip()
+                if not mid.isdigit():
+                    try:
+                        from services.file_ops import read_info_metadata_dict
+                        from services.mod_identity import read_internal_id
 
-                    raw = read_info_metadata_dict(folder) or {}
-                    proof = read_internal_id(raw)
-                    if proof:
-                        found = self._database().find_mod_by_internal_id(proof)
-                        if found is not None:
-                            mid = str(found)
-                        elif proof.isdigit():
-                            mid = proof
-                except Exception:  # noqa: BLE001
-                    mid = ""
-            # Never invent mod_id from the managed directory name.
-            entry = {
-                "mod_id": mid,
-                "managed_path": str(folder),
-                **result,
-            }
-            reports.append(entry)
-            action = str(result.get("action") or "")
-            if action == "rolled_back" and mid.isdigit():
-                try:
-                    prev = self._database().get_mod_deploy_info(mid)
-                    prev_error = prev.deploy_error if prev is not None else ""
-                    prev_status = (
-                        str(prev.deploy_status or "").strip().lower()
-                        if prev is not None
-                        else ""
-                    )
-                    # Preserve FAILED + original error; only append rollback note.
-                    next_status = (
-                        DEPLOY_STATUS_FAILED
-                        if prev_status == DEPLOY_STATUS_FAILED
-                        else DEPLOY_STATUS_NOT_DEPLOYED
-                    )
-                    self._database().update_mod_deploy_status(
-                        mid,
-                        deploy_status=next_status,
-                        deploy_path="",
-                        deploy_time="",
-                        deploy_error=compose_recover_deploy_error(prev_error),
-                        app_id=None,
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.exception(
-                        "[DEPLOY] internal_id=%s mod_pk=%s failed to clear status after txn rollback",
+                        raw = read_info_metadata_dict(folder) or {}
+                        proof = read_internal_id(raw)
+                        if proof:
+                            found = self._database().find_mod_by_internal_id(proof)
+                            if found is not None:
+                                mid = str(found)
+                            elif proof.isdigit():
+                                mid = proof
+                    except Exception:  # noqa: BLE001
+                        mid = ""
+                # Never invent mod_id from the managed directory name.
+                entry = {
+                    "mod_id": mid,
+                    "managed_path": str(folder),
+                    **result,
+                }
+                reports.append(entry)
+                action = str(result.get("action") or "")
+                if action == "forward_reconcile_required" and mid.isdigit():
+                    try:
+                        man = load_manifest(folder)
+                        if man is not None and man.files:
+                            from services.deploy_ownership import commit_deploy_ownership
+
+                            commit_deploy_ownership(
+                                internal_id=str(man.internal_id or frozen_internal_id_for_pk(mid, db=self._database()) or ""),
+                                mod_pk=mid,
+                                managed=folder,
+                                app_id=int(getattr(man, "app_id", 0) or 0),
+                                manifest=man,
+                                prep=None,
+                                predecessor_meta=None,
+                            )
+                        self._database().update_mod_deploy_status(
+                            mid,
+                            deploy_status=DEPLOY_STATUS_DEPLOYED,
+                            deploy_path=str(result.get("deploy_path") or ""),
+                            deploy_time=str(result.get("deploy_time") or ""),
+                            deploy_error="",
+                            app_id=None,
+                        )
+                        journal = None
+                        try:
+                            from services.backup_manager import FileChangeJournal
+
+                            journal = FileChangeJournal.from_dict(txn.get("journal"))
+                        except Exception:  # noqa: BLE001
+                            journal = None
+                        if journal is not None:
+                            mgr.cleanup_txn_backups(journal.txn_id)
+                            mgr.discard_prior_manifest(journal.prior_manifest_backup)
+                        else:
+                            mgr.discard_prior_manifest()
+                        mgr.clear_transaction()
+                        mgr.prune_unreferenced_backups(set())
+                        entry["action"] = "reconciled_forward"
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "[DEPLOY] internal_id=%s mod_pk=%s forward reconcile DB update failed",
+                            frozen_internal_id_for_pk(mid, db=self._database()) or "",
+                            mid,
+                        )
+                        entry["action"] = "recovery_required"
+                elif action == "undeploy_forward_reconcile_required" and mid.isdigit():
+                    try:
+                        self._database().update_mod_deploy_status(
+                            mid,
+                            deploy_status=DEPLOY_STATUS_NOT_DEPLOYED,
+                            deploy_path="",
+                            deploy_time="",
+                            deploy_error="",
+                            app_id=None,
+                        )
+                        mgr.cleanup_backups()
+                        mgr.clear_transaction()
+                        entry["action"] = "undeploy_reconciled_forward"
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "[UNDEPLOY] internal_id=%s mod_pk=%s forward reconcile DB update failed",
+                            frozen_internal_id_for_pk(mid, db=self._database()) or "",
+                            mid,
+                        )
+                        entry["action"] = "recovery_required"
+                elif action == "undeploy_finalized_committed" and result.get("ensure_db_not_deployed") and mid.isdigit():
+                    try:
+                        prev = self._database().get_mod_deploy_info(mid)
+                        if prev is not None and str(getattr(prev, "deploy_status", "") or "").lower() != DEPLOY_STATUS_NOT_DEPLOYED:
+                            self._database().update_mod_deploy_status(
+                                mid,
+                                deploy_status=DEPLOY_STATUS_NOT_DEPLOYED,
+                                deploy_path="",
+                                deploy_time="",
+                                deploy_error="",
+                                app_id=None,
+                            )
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "[UNDEPLOY] internal_id=%s mod_pk=%s ensure DB not_deployed failed",
+                            frozen_internal_id_for_pk(mid, db=self._database()) or "",
+                            mid,
+                        )
+                elif action in {"finalized_committed", "cleared_stale_deployed_marker"} and result.get("ensure_db_deployed") and mid.isdigit():
+                    try:
+                        prev = self._database().get_mod_deploy_info(mid)
+                        if prev is None or str(getattr(prev, "deploy_status", "") or "").lower() != DEPLOY_STATUS_DEPLOYED:
+                            man = load_manifest(folder)
+                            self._database().update_mod_deploy_status(
+                                mid,
+                                deploy_status=DEPLOY_STATUS_DEPLOYED,
+                                deploy_path=str(getattr(man, "target", "") or ""),
+                                deploy_time=str(getattr(man, "deploy_time", "") or ""),
+                                deploy_error="",
+                                app_id=None,
+                            )
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "[DEPLOY] internal_id=%s mod_pk=%s ensure DB deployed failed",
+                            frozen_internal_id_for_pk(mid, db=self._database()) or "",
+                            mid,
+                        )
+                elif action == "rolled_back" and mid.isdigit():
+                    try:
+                        prev = self._database().get_mod_deploy_info(mid)
+                        prev_error = prev.deploy_error if prev is not None else ""
+                        if result.get("redeploy_restored"):
+                            self._database().update_mod_deploy_status(
+                                mid,
+                                deploy_status=DEPLOY_STATUS_DEPLOYED,
+                                deploy_path=str(result.get("prior_deploy_path") or ""),
+                                deploy_time=str(result.get("prior_deploy_time") or ""),
+                                deploy_error=compose_recover_deploy_error(prev_error),
+                                app_id=None,
+                            )
+                        else:
+                            prev_status = (
+                                str(prev.deploy_status or "").strip().lower()
+                                if prev is not None
+                                else ""
+                            )
+                            # Preserve FAILED + original error; only append rollback note.
+                            next_status = (
+                                DEPLOY_STATUS_FAILED
+                                if prev_status == DEPLOY_STATUS_FAILED
+                                else DEPLOY_STATUS_NOT_DEPLOYED
+                            )
+                            self._database().update_mod_deploy_status(
+                                mid,
+                                deploy_status=next_status,
+                                deploy_path="",
+                                deploy_time="",
+                                deploy_error=compose_recover_deploy_error(prev_error),
+                                app_id=None,
+                            )
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "[DEPLOY] internal_id=%s mod_pk=%s failed to clear status after txn rollback",
+                            frozen_internal_id_for_pk(mid, db=self._database()) or "",
+                            mid,
+                        )
+                elif action in {"needs_attention", "marked_failed", "recovery_required"}:
+                    logger.warning(
+                        "[DEPLOY] stale transaction needs attention internal_id=%s mod_pk=%s path=%s: %s",
                         frozen_internal_id_for_pk(mid, db=self._database()) or "",
                         mid,
+                        folder,
+                        result.get("message"),
                     )
-            elif action in {"needs_attention", "marked_failed"}:
-                logger.warning(
-                    "[DEPLOY] stale transaction needs attention internal_id=%s mod_pk=%s path=%s: %s",
-                    frozen_internal_id_for_pk(mid, db=self._database()) or "",
-                    mid,
-                    folder,
-                    result.get("message"),
-                )
         if reports:
             logger.info(
                 "[DEPLOY] stale transaction recovery reports=%s", len(reports)
@@ -1933,11 +2090,14 @@ class ModDeployer:
                     e2e_count("deploy_mod_count")
                     e2e_event("deploy_mod entered", internal_id=frozen)
                     t_core = time.perf_counter()
-                    with e2e_span("core_deploy_mod"):
+                    from contextlib import ExitStack
+
+                    with ExitStack() as _deploy_exit_stack, e2e_span("core_deploy_mod"):
                         out = self._deploy_mod_body(
                             entity,
                             _deploy_stack=_deploy_stack,
                             _skip_target_ownership_check=_skip_target_ownership_check,
+                            _target_lock_stack=_deploy_exit_stack,
                         )
                     core_ms = (time.perf_counter() - t_core) * 1000.0
                     e2e_core_deploy_ms(core_ms)
@@ -1960,7 +2120,7 @@ class ModDeployer:
                     return finalized
         except RuntimeError as exc:
             msg = str(exc)
-            if "已有部署任务" in msg:
+            if "已有部署任务" in msg or "正在被" in msg:
                 return normalize_deploy_dict(
                     terminal_failed(
                         msg,
@@ -1977,6 +2137,7 @@ class ModDeployer:
         *,
         _deploy_stack: frozenset[str] | None = None,
         _skip_target_ownership_check: bool = False,
+        _target_lock_stack: Any = None,
     ) -> dict[str, Any]:
         """Internal deploy implementation (caller holds deploy lock)."""
         db = self._database()
@@ -2256,6 +2417,7 @@ class ModDeployer:
                 early=early,
                 relationship_warnings=relationship_warnings,
                 skip_target_ownership_check=_skip_target_ownership_check,
+                target_lock_stack=_target_lock_stack,
             )
         finally:
             if cleanup is not None:
@@ -2422,6 +2584,7 @@ class ModDeployer:
         early: dict[str, Any] | None,
         relationship_warnings: list[dict[str, Any]],
         skip_target_ownership_check: bool = False,
+        target_lock_stack: Any = None,
     ) -> dict[str, Any]:
         """
         Core Deploy pipeline for one Mod.
@@ -2741,6 +2904,28 @@ class ModDeployer:
         elif planned.success and planned.files:
             planned_targets = [e.target for e in planned.files]
 
+        from services.deploy_ownership import (
+            OwnershipConflictError,
+            acquire_target_paths_lock,
+            prepare_deploy_ownership,
+        )
+
+        # Check for unresolved RECOVERY_REQUIRED transaction before touching targets.
+        existing_txn = backup_mgr.load_transaction()
+        if existing_txn and str(existing_txn.get("status") or "").strip().lower() == "recovery_required":
+            return {
+                "success": False,
+                "error": "该 Mod 存在未解决的异常恢复事务（RECOVERY_REQUIRED），请先完成恢复后再部署",
+                "error_code": "recovery_required",
+                "recovery_required": True,
+                "mod_id": ctx.internal_id,
+                "deploy_type": ctx.deploy_type,
+                "stage": "backup",
+            }
+
+        if target_lock_stack is not None and planned_targets:
+            target_lock_stack.enter_context(acquire_target_paths_lock(planned_targets))
+
         try:
             with deploy_stage(
                 "backup", internal_id=frozen, mod_pk=pk, extra=f"targets={len(planned_targets)}"
@@ -2750,34 +2935,40 @@ class ModDeployer:
                     dest_root_raw = str(file_plan.target_root or "")
                 if not dest_root_raw:
                     dest_root_raw = str(planned.target or "")
-                from services.backup_manager import _destination_tree_absent
 
-                backup_targets = planned_targets
+                prior_status = ""
+                prior_path = ""
+                prior_time = ""
+                try:
+                    info = self._database().get_mod_deploy_info(pk)
+                    if info is not None:
+                        prior_status = str(getattr(info, "deploy_status", "") or "").strip().lower()
+                        prior_path = str(getattr(info, "deploy_path", "") or "")
+                        prior_time = str(getattr(info, "deploy_time", "") or "")
+                except Exception:  # noqa: BLE001
+                    prior_status = ""
+                is_redeploy = bool(
+                    prior_status == DEPLOY_STATUS_DEPLOYED
+                    and load_manifest(manifest_root) is not None
+                )
                 dest_root_path = Path(dest_root_raw) if dest_root_raw else None
-                if dest_root_path is not None and _destination_tree_absent(
-                    dest_root_path
-                ):
-                    backup_targets = []
-                elif dest_root_path is not None:
-                    # Dedicated wrapper under game.mod_path holds this Mod's
-                    # payload, not original game files. Last deploy_path equal
-                    # to dest_root means a re-deploy of our own tree.
-                    last_raw = ""
-                    try:
-                        info = self._database().get_mod_deploy_info(pk)
-                        last_raw = str(getattr(info, "deploy_path", "") or "") if info else ""
-                    except Exception:  # noqa: BLE001
-                        last_raw = ""
-                    if last_raw:
-                        from services.deploy_op_profile import cached_resolve
-
-                        if cached_resolve(dest_root_path) == cached_resolve(last_raw):
-                            backup_targets = []
-                            sess = current_deploy_timing()
-                            if sess is not None:
-                                sess.diagnostics["backup_skipped_owned_wrapper"] = True
                 prep = backup_mgr.prepare_overwrite(
-                    backup_targets, mod_id=pk, dest_root=dest_root_path
+                    planned_targets,
+                    mod_id=pk,
+                    dest_root=dest_root_path,
+                    is_redeploy=is_redeploy,
+                    prior_deploy_status=prior_status,
+                    prior_deploy_path=prior_path,
+                    prior_deploy_time=prior_time,
+                )
+                ownership_pred_meta = prepare_deploy_ownership(
+                    library_root=self.library_root,
+                    internal_id=frozen,
+                    mod_pk=pk,
+                    managed=manifest_root,
+                    app_id=int(ctx.app_id),
+                    targets=planned_targets,
+                    prep=prep,
                 )
             sess = current_deploy_timing()
             if sess is not None:
@@ -2788,7 +2979,7 @@ class ModDeployer:
                 sess.diagnostics["backup_files"] = backed
             if file_plan is not None:
                 file_plan.diagnostics.backed_up_files = _count_backed_up(prep)
-        except (OSError, BackupIntegrityError, BackupRestoreError) as exc:
+        except (OSError, BackupIntegrityError, BackupRestoreError, OwnershipConflictError) as exc:
             error = f"部署前备份原文件失败：{exc}"
             logger.warning("%s result=fail error=%s", log_prefix, error)
             self._mark_failed(ctx.mod_pk, internal_id=ctx.internal_id, app_id=ctx.app_id, error=error)
@@ -2836,17 +3027,59 @@ class ModDeployer:
             has_extract = any(
                 e.op == "extract_member" for e in file_plan.files if e.required
             )
+            journal_arg = getattr(prep, "journal", None) if prep is not None else None
+            if prep is not None and journal_arg is not None:
+                try:
+                    from services.backup_manager import _norm_target
+                    from services.deploy_apply import _record_missing_parent_dirs
+
+                    for entry in file_plan.files:
+                        if not entry.required:
+                            continue
+                        dst_p = Path(entry.target_absolute)
+                        t_key = _norm_target(dst_p)
+                        rec = journal_arg.records.get(t_key)
+                        if (rec is None or not rec.existed_before) and entry.source:
+                            journal_arg.planned_sources[t_key] = str(entry.source)
+                        _record_missing_parent_dirs(journal_arg, dst_p)
+                    cur = resolve_from_transaction(backup_mgr.load_transaction())
+                    persist_lifecycle_transaction(
+                        backup_mgr,
+                        DeploymentLifecycleState.APPLYING,
+                        current=None if cur is DeploymentLifecycleState.CREATED else cur,
+                        targets=list(prep.by_target.keys()),
+                        backups=[
+                            {
+                                "target": t,
+                                "path": b.path,
+                                "hash": b.hash,
+                                "created_at": b.created_at,
+                            }
+                            for t, b in prep.by_target.items()
+                            if b is not None
+                        ],
+                        mod_id=pk,
+                        journal=journal_arg.to_dict(),
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug("deploy txn APPLYING phase write failed", exc_info=True)
             with deploy_stage(
                 "copy",
                 internal_id=frozen,
                 mod_pk=pk,
                 extra=f"fileplan=1 strategy={type(strategy).__name__}",
             ):
+                def _run_apply():
+                    try:
+                        return apply_file_plan(file_plan, journal=journal_arg)
+                    except TypeError:
+                        return apply_file_plan(file_plan)
+
                 if has_extract:
                     with deploy_stage("extract", internal_id=frozen, mod_pk=pk):
-                        apply_out = apply_file_plan(file_plan)
+                        apply_out = _run_apply()
                 else:
-                    apply_out = apply_file_plan(file_plan)
+                    apply_out = _run_apply()
             sess = current_deploy_timing()
             if sess is not None:
                 sess.files = int(getattr(apply_out, "copied_files", 0) or 0)
@@ -3011,6 +3244,7 @@ class ModDeployer:
                             if b is not None
                         ],
                         mod_id=pk,
+                        journal=journal_arg.to_dict() if journal_arg is not None else None,
                     )
                 except Exception:  # noqa: BLE001
                     logger.debug(
@@ -3159,6 +3393,8 @@ class ModDeployer:
                     ctx=ctx,
                     planned_targets=planned_abs,
                 )
+                if prep is not None and getattr(prep, "journal", None) is not None and prep.journal.is_redeploy:
+                    prep.journal.prior_manifest_backup = backup_mgr.snapshot_prior_manifest()
                 save_manifest(manifest_root, result.manifest)
                 from services.deploy_txn import log_txn_phase
 
@@ -3167,37 +3403,68 @@ class ModDeployer:
                     internal_id=ctx.internal_id,
                     managed=manifest_root,
                 )
+                journal_now = getattr(prep, "journal", None) if prep is not None else None
                 if prep is not None:
-                    try:
-                        cur = resolve_from_transaction(backup_mgr.load_transaction())
-                        persist_lifecycle_transaction(
-                            backup_mgr,
-                            DeploymentLifecycleState.VERIFYING,
-                            current=None
-                            if cur is DeploymentLifecycleState.CREATED
-                            else cur,
-                            targets=list(prep.by_target.keys()),
-                            backups=[
-                                {
-                                    "target": t,
-                                    "path": b.path,
-                                    "hash": b.hash,
-                                    "created_at": b.created_at,
-                                }
-                                for t, b in prep.by_target.items()
-                                if b is not None
-                            ],
-                            mod_id=pk,
-                        )
-                    except Exception:  # noqa: BLE001
-                        logger.debug(
-                            "deploy txn MANIFEST_DONE phase write failed",
-                            exc_info=True,
-                        )
+                    cur = resolve_from_transaction(backup_mgr.load_transaction())
+                    persist_lifecycle_transaction(
+                        backup_mgr,
+                        DeploymentLifecycleState.MANIFEST_WRITTEN,
+                        current=None
+                        if cur is DeploymentLifecycleState.CREATED
+                        else cur,
+                        targets=list(prep.by_target.keys()),
+                        backups=[
+                            {
+                                "target": t,
+                                "path": b.path,
+                                "hash": b.hash,
+                                "created_at": b.created_at,
+                            }
+                            for t, b in prep.by_target.items()
+                            if b is not None
+                        ],
+                        mod_id=pk,
+                        journal=journal_now.to_dict() if journal_now is not None else None,
+                    )
             with deploy_stage("persist", internal_id=frozen, mod_pk=pk):
-                if prep is not None:
-                    backup_mgr.mark_deployed(prep, mod_id=pk)
-                # Transaction committed ⇒ deployment success (DB DEPLOYED).
+                from services.deploy_txn import unregister_active_deploy_transaction
+                from services.deploy_ownership import commit_deploy_ownership
+
+                # Commit ownership ledger before marking SQLite DEPLOYED.
+                # If ledger update fails, abort and roll back files + manifest.
+                try:
+                    commit_deploy_ownership(
+                        internal_id=frozen,
+                        mod_pk=pk,
+                        managed=manifest_root,
+                        app_id=int(ctx.app_id),
+                        manifest=result.manifest,
+                        prep=prep,
+                        predecessor_meta=ownership_pred_meta,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    error = f"更新文件所有权账本失败：{exc}"
+                    logger.error("%s result=fail error=%s", log_prefix, error)
+                    self._abort_failed_deploy(
+                        internal_id=ctx.internal_id,
+                        mod_pk=ctx.mod_pk,
+                        app_id=ctx.app_id,
+                        manifest_root=manifest_root,
+                        backup_mgr=backup_mgr,
+                        prep=prep,
+                        error=error,
+                    )
+                    out = {
+                        "success": False,
+                        "error": error,
+                        "mod_id": ctx.internal_id,
+                        "stage": "ownership",
+                    }
+                    out.update(_file_plan_result_fields(file_plan))
+                    return out
+
+                # Step 1: Commit SQLite FIRST while deploy_transaction.json
+                # (MANIFEST_WRITTEN) is still durable on disk.
                 try:
                     from services.deploy_op_profile import timed_op
 
@@ -3210,40 +3477,90 @@ class ModDeployer:
                             deploy_error="",
                             app_id=ctx.app_id,
                         )
-                    try:
-                        from services.mod_projection_events import notify_mod_changed
-
-                        notify_mod_changed(ctx.internal_id)
-                    except Exception:  # noqa: BLE001
-                        logger.debug(
-                            "notify_mod_changed after deploy failed internal_id=%s",
-                            ctx.internal_id,
-                            exc_info=True,
-                        )
-                    try:
-                        from services.mod_fs_observer import touch_observation_stamp
-
-                        touch_observation_stamp(
-                            pk,
-                            managed_path=getattr(ctx, "managed_path", None)
-                            or manifest_root,
-                        )
-                    except Exception:  # noqa: BLE001
-                        logger.debug(
-                            "fs observation stamp after deploy failed internal_id=%s",
-                            ctx.internal_id,
-                            exc_info=True,
-                        )
                 except Exception as exc:  # noqa: BLE001
-                    db_warning = "database_update_failed"
-                    logger.warning(
-                        "[DEPLOY] database status update failed after txn commit "
-                        "internal_id=%s error=%s",
+                    logger.error(
+                        "[DEPLOY] database status update failed after manifest write; "
+                        "preserving MANIFEST_WRITTEN txn for recovery internal_id=%s error=%s",
                         ctx.internal_id,
                         exc,
                     )
-                from services.deploy_txn import unregister_active_deploy_transaction
+                    unregister_active_deploy_transaction(manifest_root)
+                    out = {
+                        "success": False,
+                        "error": f"部署文件已写入但数据库状态更新失败，已保留恢复日志：{exc}",
+                        "error_code": "database_update_failed",
+                        "recovery_required": True,
+                        "deployment_status": "recovery_required",
+                        "mod_id": ctx.internal_id,
+                        "stage": "persist",
+                    }
+                    out.update(_file_plan_result_fields(file_plan))
+                    return out
 
+                # Step 2: SQLite is committed. Never roll back a valid committed
+                # deployment if post-commit cleanup fails; record DB_COMMITTED
+                # first so crash recovery finalizes forward.
+                if prep is not None:
+                    try:
+                        cur = resolve_from_transaction(backup_mgr.load_transaction())
+                        persist_lifecycle_transaction(
+                            backup_mgr,
+                            DeploymentLifecycleState.DB_COMMITTED,
+                            current=None if cur is DeploymentLifecycleState.CREATED else cur,
+                            targets=list(prep.by_target.keys()),
+                            backups=[
+                                {
+                                    "target": t,
+                                    "path": b.path,
+                                    "hash": b.hash,
+                                    "created_at": b.created_at,
+                                }
+                                for t, b in prep.by_target.items()
+                                if b is not None
+                            ],
+                            mod_id=pk,
+                            journal=journal_now.to_dict() if journal_now is not None else None,
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.warning(
+                            "[DEPLOY] DB_COMMITTED marker write failed internal_id=%s",
+                            ctx.internal_id,
+                            exc_info=True,
+                        )
+                    try:
+                        backup_mgr.mark_deployed(prep, mod_id=pk)
+                    except Exception as exc:  # noqa: BLE001
+                        db_warning = "post_commit_cleanup_failed"
+                        logger.warning(
+                            "[DEPLOY] post-commit cleanup failed after DB commit "
+                            "internal_id=%s error=%s",
+                            ctx.internal_id,
+                            exc,
+                        )
+                try:
+                    from services.mod_projection_events import notify_mod_changed
+
+                    notify_mod_changed(ctx.internal_id)
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "notify_mod_changed after deploy failed internal_id=%s",
+                        ctx.internal_id,
+                        exc_info=True,
+                    )
+                try:
+                    from services.mod_fs_observer import touch_observation_stamp
+
+                    touch_observation_stamp(
+                        pk,
+                        managed_path=getattr(ctx, "managed_path", None)
+                        or manifest_root,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "fs observation stamp after deploy failed internal_id=%s",
+                        ctx.internal_id,
+                        exc_info=True,
+                    )
                 unregister_active_deploy_transaction(manifest_root)
         except OSError as exc:
             error = f"文件已复制，但写入部署清单失败：{exc}"
@@ -3924,7 +4241,7 @@ class ModDeployer:
                 return _finalize_deploy_dict(out, log_prefix=log_prefix)
         except RuntimeError as exc:
             msg = str(exc)
-            if "已有部署任务" in msg:
+            if "已有部署任务" in msg or "正在被" in msg:
                 return normalize_deploy_dict(
                     terminal_failed(
                         msg,
@@ -4104,60 +4421,156 @@ class ModDeployer:
                     }
 
         manifest_for_fs = manifest
-        if manifest is not None and (
-            str(manifest.deploy_type or "") in _SHARED_TARGET_OWNERSHIP_DEPLOY_TYPES
-            or str(ctx.deploy_type or "") in _SHARED_TARGET_OWNERSHIP_DEPLOY_TYPES
-        ):
-            from services.deploy_ownership import release_superseded_deploy_files
+        undeploy_ownership_plan = None
+        undeploy_journal: dict[str, Any] | None = None
+        undeploy_targets = (
+            [str(e.target) for e in manifest.files if str(getattr(e, "target", "") or "").strip()]
+            if manifest is not None and manifest.files
+            else []
+        )
+        from contextlib import ExitStack
+        from services.deployment_lifecycle import (
+            DeploymentLifecycleState,
+            persist_lifecycle_transaction,
+        )
 
-            manifest_for_fs = release_superseded_deploy_files(
-                library_root=self.library_root,
-                manifest=manifest,
-                managed=manifest_root,
-            )
-
-        with prune_protection(collect_protected_roots(ctx)):
-            result = strategy.undeploy(ctx, manifest_for_fs)
-        if not result.success:
-            logger.warning("%s result=fail error=%s", log_prefix, result.error)
-            return {
-                "success": False,
-                "error": result.error,
-                "mod_id": ctx.internal_id,
-            }
-
-        # After strategy removes Mod files, restore any pre-overwrite originals.
-        restored_count = 0
-        if manifest_for_fs is not None:
-            try:
-                restored_count = int(
-                    backup_mgr.restore_from_manifest(manifest_for_fs) or 0
+        with ExitStack() as _undeploy_lock_stack:
+            if manifest is not None and manifest.files:
+                from services.deploy_ownership import (
+                    OwnershipConflictError,
+                    acquire_target_paths_lock,
+                    apply_undeploy_ownership,
+                    plan_undeploy_ownership,
                 )
-                if restored_count:
-                    logger.info(
-                        "%s restored_originals=%s", log_prefix, restored_count
-                    )
-            except BackupRestoreError as exc:
-                logger.error("%s restore failed: %s", log_prefix, exc)
-                return {
-                    "success": False,
-                    "error": f"取消部署时恢复原文件失败：{exc}",
-                    "mod_id": ctx.internal_id,
-                    "restore_failures": list(exc.failures),
-                }
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("%s restore from backup failed", log_prefix)
-                return {
-                    "success": False,
-                    "error": f"取消部署时恢复原文件失败：{exc}",
-                    "mod_id": ctx.internal_id,
-                }
-            try:
-                backup_mgr.cleanup_backups()
-            except Exception:  # noqa: BLE001
-                logger.exception("%s backup cleanup failed", log_prefix)
 
-        delete_manifest(manifest_root)
+                _undeploy_lock_stack.enter_context(
+                    acquire_target_paths_lock([e.target for e in manifest.files])
+                )
+                try:
+                    undeploy_ownership_plan = plan_undeploy_ownership(
+                        library_root=self.library_root,
+                        manifest=manifest,
+                        managed=manifest_root,
+                    )
+                    manifest_for_fs = undeploy_ownership_plan.manifest_for_fs
+                except (OwnershipConflictError, BackupIntegrityError, BackupRestoreError, OSError) as exc:
+                    logger.error("%s ownership resolution failed: %s", log_prefix, exc)
+                    return {
+                        "success": False,
+                        "error": str(exc),
+                        "mod_id": ctx.internal_id,
+                    }
+
+                restore_originals: list[list[str]] = []
+                unlink_targets: list[str] = []
+                if manifest_for_fs is not None:
+                    for entry in manifest_for_fs.files:
+                        t_str = str(getattr(entry, "target", "") or "").strip()
+                        if not t_str:
+                            continue
+                        if entry.backup is not None:
+                            bak_src = backup_mgr.resolve_backup_file(entry.backup)
+                            restore_originals.append(
+                                [str(bak_src), t_str, str(getattr(entry.backup, "hash", "") or "")]
+                            )
+                        else:
+                            unlink_targets.append(t_str)
+                restore_predecessors = [
+                    [str(src), str(dst), str(h or "")]
+                    for src, dst, h in undeploy_ownership_plan.restore_predecessors
+                ]
+                expected_b_hashes = {
+                    str(e.target): str(getattr(e, "source_hash", "") or "")
+                    for e in manifest.files
+                    if str(getattr(e, "target", "") or "").strip()
+                }
+                undeploy_journal = {
+                    "op": "undeploy",
+                    "internal_id": str(ctx.internal_id),
+                    "restore_predecessors": restore_predecessors,
+                    "restore_originals": restore_originals,
+                    "unlink_targets": unlink_targets,
+                    "next_ledger_data": undeploy_ownership_plan.next_ledger_data,
+                    "expected_b_hashes": expected_b_hashes,
+                }
+                persist_lifecycle_transaction(
+                    backup_mgr,
+                    DeploymentLifecycleState.PREPARED,
+                    targets=undeploy_targets,
+                    backups=[],
+                    mod_id=str(ctx.mod_pk),
+                    journal=undeploy_journal,
+                )
+                persist_lifecycle_transaction(
+                    backup_mgr,
+                    DeploymentLifecycleState.APPLYING,
+                    current=DeploymentLifecycleState.PREPARED,
+                    targets=undeploy_targets,
+                    backups=[],
+                    mod_id=str(ctx.mod_pk),
+                    journal=undeploy_journal,
+                )
+
+            with prune_protection(collect_protected_roots(ctx)):
+                result = strategy.undeploy(ctx, manifest_for_fs)
+            if not result.success:
+                logger.warning("%s result=fail error=%s", log_prefix, result.error)
+                return {
+                    "success": False,
+                    "error": result.error,
+                    "mod_id": ctx.internal_id,
+                }
+
+            # After strategy removes Mod files, restore any pre-overwrite originals.
+            restored_count = 0
+            if manifest_for_fs is not None:
+                try:
+                    restored_count = int(
+                        backup_mgr.restore_from_manifest(manifest_for_fs) or 0
+                    )
+                    if restored_count:
+                        logger.info(
+                            "%s restored_originals=%s", log_prefix, restored_count
+                        )
+                except BackupRestoreError as exc:
+                    logger.error("%s restore failed: %s", log_prefix, exc)
+                    return {
+                        "success": False,
+                        "error": f"取消部署时恢复原文件失败：{exc}",
+                        "mod_id": ctx.internal_id,
+                        "restore_failures": list(exc.failures),
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("%s restore from backup failed", log_prefix)
+                    return {
+                        "success": False,
+                        "error": f"取消部署时恢复原文件失败：{exc}",
+                        "mod_id": ctx.internal_id,
+                    }
+
+            if undeploy_ownership_plan is not None:
+                try:
+                    apply_undeploy_ownership(undeploy_ownership_plan)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("%s apply undeploy ownership failed: %s", log_prefix, exc)
+                    return {
+                        "success": False,
+                        "error": f"取消部署时更新所有权账本失败：{exc}",
+                        "mod_id": ctx.internal_id,
+                    }
+
+            if undeploy_journal is not None:
+                persist_lifecycle_transaction(
+                    backup_mgr,
+                    DeploymentLifecycleState.MANIFEST_WRITTEN,
+                    current=DeploymentLifecycleState.APPLYING,
+                    targets=undeploy_targets,
+                    backups=[],
+                    mod_id=str(ctx.mod_pk),
+                    journal=undeploy_journal,
+                )
+            delete_manifest(manifest_root)
+
         try:
             self._database().update_mod_deploy_status(
                 ctx.mod_pk,
@@ -4167,6 +4580,23 @@ class ModDeployer:
                 deploy_error="",
                 app_id=ctx.app_id,
             )
+            if undeploy_journal is not None:
+                persist_lifecycle_transaction(
+                    backup_mgr,
+                    DeploymentLifecycleState.DB_COMMITTED,
+                    current=DeploymentLifecycleState.MANIFEST_WRITTEN,
+                    targets=undeploy_targets,
+                    backups=[],
+                    mod_id=str(ctx.mod_pk),
+                    journal=undeploy_journal,
+                )
+            if manifest_for_fs is not None:
+                try:
+                    backup_mgr.cleanup_backups()
+                except Exception:  # noqa: BLE001
+                    logger.exception("%s backup cleanup failed", log_prefix)
+            if undeploy_journal is not None:
+                backup_mgr.clear_transaction()
             try:
                 from services.mod_projection_events import notify_mod_changed
 

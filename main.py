@@ -153,6 +153,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Managed library directory (default: <project>/mod)",
     )
 
+    recovery_cmd = sub.add_parser("cloud-recovery", help="Open a separate empty library for Drive recovery")
+    recovery_cmd.add_argument("root", help="New or previously initialized cloud recovery root under _tmp")
+    recovery_cmd.add_argument("--host", choices=("qt", "webview2"), default="webview2")
+
     return parser
 
 
@@ -318,9 +322,20 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
 
-    cli_commands = {"scan", "fetch", "sync", "backfill"}
+    cli_commands = {"scan", "fetch", "sync", "backfill", "cloud-recovery"}
     if argv and argv[0] in cli_commands:
         args = parser.parse_args(argv)
+        if args.command == "cloud-recovery":
+            from services.cloud_backup.recovery import initialize_workspace
+
+            _configure_logging(verbose=args.verbose, crash_hooks=False)
+            try:
+                root = initialize_workspace(args.root)
+            except (OSError, ValueError, PermissionError) as exc:
+                parser.error(str(exc))
+            if args.host == "qt":
+                return launch_gui(validation_root=str(root))
+            return launch_webview2_gui(isolated_root=str(root), writable=True)
         _configure_logging(verbose=args.verbose)
 
         if args.command == "scan":
@@ -342,9 +357,9 @@ def main(argv: list[str] | None = None) -> int:
 
     verbose = "-v" in argv or "--verbose" in argv
     gui, _qt_arguments = parser.parse_known_args(argv)
-    if gui.read_only or gui.validation_root:
+    if gui.read_only or gui.validation_root or gui.isolated_root:
         sys.dont_write_bytecode = True
-    _configure_logging(verbose=verbose, crash_hooks=not (gui.read_only or gui.validation_root))
+    _configure_logging(verbose=verbose, crash_hooks=not (gui.read_only or gui.validation_root or gui.isolated_root))
     if gui.read_only and gui.validation_root:
         parser.error('--read-only and --validation-root cannot be combined')
     if gui.host == "webview2":

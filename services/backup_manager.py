@@ -47,6 +47,7 @@ from services.deployment_lifecycle import (
     TXN_DEPLOYED,
     TXN_FAILED,
     TXN_PREPARED,
+    TXN_RECOVERY_REQUIRED,
     persist_lifecycle_transaction,
     resolve_from_transaction,
 )
@@ -174,6 +175,193 @@ def transaction_path_for(managed: Path) -> Path:
     return modern
 
 
+def _is_partial_or_matching_source(target: Path, source: Path) -> bool:
+    """Return True if *target* is an empty/truncated prefix or exact match of *source*."""
+    try:
+        if not target.is_file() or not source.is_file():
+            return False
+        t_size = target.stat().st_size
+        s_size = source.stat().st_size
+        if t_size > s_size:
+            return False
+        if t_size == 0:
+            return True
+        with target.open("rb") as tf, source.open("rb") as sf:
+            while True:
+                t_chunk = tf.read(1024 * 1024)
+                if not t_chunk:
+                    return True
+                s_chunk = sf.read(len(t_chunk))
+                if t_chunk != s_chunk:
+                    return False
+    except OSError:
+        return False
+
+
+@dataclass
+class FileChangeRecord:
+    """Per-target filesystem mutation record for exact rollback and Stage-2/3."""
+
+    target: str
+    op: str = "copy"
+    existed_before: bool = False
+    pre_hash: str = ""
+    rollback_backup_path: str = ""
+    rollback_backup_hash: str = ""
+    written: bool = False
+    post_hash: str = ""
+    rolled_back: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "op": self.op,
+            "existed_before": bool(self.existed_before),
+            "pre_hash": self.pre_hash,
+            "rollback_backup_path": self.rollback_backup_path,
+            "rollback_backup_hash": self.rollback_backup_hash,
+            "written": bool(self.written),
+            "post_hash": self.post_hash,
+            "rolled_back": bool(self.rolled_back),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "FileChangeRecord":
+        return cls(
+            target=str(data.get("target") or ""),
+            op=str(data.get("op") or "copy"),
+            existed_before=bool(data.get("existed_before", False)),
+            pre_hash=str(data.get("pre_hash") or ""),
+            rollback_backup_path=str(data.get("rollback_backup_path") or ""),
+            rollback_backup_hash=str(data.get("rollback_backup_hash") or ""),
+            written=bool(data.get("written", False)),
+            post_hash=str(data.get("post_hash") or ""),
+            rolled_back=bool(data.get("rolled_back", False)),
+        )
+
+
+@dataclass
+class FileChangeJournal:
+    """Audit trail of one deploy transaction's filesystem mutations."""
+
+    txn_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    is_redeploy: bool = False
+    prior_deploy_status: str = ""
+    prior_deploy_path: str = ""
+    prior_deploy_time: str = ""
+    created_dirs: list[str] = field(default_factory=list)
+    records: dict[str, FileChangeRecord] = field(default_factory=dict)
+    rollback_conflicts: list[str] = field(default_factory=list)
+    planned_sources: dict[str, str] = field(default_factory=dict)
+    prior_manifest_backup: str = ""
+    ownership_snapshots: dict[str, Any] = field(default_factory=dict)
+
+    def ensure_record(
+        self,
+        target: str | Path,
+        *,
+        op: str = "copy",
+        existed_before: bool | None = None,
+        pre_hash: str = "",
+        rollback_backup_path: str = "",
+        rollback_backup_hash: str = "",
+    ) -> FileChangeRecord:
+        key = _norm_target(target)
+        rec = self.records.get(key)
+        if rec is None:
+            rec = FileChangeRecord(
+                target=key,
+                op=op,
+                existed_before=bool(existed_before) if existed_before is not None else False,
+                pre_hash=pre_hash,
+                rollback_backup_path=rollback_backup_path,
+                rollback_backup_hash=rollback_backup_hash,
+            )
+            self.records[key] = rec
+            return rec
+        if op:
+            rec.op = op
+        if existed_before is not None and not rec.written:
+            rec.existed_before = bool(existed_before)
+        if pre_hash:
+            rec.pre_hash = pre_hash
+        if rollback_backup_path:
+            rec.rollback_backup_path = rollback_backup_path
+        if rollback_backup_hash:
+            rec.rollback_backup_hash = rollback_backup_hash
+        return rec
+
+    def record_created_dir(self, directory: str | Path) -> None:
+        norm = _norm_target(directory)
+        if norm and norm not in self.created_dirs:
+            self.created_dirs.append(norm)
+
+    def mark_written(
+        self,
+        target: str | Path,
+        *,
+        post_hash: str = "",
+        op: str = "",
+    ) -> FileChangeRecord:
+        rec = self.ensure_record(target, op=op or "copy")
+        rec.written = True
+        if post_hash:
+            rec.post_hash = post_hash
+        return rec
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "txn_id": self.txn_id,
+            "is_redeploy": bool(self.is_redeploy),
+            "prior_deploy_status": self.prior_deploy_status,
+            "prior_deploy_path": self.prior_deploy_path,
+            "prior_deploy_time": self.prior_deploy_time,
+            "created_dirs": list(self.created_dirs),
+            "records": {k: v.to_dict() for k, v in self.records.items()},
+            "rollback_conflicts": list(self.rollback_conflicts),
+            "planned_sources": dict(self.planned_sources),
+            "prior_manifest_backup": self.prior_manifest_backup,
+            "ownership_snapshots": dict(self.ownership_snapshots),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> "FileChangeJournal | None":
+        if not isinstance(data, Mapping):
+            return None
+        raw_records = data.get("records")
+        records: dict[str, FileChangeRecord] = {}
+        if isinstance(raw_records, Mapping):
+            for k, v in raw_records.items():
+                if isinstance(v, Mapping):
+                    rec = FileChangeRecord.from_dict(v)
+                    records[str(k or rec.target)] = rec
+        raw_planned = data.get("planned_sources")
+        planned_sources: dict[str, str] = {}
+        if isinstance(raw_planned, Mapping):
+            for k, v in raw_planned.items():
+                if str(k).strip() and str(v).strip():
+                    planned_sources[str(k)] = str(v)
+        return cls(
+            txn_id=str(data.get("txn_id") or uuid.uuid4().hex),
+            is_redeploy=bool(data.get("is_redeploy", False)),
+            prior_deploy_status=str(data.get("prior_deploy_status") or ""),
+            prior_deploy_path=str(data.get("prior_deploy_path") or ""),
+            prior_deploy_time=str(data.get("prior_deploy_time") or ""),
+            created_dirs=[str(d) for d in (data.get("created_dirs") or []) if str(d).strip()],
+            records=records,
+            rollback_conflicts=[
+                str(c) for c in (data.get("rollback_conflicts") or []) if str(c).strip()
+            ],
+            planned_sources=planned_sources,
+            prior_manifest_backup=str(data.get("prior_manifest_backup") or ""),
+            ownership_snapshots=(
+                dict(data.get("ownership_snapshots"))
+                if isinstance(data.get("ownership_snapshots"), Mapping)
+                else {}
+            ),
+        )
+
+
 @dataclass
 class OverwritePrep:
     """Result of :meth:`BackupManager.prepare_overwrite`."""
@@ -181,8 +369,7 @@ class OverwritePrep:
     managed: Path
     # Resolved absolute target path → backup metadata (None = target did not exist)
     by_target: dict[str, ManifestBackupInfo | None] = field(default_factory=dict)
-    # First-deploy wrapper that did not exist; rollback may rmtree it.
-    absent_dest_root: Path | None = None
+    journal: FileChangeJournal | None = None
 
     def backup_for(self, target: str | Path) -> ManifestBackupInfo | None:
         key = _norm_target(target)
@@ -272,6 +459,32 @@ class BackupManager:
             self.internal_id or self.storage_key(),
             mod_pk=self.mod_pk or None,
         )
+
+    def txn_backups_root(self, txn_id: str) -> Path:
+        """Per-transaction rollback backups: ``data/deploy_backup/<UUID>/.txn/<txn_id>/``."""
+        safe_id = "".join(ch for ch in str(txn_id or "") if ch.isalnum() or ch in ("-", "_"))
+        if not safe_id:
+            safe_id = uuid.uuid4().hex
+        return self.backups_root() / ".txn" / safe_id
+
+    def cleanup_txn_backups(self, txn_id: str = "") -> None:
+        """Remove transient per-transaction rollback backups without touching original backups."""
+        try:
+            txn_base = self.backups_root() / ".txn"
+        except BackupIdentityError:
+            return
+        target = txn_base / txn_id if txn_id else txn_base
+        if target.exists():
+            try:
+                shutil.rmtree(target)
+            except OSError as exc:
+                logger.warning("Failed to remove txn backups %s: %s", target, exc)
+        if txn_id and txn_base.is_dir():
+            try:
+                if not any(txn_base.iterdir()):
+                    txn_base.rmdir()
+            except OSError:
+                pass
 
     def _allowed_backup_roots(self) -> list[Path]:
         from services.backup_identity import deploy_backup_read_root
@@ -405,21 +618,20 @@ class BackupManager:
         *,
         mod_id: str = "",
         dest_root: Path | str | None = None,
+        is_redeploy: bool = False,
+        prior_deploy_status: str = "",
+        prior_deploy_path: str = "",
+        prior_deploy_time: str = "",
     ) -> OverwritePrep:
         """
         Snapshot *external* game files that a deploy is about to overwrite.
 
         Missing targets are not backed up (first write). Targets claimed by
-        this Mod's last successful deploy manifest are not backed up either —
-        those are our previous payload, not originals. Existing targets with
-        no such claim are copied under ``data/deploy_backup/<internal_id>/``.
-
-        Re-deploy reuses a valid prior manifest backup for the same target so
-        the original game file is not replaced by a copy of our payload.
-
-        On ``OSError`` / ``BackupIntegrityError`` / ``BackupRestoreError`` the
-        transaction is marked ``failed`` (never left as ``prepared`` /
-        ``backup_done``).
+        this Mod's last successful deploy manifest are not backed up into
+        ``by_target`` (to preserve the original game backup), **but** receive
+        a per-transaction rollback snapshot under ``.txn/<txn_id>/`` inside
+        the :class:`FileChangeJournal` so failed re-deploys can cleanly restore
+        the prior deployed payload.
         """
         from services.deploy_txn import (
             log_txn_phase,
@@ -427,7 +639,13 @@ class BackupManager:
             unregister_active_deploy_transaction,
         )
 
-        prep = OverwritePrep(managed=self.managed)
+        journal = FileChangeJournal(
+            is_redeploy=bool(is_redeploy),
+            prior_deploy_status=str(prior_deploy_status or ""),
+            prior_deploy_path=str(prior_deploy_path or ""),
+            prior_deploy_time=str(prior_deploy_time or ""),
+        )
+        prep = OverwritePrep(managed=self.managed, journal=journal)
         unique_targets: list[Path] = []
         seen: set[str] = set()
         for raw in targets:
@@ -461,23 +679,28 @@ class BackupManager:
             register_active_deploy_transaction(self.managed, internal_id=frozen)
             if dest_missing:
                 skipped_missing_tree = True
-                prep.absent_dest_root = dest_tree
+                for target in unique_targets:
+                    key = _norm_target(target)
+                    prep.by_target[key] = None
+                    journal.ensure_record(target, existed_before=False)
                 lifecycle = persist_lifecycle_transaction(
                     self,
                     DeploymentLifecycleState.PREPARED,
                     current=lifecycle,
-                    targets=[],
+                    targets=target_keys,
                     backups=[],
                     mod_id=mid,
+                    journal=journal.to_dict(),
                 )
                 log_txn_phase(PHASE_BEGIN, internal_id=frozen, managed=self.managed)
                 lifecycle = persist_lifecycle_transaction(
                     self,
                     DeploymentLifecycleState.BACKUP_DONE,
                     current=lifecycle,
-                    targets=[],
+                    targets=target_keys,
                     backups=[],
                     mod_id=mid,
+                    journal=journal.to_dict(),
                 )
                 log_txn_phase(PHASE_BACKUP_DONE, internal_id=frozen, managed=self.managed)
                 try:
@@ -501,6 +724,7 @@ class BackupManager:
                     targets=[],
                     backups=[],
                     mod_id=mid,
+                    journal=journal.to_dict(),
                 )
                 log_txn_phase(PHASE_BEGIN, internal_id=frozen, managed=self.managed)
                 lifecycle = persist_lifecycle_transaction(
@@ -510,6 +734,7 @@ class BackupManager:
                     targets=[],
                     backups=[],
                     mod_id=mid,
+                    journal=journal.to_dict(),
                 )
                 log_txn_phase(PHASE_BACKUP_DONE, internal_id=frozen, managed=self.managed)
                 try:
@@ -532,6 +757,7 @@ class BackupManager:
                 targets=target_keys,
                 backups=[],
                 mod_id=mid,
+                journal=journal.to_dict(),
             )
             log_txn_phase(PHASE_BEGIN, internal_id=frozen, managed=self.managed)
 
@@ -541,6 +767,7 @@ class BackupManager:
                 prior_by_target = self._prior_valid_backups()
                 owned_targets = self._owned_targets_from_last_success()
             backup_root = self.backups_root()
+            txn_root = self.txn_backups_root(journal.txn_id)
 
             for target in unique_targets:
                 key = _norm_target(target)
@@ -556,17 +783,41 @@ class BackupManager:
                             "reused": True,
                         }
                     )
+                    if target.is_file():
+                        txn_bak_path, txn_bak_hash = self._backup_txn_one(target, txn_root)
+                        journal.ensure_record(
+                            target,
+                            existed_before=True,
+                            pre_hash=txn_bak_hash,
+                            rollback_backup_path=str(txn_bak_path),
+                            rollback_backup_hash=txn_bak_hash,
+                        )
+                    else:
+                        journal.ensure_record(target, existed_before=False)
                     continue
 
                 if key in owned_targets:
-                    # Last successful deploy already claimed this path. The
-                    # file on disk is our payload, not an external original.
+                    # Last successful deploy already claimed this path. Keep
+                    # original backup None, but snapshot current payload into
+                    # per-txn rollback store so failed re-deploy can restore it.
                     prep.by_target[key] = None
+                    if target.is_file():
+                        txn_bak_path, txn_bak_hash = self._backup_txn_one(target, txn_root)
+                        journal.ensure_record(
+                            target,
+                            existed_before=True,
+                            pre_hash=txn_bak_hash,
+                            rollback_backup_path=str(txn_bak_path),
+                            rollback_backup_hash=txn_bak_hash,
+                        )
+                    else:
+                        journal.ensure_record(target, existed_before=False)
                     continue
 
                 if dest_missing:
                     prep.by_target[key] = None
                     skipped_missing_tree = True
+                    journal.ensure_record(target, existed_before=False)
                     continue
 
                 try:
@@ -587,6 +838,7 @@ class BackupManager:
                     # Missing destination is a valid deploy state (first deploy /
                     # partial game tree). Skip backup — do not fail the stage.
                     prep.by_target[key] = None
+                    journal.ensure_record(target, existed_before=False)
                     continue
 
                 try:
@@ -598,8 +850,17 @@ class BackupManager:
                         "backup skipped; destination missing target=%s", key
                     )
                     prep.by_target[key] = None
+                    journal.ensure_record(target, existed_before=False)
                     continue
                 prep.by_target[key] = info
+                abs_bak = self.resolve_backup_file(info)
+                journal.ensure_record(
+                    target,
+                    existed_before=True,
+                    pre_hash=info.hash,
+                    rollback_backup_path=str(abs_bak),
+                    rollback_backup_hash=info.hash,
+                )
                 recorded.append(
                     {
                         "target": key,
@@ -616,6 +877,7 @@ class BackupManager:
                 targets=list(prep.by_target.keys()),
                 backups=recorded,
                 mod_id=mid,
+                journal=journal.to_dict(),
             )
             log_txn_phase(PHASE_BACKUP_DONE, internal_id=frozen, managed=self.managed)
             try:
@@ -699,16 +961,15 @@ class BackupManager:
         with timed_op("mkdir", path=str(backup_root)):
             backup_root.mkdir(parents=True, exist_ok=True)
         content_hash = _file_sha256(target)
-        short = content_hash[:12]
+        short = content_hash[:16]
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
         token = uuid.uuid4().hex[:8]
-        safe_name = target.name.replace("\\", "_").replace("/", "_")
-        backup_name = f"{safe_name}.{short}.{stamp}.{token}.original"
+        backup_name = f"{short}.{stamp}.{token}.original"
         dest = backup_root / backup_name
         # Never overwrite an existing backup file
         while dest.exists():
             token = uuid.uuid4().hex[:8]
-            backup_name = f"{safe_name}.{short}.{stamp}.{token}.original"
+            backup_name = f"{short}.{stamp}.{token}.original"
             dest = backup_root / backup_name
         t_copy = time.perf_counter()
         shutil.copy2(target, dest)
@@ -733,6 +994,72 @@ class BackupManager:
             created_at=_utc_now(),
         )
 
+    def _backup_txn_one(self, target: Path, txn_root: Path) -> tuple[Path, str]:
+        """Snapshot *target* into transient ``.txn/<txn_id>/`` for re-deploy rollback."""
+        txn_root.mkdir(parents=True, exist_ok=True)
+        content_hash = _file_sha256(target)
+        key_hash = hashlib.sha256(_norm_target(target).encode("utf-8")).hexdigest()[:12]
+        dest = txn_root / f"{key_hash}.{content_hash[:12]}.txn"
+        if not dest.is_file():
+            shutil.copy2(target, dest)
+            written_hash = _file_sha256(dest)
+            if written_hash != content_hash:
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+                raise BackupIntegrityError(
+                    f"txn backup write hash mismatch for {target}: "
+                    f"source={content_hash} backup={written_hash}"
+                )
+        return dest, content_hash
+
+    def store_fixed_backup(
+        self,
+        source: Path,
+        *,
+        expected_hash: str = "",
+        tag: str = "original",
+    ) -> ManifestBackupInfo:
+        """Store *source* under ``backups_root()`` using a fixed-length content key."""
+        backup_root = self.backups_root()
+        backup_root.mkdir(parents=True, exist_ok=True)
+        src = Path(source)
+        if not src.is_file():
+            raise BackupIntegrityError(f"backup source missing: {src}")
+        content_hash = _file_sha256(src)
+        if expected_hash and content_hash != expected_hash:
+            raise BackupIntegrityError(
+                f"backup source hash mismatch for {src}: expected={expected_hash} actual={content_hash}"
+            )
+        safe_tag = "".join(ch for ch in str(tag or "original") if ch.isalnum()) or "original"
+        dest = backup_root / f"{content_hash[:24]}.{safe_tag}"
+        if dest.is_file():
+            try:
+                if _file_sha256(dest) == content_hash:
+                    return ManifestBackupInfo(
+                        path=self.relative_backup_path(dest),
+                        hash=content_hash,
+                        created_at=_utc_now(),
+                    )
+            except OSError:
+                pass
+        shutil.copy2(src, dest)
+        written_hash = _file_sha256(dest)
+        if written_hash != content_hash:
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+            raise BackupIntegrityError(
+                f"fixed backup hash mismatch for {src}: source={content_hash} backup={written_hash}"
+            )
+        return ManifestBackupInfo(
+            path=self.relative_backup_path(dest),
+            hash=written_hash,
+            created_at=_utc_now(),
+        )
+
     # ------------------------------------------------------------------
     # Manifest merge
     # ------------------------------------------------------------------
@@ -753,43 +1080,145 @@ class BackupManager:
 
     def rollback(self, prep: OverwritePrep) -> None:
         """
-        After a failed ``strategy.deploy``: restore originals that were backed up;
-        remove targets that did not exist pre-deploy (partial new writes).
+        After a failed deploy: precisely undo only changes recorded for this
+        transaction. Never deletes unknown/external files or whole directories.
 
-        Attempts every target; on any failure leaves ``failed`` transaction and
-        does **not** delete backup files.
+        Idempotent: already-rolled-back journal records are skipped safely.
         """
         failures: list[str] = []
-        absent_root = getattr(prep, "absent_dest_root", None)
-        if absent_root is not None:
-            root = Path(absent_root)
-            try:
-                if root.is_dir():
-                    shutil.rmtree(root)
-                elif root.is_file():
-                    root.unlink()
-            except OSError as exc:
-                failures.append(f"{root} rmtree: {exc}")
-                logger.warning("rollback remove new dest failed root=%s: %s", root, exc)
-        for target_key, backup in prep.by_target.items():
-            target = Path(target_key)
-            if backup is not None:
-                try:
-                    self.restore_one(backup, target)
-                except (OSError, BackupIntegrityError) as exc:
-                    failures.append(f"{target}: {exc}")
-                    logger.warning(
-                        "rollback restore failed target=%s: %s", target, exc
-                    )
-            else:
-                try:
+        journal = getattr(prep, "journal", None)
+
+        if journal is not None:
+            for target_key, rec in journal.records.items():
+                if rec.rolled_back:
+                    continue
+                target = Path(rec.target or target_key)
+                if rec.existed_before:
+                    bak_raw = str(rec.rollback_backup_path or "").strip()
+                    bak_hash = str(rec.rollback_backup_hash or rec.pre_hash or "").strip()
+                    if not bak_raw:
+                        # Fallback to prep.by_target if available
+                        binfo = prep.by_target.get(target_key)
+                        if binfo is not None:
+                            try:
+                                bak_raw = str(self.resolve_backup_file(binfo))
+                                bak_hash = binfo.hash
+                            except BackupIntegrityError as exc:
+                                failures.append(f"{target}: {exc}")
+                                continue
+                    if not bak_raw:
+                        continue
+                    # External modification guard: if live file was modified by an
+                    # external process (differs from both post_hash and pre_hash),
+                    # preserve it conservatively instead of overwriting.
+                    if rec.written and rec.post_hash and target.is_file():
+                        try:
+                            cur_hash = _file_sha256(target)
+                            if cur_hash != rec.post_hash and cur_hash != rec.pre_hash:
+                                msg = f"external_modification_preserved:{target}"
+                                if msg not in journal.rollback_conflicts:
+                                    journal.rollback_conflicts.append(msg)
+                                logger.warning(
+                                    "rollback skipped externally modified target=%s", target
+                                )
+                                continue
+                        except OSError:
+                            pass
+                    try:
+                        binfo = prep.by_target.get(target_key)
+                        if binfo is not None and not Path(bak_raw).parent.name.startswith(".") and ".txn" not in Path(bak_raw).parts:
+                            restore_info = binfo
+                        else:
+                            bak_p = Path(bak_raw)
+                            rel_bak = (
+                                self.relative_backup_path(bak_p)
+                                if bak_p.is_absolute()
+                                else bak_raw
+                            )
+                            restore_info = ManifestBackupInfo(
+                                path=rel_bak,
+                                hash=bak_hash,
+                                created_at="",
+                            )
+                        self.restore_one(restore_info, target)
+                        rec.rolled_back = True
+                    except (OSError, BackupIntegrityError) as exc:
+                        failures.append(f"{target}: {exc}")
+                        logger.warning("rollback restore failed target=%s: %s", target, exc)
+                else:
+                    # Target did not exist before this txn: only remove if THIS
+                    # transaction actually wrote it (or left a partial mid-crash
+                    # prefix of its planned source).
+                    should_unlink = bool(rec.written)
+                    if not should_unlink and target.is_file():
+                        src_raw = journal.planned_sources.get(_norm_target(target), "")
+                        if src_raw and _is_partial_or_matching_source(target, Path(src_raw)):
+                            should_unlink = True
+                        else:
+                            msg = f"external_file_preserved:{target}"
+                            if msg not in journal.rollback_conflicts:
+                                journal.rollback_conflicts.append(msg)
+                            logger.warning(
+                                "rollback skipped unexpected non-written target=%s",
+                                target,
+                            )
+                    if not should_unlink:
+                        if not target.exists():
+                            rec.rolled_back = True
+                        continue
                     if target.is_file():
-                        target.unlink()
-                except OSError as exc:
-                    failures.append(f"{target} unlink: {exc}")
-                    logger.warning(
-                        "rollback unlink failed target=%s: %s", target, exc
-                    )
+                        if rec.post_hash:
+                            try:
+                                cur_hash = _file_sha256(target)
+                                if cur_hash != rec.post_hash:
+                                    msg = f"external_modification_preserved:{target}"
+                                    if msg not in journal.rollback_conflicts:
+                                        journal.rollback_conflicts.append(msg)
+                                    logger.warning(
+                                        "rollback unlink skipped externally modified target=%s",
+                                        target,
+                                    )
+                                    continue
+                            except OSError:
+                                pass
+                        try:
+                            target.unlink()
+                            rec.rolled_back = True
+                        except OSError as exc:
+                            failures.append(f"{target} unlink: {exc}")
+                            logger.warning("rollback unlink failed target=%s: %s", target, exc)
+                    else:
+                        rec.rolled_back = True
+
+            # Only remove directories created by this txn and currently empty.
+            for dir_raw in reversed(journal.created_dirs):
+                d = Path(dir_raw)
+                try:
+                    if d.is_dir() and not any(d.iterdir()):
+                        d.rmdir()
+                except OSError:
+                    pass
+        else:
+            # Legacy fallback (no journal attached): still never rmtree any dir.
+            for target_key, backup in prep.by_target.items():
+                target = Path(target_key)
+                if backup is not None:
+                    try:
+                        self.restore_one(backup, target)
+                    except (OSError, BackupIntegrityError) as exc:
+                        failures.append(f"{target}: {exc}")
+                        logger.warning(
+                            "rollback restore failed target=%s: %s", target, exc
+                        )
+                else:
+                    try:
+                        if target.is_file():
+                            target.unlink()
+                    except OSError as exc:
+                        failures.append(f"{target} unlink: {exc}")
+                        logger.warning(
+                            "rollback unlink failed target=%s: %s", target, exc
+                        )
 
         cur = resolve_from_transaction(self.load_transaction())
         persist_lifecycle_transaction(
@@ -807,6 +1236,7 @@ class BackupManager:
                 for t, b in prep.by_target.items()
                 if b is not None
             ],
+            journal=journal.to_dict() if journal is not None else None,
         )
         if failures:
             # Keep backups + failed txn for diagnosis
@@ -814,8 +1244,21 @@ class BackupManager:
                 "deploy rollback incomplete: " + "; ".join(failures),
                 failures=failures,
             )
-        # Clean success: originals restored — drop leftover copies + txn
-        self.cleanup_backups()
+        if journal is not None:
+            if getattr(journal, "ownership_snapshots", None):
+                try:
+                    from services.deploy_ownership import restore_ownership_snapshots
+
+                    restore_ownership_snapshots(journal.ownership_snapshots)
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(f"ownership_rollback: {exc}")
+                    logger.warning("rollback ownership restore failed: %s", exc)
+            self.cleanup_txn_backups(journal.txn_id)
+        # Preserve prior manifest's original backups on failed re-deploy.
+        if journal is not None and journal.is_redeploy and self.referenced_backup_paths():
+            self.prune_unreferenced_backups(set())
+        else:
+            self.cleanup_backups()
 
     def restore_one(self, backup: ManifestBackupInfo, target: Path) -> None:
         """
@@ -892,10 +1335,20 @@ class BackupManager:
     def listed_backup_files(self) -> list[Path]:
         """Overwrite-backup files for this Mod (new store + leftover ``.info``)."""
         out: list[Path] = []
+        seen: set[str] = set()
         for root in self._scan_backup_roots():
             if not root.is_dir():
                 continue
-            out.extend(sorted(p for p in root.iterdir() if p.is_file()))
+            for p in sorted(root.iterdir()):
+                if not p.is_file():
+                    continue
+                try:
+                    key = str(p.resolve())
+                except OSError:
+                    key = str(p)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(p)
         return out
 
     def _scan_backup_roots(self) -> list[Path]:
@@ -938,6 +1391,7 @@ class BackupManager:
         backups: list[Mapping[str, Any]],
         mod_id: str = "",
         phase: str = "",
+        journal: Mapping[str, Any] | None = None,
     ) -> Path:
         """Low-level wire sink. Prefer :func:`persist_lifecycle_transaction`."""
         from services.deploy_op_profile import timed_op
@@ -955,12 +1409,86 @@ class BackupManager:
         phase_s = str(phase or "").strip()
         if phase_s:
             payload["phase"] = phase_s
+        if journal is not None:
+            payload["journal"] = dict(journal)
         with timed_op("manifest_write", path=str(path), count=1):
-            path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                with tmp_path.open("w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, path)
+            except Exception:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                raise
         return path
+
+    def snapshot_prior_manifest(self) -> str:
+        """Backup existing ``deploy_manifest.json`` before re-deploy overwrites it."""
+        from services.deploy_rules.manifest import manifest_path_for
+
+        live = manifest_path_for(self.managed)
+        if not live.is_file():
+            return ""
+        bak = live.with_name(".deploy_manifest.prev.json")
+        shutil.copy2(live, bak)
+        return str(bak)
+
+    def restore_prior_manifest(self, backup_raw: str = "") -> bool:
+        """Restore previous ``deploy_manifest.json`` if backed up during re-deploy."""
+        from services.deploy_rules.manifest import manifest_path_for
+
+        live = manifest_path_for(self.managed)
+        bak = Path(backup_raw) if str(backup_raw or "").strip() else live.with_name(".deploy_manifest.prev.json")
+        if not bak.is_file():
+            return False
+        os.replace(bak, live)
+        return True
+
+    def discard_prior_manifest(self, backup_raw: str = "") -> None:
+        from services.deploy_rules.manifest import manifest_path_for
+
+        live = manifest_path_for(self.managed)
+        bak = Path(backup_raw) if str(backup_raw or "").strip() else live.with_name(".deploy_manifest.prev.json")
+        try:
+            if bak.is_file():
+                bak.unlink()
+        except OSError:
+            pass
+
+    def verify_manifest_matches_disk(
+        self,
+        manifest: DeployManifest | None,
+        journal: FileChangeJournal | None = None,
+    ) -> bool:
+        """Return True iff every file in *manifest* exists on disk and matches stored hash."""
+        if manifest is None or not manifest.files:
+            return False
+        for entry in manifest.files:
+            raw_target = str(entry.target or "").strip()
+            if not raw_target:
+                return False
+            tpath = Path(raw_target)
+            if not tpath.is_file():
+                return False
+            expected = str(getattr(entry, "source_hash", "") or getattr(entry, "hash", "") or "").strip()
+            if not expected and journal is not None:
+                rec = journal.records.get(_norm_target(tpath))
+                if rec is not None:
+                    expected = str(rec.post_hash or "").strip()
+            if expected:
+                try:
+                    if _file_sha256(tpath) != expected:
+                        return False
+                except OSError:
+                    return False
+        return True
 
     def clear_transaction(self) -> None:
         for info_name in (INFO_DIR_NAME, LEGACY_INFO_DIR_NAME):
@@ -1014,6 +1542,12 @@ class BackupManager:
             managed=self.managed,
         )
         # Successful deploy keeps referenced backups for undeploy; drop txn + orphans.
+        journal = getattr(prep, "journal", None)
+        if journal is not None:
+            self.cleanup_txn_backups(journal.txn_id)
+            self.discard_prior_manifest(getattr(journal, "prior_manifest_backup", ""))
+        else:
+            self.discard_prior_manifest()
         self.clear_transaction()
         self.prune_unreferenced_backups(keep_paths)
 
@@ -1080,6 +1614,163 @@ class BackupManager:
                 continue
             self.resolve_backup_file(entry.backup)
 
+    def _recover_interrupted_undeploy(
+        self,
+        txn: dict[str, Any],
+        journal_raw: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Recover an interrupted undeploy transaction deterministically."""
+        from services.deploy_rules.manifest import delete_manifest
+        from services.deployment_lifecycle import (
+            TXN_APPLYING,
+            TXN_DB_COMMITTED,
+            TXN_MANIFEST_WRITTEN,
+            TXN_PREPARED,
+            TXN_RECOVERY_REQUIRED,
+        )
+
+        status = str(txn.get("status") or "").strip().lower()
+        mod_id = str(txn.get("mod_id") or "")
+        internal_id = str(journal_raw.get("internal_id") or "")
+        targets = [str(t) for t in (txn.get("targets") or [])]
+        restore_predecessors = [
+            (str(item[0]), str(item[1]), str(item[2] or ""))
+            for item in (journal_raw.get("restore_predecessors") or [])
+            if isinstance(item, (list, tuple)) and len(item) >= 3
+        ]
+        restore_originals = [
+            (str(item[0]), str(item[1]), str(item[2] or ""))
+            for item in (journal_raw.get("restore_originals") or [])
+            if isinstance(item, (list, tuple)) and len(item) >= 3
+        ]
+        unlink_targets = [str(t) for t in (journal_raw.get("unlink_targets") or [])]
+        next_ledger_data = journal_raw.get("next_ledger_data")
+        expected_b_hashes = dict(journal_raw.get("expected_b_hashes") or {})
+
+        def _escalate(reason: str) -> dict[str, Any]:
+            persist_lifecycle_transaction(
+                self,
+                DeploymentLifecycleState.RECOVERY_REQUIRED,
+                targets=targets,
+                backups=[],
+                mod_id=mod_id,
+                journal=journal_raw,
+            )
+            return {
+                "action": "recovery_required",
+                "status": TXN_RECOVERY_REQUIRED,
+                "message": reason,
+                "mod_id": mod_id,
+                "internal_id": internal_id,
+                "transaction": self.load_transaction(),
+            }
+
+        if status == TXN_RECOVERY_REQUIRED:
+            return {
+                "action": "recovery_required",
+                "status": TXN_RECOVERY_REQUIRED,
+                "message": "undeploy transaction requires manual recovery",
+                "mod_id": mod_id,
+                "internal_id": internal_id,
+                "transaction": txn,
+            }
+
+        if status == TXN_PREPARED:
+            for dst_str, exp_hash in expected_b_hashes.items():
+                dst = Path(dst_str)
+                if exp_hash:
+                    if not dst.is_file() or _file_sha256(dst) != exp_hash:
+                        return _escalate(f"pre-undeploy target mismatch: {dst_str}")
+            self.clear_transaction()
+            return {
+                "action": "undeploy_rolled_back",
+                "status": status,
+                "mod_id": mod_id,
+                "internal_id": internal_id,
+            }
+
+        if status == TXN_APPLYING:
+            for src_str, _dst_str, exp_hash in restore_originals + restore_predecessors:
+                src = Path(src_str)
+                if not src.is_file() or (exp_hash and _file_sha256(src) != exp_hash):
+                    return _escalate(f"undeploy recovery backup missing or corrupted: {src_str}")
+
+            for dst_str in unlink_targets:
+                dst = Path(dst_str)
+                try:
+                    if dst.is_file() or (dst.exists() and not dst.is_dir()):
+                        dst.unlink()
+                except OSError as exc:
+                    return _escalate(f"undeploy unlink failed during recovery: {dst_str}: {exc}")
+
+            for src_str, dst_str, exp_hash in restore_originals + restore_predecessors:
+                dst = Path(dst_str)
+                try:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.is_file() or (dst.exists() and not dst.is_dir()):
+                        dst.unlink()
+                    shutil.copy2(src_str, dst)
+                    if exp_hash and _file_sha256(dst) != exp_hash:
+                        return _escalate(f"undeploy restored hash mismatch: {dst_str}")
+                except OSError as exc:
+                    return _escalate(f"undeploy restore failed during recovery: {dst_str}: {exc}")
+
+            if isinstance(next_ledger_data, dict):
+                from services.deploy_ownership import restore_ledger_snapshot
+
+                restore_ledger_snapshot(next_ledger_data)
+
+            persist_lifecycle_transaction(
+                self,
+                DeploymentLifecycleState.MANIFEST_WRITTEN,
+                current=DeploymentLifecycleState.APPLYING,
+                targets=targets,
+                backups=[],
+                mod_id=mod_id,
+                journal=journal_raw,
+            )
+            delete_manifest(self.managed)
+            return {
+                "action": "undeploy_forward_reconcile_required",
+                "status": TXN_MANIFEST_WRITTEN,
+                "mod_id": mod_id,
+                "internal_id": internal_id,
+            }
+
+        if status == TXN_MANIFEST_WRITTEN:
+            for dst_str in unlink_targets:
+                dst = Path(dst_str)
+                if dst.exists() and not dst.is_dir():
+                    return _escalate(f"undeployed target still present on disk: {dst_str}")
+            for _src_str, dst_str, exp_hash in restore_originals + restore_predecessors:
+                dst = Path(dst_str)
+                if not dst.is_file() or (exp_hash and _file_sha256(dst) != exp_hash):
+                    return _escalate(f"restored target missing or hash mismatch: {dst_str}")
+            if isinstance(next_ledger_data, dict):
+                from services.deploy_ownership import restore_ledger_snapshot
+
+                restore_ledger_snapshot(next_ledger_data)
+            delete_manifest(self.managed)
+            return {
+                "action": "undeploy_forward_reconcile_required",
+                "status": status,
+                "mod_id": mod_id,
+                "internal_id": internal_id,
+            }
+
+        if status == TXN_DB_COMMITTED:
+            self.cleanup_backups()
+            self.clear_transaction()
+            return {
+                "action": "undeploy_finalized_committed",
+                "status": status,
+                "ensure_db_not_deployed": True,
+                "mod_id": mod_id,
+                "internal_id": internal_id,
+            }
+
+        return _escalate(f"unrecognized undeploy transaction status: {status!r}")
+
     def recover_interrupted_transaction(
         self,
         *,
@@ -1098,6 +1789,10 @@ class BackupManager:
         if not txn:
             return {"action": "none"}
 
+        journal_raw = txn.get("journal")
+        if isinstance(journal_raw, Mapping) and journal_raw.get("op") == "undeploy":
+            return self._recover_interrupted_undeploy(txn, journal_raw)
+
         status = str(txn.get("status") or "").strip()
         try:
             state = resolve_from_transaction(txn, active_transaction=False)
@@ -1110,8 +1805,70 @@ class BackupManager:
             }
 
         if state is DeploymentLifecycleState.COMPLETED:
+            journal = FileChangeJournal.from_dict(txn.get("journal"))
+            if journal is not None:
+                self.cleanup_txn_backups(journal.txn_id)
+                self.discard_prior_manifest(journal.prior_manifest_backup)
+            else:
+                self.discard_prior_manifest()
             self.clear_transaction()
-            return {"action": "cleared_stale_deployed_marker", "status": status}
+            return {
+                "action": "cleared_stale_deployed_marker",
+                "status": status,
+                "ensure_db_deployed": True,
+                "mod_id": str(txn.get("mod_id") or ""),
+            }
+
+        if state is DeploymentLifecycleState.DB_COMMITTED:
+            journal = FileChangeJournal.from_dict(txn.get("journal"))
+            if journal is not None:
+                self.cleanup_txn_backups(journal.txn_id)
+                self.discard_prior_manifest(journal.prior_manifest_backup)
+            else:
+                self.discard_prior_manifest()
+            self.clear_transaction()
+            return {
+                "action": "finalized_committed",
+                "status": status,
+                "ensure_db_deployed": True,
+                "mod_id": str(txn.get("mod_id") or ""),
+            }
+
+        if state is DeploymentLifecycleState.MANIFEST_WRITTEN:
+            journal = FileChangeJournal.from_dict(txn.get("journal"))
+            man = load_manifest(self.managed)
+            if self.verify_manifest_matches_disk(man, journal=journal):
+                return {
+                    "action": "forward_reconcile_required",
+                    "status": status,
+                    "mod_id": str(txn.get("mod_id") or ""),
+                    "deploy_path": str(getattr(man, "target", "") or ""),
+                    "deploy_time": str(getattr(man, "deploy_time", "") or ""),
+                }
+            # Manifest and disk disagree: do not destroy either; escalate to RECOVERY_REQUIRED.
+            persist_lifecycle_transaction(
+                self,
+                DeploymentLifecycleState.RECOVERY_REQUIRED,
+                current=state,
+                targets=[str(t) for t in (txn.get("targets") or [])],
+                backups=list(txn.get("backups") or []),
+                mod_id=str(txn.get("mod_id") or ""),
+                journal=txn.get("journal") if isinstance(txn.get("journal"), Mapping) else None,
+            )
+            return {
+                "action": "recovery_required",
+                "status": TXN_RECOVERY_REQUIRED,
+                "message": "manifest and disk files disagree — awaiting user recovery",
+                "transaction": self.load_transaction(),
+            }
+
+        if state is DeploymentLifecycleState.RECOVERY_REQUIRED:
+            return {
+                "action": "recovery_required",
+                "status": status,
+                "message": "deploy_transaction.json marked recovery_required — awaiting user",
+                "transaction": txn,
+            }
 
         if state is DeploymentLifecycleState.FAILED:
             return {
@@ -1145,7 +1902,10 @@ class BackupManager:
             }
 
         # Rebuild prep from transaction and roll back
-        prep = OverwritePrep(managed=self.managed)
+        prep = OverwritePrep(
+            managed=self.managed,
+            journal=FileChangeJournal.from_dict(txn.get("journal")),
+        )
         for target_key in txn.get("targets") or []:
             prep.by_target[str(target_key)] = None
         for item in txn.get("backups") or []:
@@ -1175,11 +1935,39 @@ class BackupManager:
                 extra=f"from_status={status} lifecycle={state.value}",
             )
             unregister_active_deploy_transaction(self.managed)
+            journal = prep.journal
+            if journal is not None and journal.rollback_conflicts:
+                persist_lifecycle_transaction(
+                    self,
+                    DeploymentLifecycleState.RECOVERY_REQUIRED,
+                    current=DeploymentLifecycleState.FAILED,
+                    targets=list(prep.by_target.keys()),
+                    backups=list(txn.get("backups") or []),
+                    mod_id=str(txn.get("mod_id") or ""),
+                    journal=journal.to_dict(),
+                )
+                return {
+                    "action": "recovery_required",
+                    "status": TXN_RECOVERY_REQUIRED,
+                    "message": "rollback encountered externally modified files — awaiting user",
+                    "conflicts": list(journal.rollback_conflicts),
+                    "transaction": self.load_transaction(),
+                }
+            redeploy_restored = False
+            if journal is not None and journal.is_redeploy and journal.prior_deploy_status == "deployed":
+                self.restore_prior_manifest(journal.prior_manifest_backup)
+                if load_manifest(self.managed) is not None:
+                    redeploy_restored = True
+                    self.clear_transaction()
             return {
                 "action": "rolled_back",
                 "status": status,
                 "lifecycle": DeploymentLifecycleState.ROLLED_BACK.value,
                 "message": compose_recover_deploy_error(""),
+                "redeploy_restored": redeploy_restored,
+                "prior_deploy_status": journal.prior_deploy_status if journal is not None else "",
+                "prior_deploy_path": journal.prior_deploy_path if journal is not None else "",
+                "prior_deploy_time": journal.prior_deploy_time if journal is not None else "",
             }
         except BackupRestoreError as exc:
             return {

@@ -1,5 +1,5 @@
 #define MyAppName "SMM 候选版 (WebView2)"
-#define MyAppVersion "0.3.1"
+#define MyAppVersion "0.3.2"
 #define MyAppPublisher "Steam Mod Manager"
 #define MyAppExeName "SmmDesktop.exe"
 

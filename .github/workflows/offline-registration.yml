@@ -1,0 +1,37 @@
+name: Offline registration contract
+
+on:
+  pull_request:
+    paths: &registration_paths
+      - '.github/workflows/offline-registration.yml'
+      - 'frontend/**'
+      - 'services/importers/**'
+      - 'services/offline/**'
+      - 'services/*identity*.py'
+      - 'services/metadata_owner_guard.py'
+      - 'desktop/**'
+      - 'ui/import_thread.py'
+      - 'core/db_manager.py'
+      - 'tests/test_offline_registration_contract.py'
+      - 'tests/helpers/offline_registration_case.py'
+      - 'tests/conftest.py'
+      - 'tools/run_tests.ps1'
+      - 'requirements.txt'
+  push:
+    paths: *registration_paths
+
+permissions:
+  contents: read
+
+jobs:
+  offline-registration:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install -r requirements.txt pytest pytest-timeout
+      - run: ./tools/run_tests.ps1 tests/test_offline_registration_contract.py

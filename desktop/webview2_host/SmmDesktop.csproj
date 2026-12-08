@@ -10,10 +10,10 @@
     <AssemblyName>SmmDesktop</AssemblyName>
     <RootNamespace>SmmDesktop</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.3.1</Version>
+    <Version>0.3.2</Version>
     <AssemblyTitle>SMM 候选版</AssemblyTitle>
     <Product>SMM Desktop WebView2 Candidate</Product>
-    <InformationalVersion>0.3.1-wv2-p0</InformationalVersion>
+    <InformationalVersion>0.3.2-cloud-rc</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2849.39" />

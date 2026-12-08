@@ -7,8 +7,9 @@ import uuid
 from pathlib import Path
 
 from core.sanitize import sanitize_folder_name
+from services.offline.manual_import import SUPPORTED_OFFLINE_SUFFIXES
 
-OFFLINE_HTML_SUFFIXES = {".html", ".htm", ".mhtml", ".mht"}
+OFFLINE_HTML_SUFFIXES = SUPPORTED_OFFLINE_SUFFIXES
 
 
 def is_offline_html_path(path: str | Path) -> bool:

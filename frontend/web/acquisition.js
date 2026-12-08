@@ -11,7 +11,8 @@ function showSpace(space) {
   $('acquisition-space').hidden=space!=='acquire';
   $('deployment-space').hidden=space!=='deployment';
   $('custom-space').hidden=space!=='custom';
-  const spaceTitle={acquire:'获取与同步',deployment:'部署工作台',library:'资产库',custom:'自定义功能'};
+  $('cloud-space').hidden=space!=='cloud';
+  const spaceTitle={acquire:'获取与同步',deployment:'部署工作台',library:'资产库',custom:'自定义功能',cloud:'云端备份'};
   document.querySelector('h1').textContent=spaceTitle[space]||'资产库';
   document.querySelector('.breadcrumb').innerHTML='工作台 <span>/</span> '+(spaceTitle[space]||'资产库');
   document.querySelector('.eyebrow').textContent=({acquire:'MOD SOURCES',deployment:'DEPLOYMENT WORKBENCH',library:'YOUR MOD LIBRARY',custom:'CUSTOM TOOLS'})[space]||'YOUR MOD LIBRARY';
@@ -21,14 +22,16 @@ function showSpace(space) {
   $('deployment-nav').classList.toggle('active',space==='deployment');
   $('acquisition-nav').classList.toggle('active',space==='acquire');
   $('custom-nav').classList.toggle('active',space==='custom');
+  $('cloud-nav').classList.toggle('active',space==='cloud');
   if(space==='acquire')refreshAcquisition();
   else if(space==='deployment')refreshDeployment();
   else if(space==='custom'){$('summary').textContent='提供一些特殊的功能和指令，用于 Mod 管理的扩展操作。';if(typeof refreshArchive==='function')refreshArchive(true);}
+  else if(space==='cloud')$('summary').textContent='';
   else $('summary').textContent=`${S.assets.length} 个 Mod · ${S.assets.filter(a=>a.deployed).length} 已部署`;
 }
 $('acquisition-nav').onclick=()=>showSpace('acquire');
-$('library-nav').onclick=()=>{showSpace('library');$('search').focus();};
-$('refresh').onclick=()=>load().then(()=>{if(S.space==='deployment')refreshDeployment();else if(S.space==='acquire')refreshAcquisition();else if(S.space==='custom'&&typeof refreshArchive==='function')refreshArchive(false);});
+$('library-nav').onclick=()=>{const fromCloud=S.space==='cloud';showSpace('library');$('search').focus();if(fromCloud) refreshCloudLibrary();};
+$('refresh').onclick=()=>{if(S.space==='cloud'){openCloud();return;}load().then(()=>{if(S.space==='deployment')refreshDeployment();else if(S.space==='acquire')refreshAcquisition();else if(S.space==='custom'&&typeof refreshArchive==='function')refreshArchive(false);});};
 async function refreshAcquisition() {
   const context={game:$('game').value,epoch:S.epoch};
   try {
