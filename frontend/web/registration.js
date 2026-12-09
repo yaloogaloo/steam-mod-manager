@@ -606,6 +606,30 @@ async function registrationAssetAction(action) {
   return registrationOperation(action, { token: asset.token, internal_id: asset.internal_id });
 }
 
+const cloudDropGrid = $('grid');
+cloudDropGrid.addEventListener('dragover', event => {
+  if (!S.readOnly && window.chrome?.webview && event.target.closest('.card') &&
+      Array.from(event.dataTransfer.types).includes('Files')) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  }
+});
+cloudDropGrid.addEventListener('drop', event => {
+  const target = event.target.closest('.card');
+  if (S.readOnly || !window.chrome?.webview || !target || !event.dataTransfer.files.length) return;
+  event.preventDefault();
+  const [file] = event.dataTransfer.files;
+  const asset = S.assets.find(row => row.token === target.dataset.token);
+  if (!asset || event.dataTransfer.files.length !== 1 || !/\.zip$/i.test(file.name)) {
+    $('game-caption').textContent = '请选择一个 ZIP 文件来替换当前 Mod 的云端资产';
+    return;
+  }
+  if (registrationBusy || !window.confirm(`替换当前 Mod 的云端资产？\n${asset.name} ← ${file.name}`)) return;
+  registrationContext = { game: $('game').value, snapshot: S.snapshot, epoch: S.epoch };
+  window.__smmZipDrop = file;
+  void registrationOperation('cloud-replace-zip', { token: asset.token, internal_id: asset.internal_id, dropFile: true });
+});
+
 $('import-form').addEventListener('input', () => {
   if (($('registration-dialog').dataset.stage || '') === 'confirm') {
     registrationDraft = null;

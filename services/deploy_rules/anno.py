@@ -63,6 +63,11 @@ def resolve_anno_mods_root(config: GameDeployConfig) -> Path | None:
 
 def resolve_anno_stamps_dir() -> Path:
     """``~/Documents/Anno 1800/stamps`` — never hard-code a username."""
+    from services.mutation_context import test_isolate_root
+
+    isolated = test_isolate_root()
+    if isolated is not None:
+        return isolated / 'games' / ANNO_DOCS_DIR_NAME / STAMPS_DIR_NAME
     docs_path = Path.home() / "Documents"
     anno_docs_dir = docs_path / ANNO_DOCS_DIR_NAME
     return anno_docs_dir / STAMPS_DIR_NAME
@@ -312,7 +317,7 @@ class Anno1800Strategy(DeployStrategy):
     def _archive_paths(self, ctx: DeployContext) -> list[Path]:
         from services.deploy import collect_deploy_archives
 
-        return collect_deploy_archives(ctx.mod_pk, ctx.library_folder())
+        return collect_deploy_archives(ctx.mod_pk, ctx.library_folder(), db=ctx.db)
 
     def _try_stamps_plan(
         self, ctx: DeployContext, archives: list[Path]

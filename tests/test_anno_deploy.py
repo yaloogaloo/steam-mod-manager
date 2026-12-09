@@ -175,6 +175,18 @@ def test_anno_deploy_extracts_zip_preserves_inner_folder(
         Path(f.target).resolve() == (mods_root / inner / "modinfo.json").resolve()
         for f in manifest.files
     )
+    from hashlib import sha256
+
+    target = mods_root / inner / "modinfo.json"
+    assert manifest.files[0].target_hash == sha256(b"{}").hexdigest()
+    assert manifest.files[0].source_hash != manifest.files[0].target_hash
+    deployer = ModDeployer(library_root=library, db=db)
+    target.write_bytes(b"external edit")
+    assert deployer.undeploy_mod(frozen_from_pk(db, pk))["success"] is False
+    assert target.read_bytes() == b"external edit"
+    target.write_bytes(b"{}")
+    assert deployer.undeploy_mod(frozen_from_pk(db, pk))["success"] is True
+    assert not target.exists()
 
 
 def test_anno_stamps_zip_merges_into_documents(
@@ -223,7 +235,10 @@ def test_anno_stamps_zip_merges_into_documents(
     assert result["success"] is True, result
 
     stamps = resolve_anno_stamps_dir()
-    assert stamps == fake_home / "Documents" / "Anno 1800" / "stamps"
+    from services.mutation_context import test_isolate_root
+
+    assert stamps == test_isolate_root() / "games" / "Anno 1800" / "stamps"
+    assert not (fake_home / "Documents").exists()
     assert (stamps / "my_layout" / "stamp.json").is_file()
     assert (stamps / "my_layout" / "preview.png").is_file()
     assert not (install / "mods" / "stamps").exists()

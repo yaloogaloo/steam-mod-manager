@@ -1181,6 +1181,17 @@ class ModDeployer:
     def _database(self) -> DatabaseManager:
         return self._db if self._db is not None else get_db()
 
+    def _published_asset(self, identity):
+        from services.cloud_backup.current_index import has_current
+
+        db = self._database()
+        if not has_current(db, identity):
+            return None
+        provider = getattr(db, 'cloud_assets', None)
+        if provider is None:
+            raise RuntimeError('当前运行环境无法访问该 Mod 的云端资产。')
+        return provider
+
     def _resolve_context(
         self,
         internal_id: int | str,
@@ -1188,6 +1199,7 @@ class ModDeployer:
         require_target_exists: bool = False,
         prepare_archives: bool = True,
         for_undeploy: bool = False,
+        inspect_only: bool = False,
     ) -> tuple[DeployContext | None, dict[str, Any] | None, Path | None]:
         from services.deploy_path_lifecycle import (
             GAME_CONFIG_PATH_MISSING,
@@ -1229,7 +1241,11 @@ class ModDeployer:
             hint or "",
             self.library_root,
         )
-        source = resolve_deploy_managed_path(
+        provider = self._published_asset(frozen)
+        ownership_root = provider.deployment_manifest_dir(frozen, hint, ensure=not inspect_only) if provider else None
+        source = (
+            ownership_root if for_undeploy or inspect_only else provider.deployment_source(frozen)
+        ) if provider else resolve_deploy_managed_path(
             frozen,
             db=db,
             library_root=self.library_root,
@@ -1605,6 +1621,7 @@ class ModDeployer:
                 custom_deploy_path=custom_deploy_path,
                 workspace_id=workspace_id,
                 extract_overlay_roots=extract_overlays,
+                ownership_root=ownership_root,
             ),
             None,
             cleanup,
@@ -2220,13 +2237,13 @@ class ModDeployer:
             hint or "",
             self.library_root,
         )
-        source_for_gate = resolve_deploy_managed_path(
-            frozen,
-            db=db,
-            library_root=self.library_root,
-            file_manager=self.files,
-            explicit=hint or None,
-        )
+        try:
+            provider = self._published_asset(frozen)
+            source_for_gate = provider.deployment_source(frozen) if provider else resolve_deploy_managed_path(
+                frozen, db=db, library_root=self.library_root, file_manager=self.files, explicit=hint or None,
+            )
+        except (RuntimeError, OSError) as exc:
+            return {'success': False, 'error': str(exc), 'error_code': 'cloud_asset_unavailable', **ids}
         logger.info(
             "%s source resolve output=%s",
             log_prefix,
@@ -2256,6 +2273,7 @@ class ModDeployer:
             return out
         if (
             source_for_gate is not None
+            and provider is None
             and is_mod_folder_absent(pk, source_for_gate)
             and not workshop_miss_ok
         ):
@@ -2291,6 +2309,7 @@ class ModDeployer:
                     pk,
                     managed_path=source_for_gate,
                     db=db,
+                    auto_reconcile=provider is None,
                 )
         except DeploySourceError as exc:
             if exc.code == "no_deployable_source":
@@ -2834,7 +2853,7 @@ class ModDeployer:
                 out["relationship_warnings"] = relationship_warnings
             return out
 
-        manifest_root = ctx.library_folder()
+        manifest_root = ctx.manifest_folder()
         backup_mgr = BackupManager(
             manifest_root, internal_id=frozen, mod_pk=pk
         )
@@ -3377,6 +3396,16 @@ class ModDeployer:
                 from services.mod_source_integrity import enrich_manifest_source_hashes
 
                 enrich_manifest_source_hashes(result.manifest)
+                if journal_arg is not None:
+                    from services.deploy_apply import OP_EXTRACT_MEMBER
+
+                    extracted_hashes = {
+                        Path(record.target): record.post_hash
+                        for record in journal_arg.records.values()
+                        if record.op == OP_EXTRACT_MEMBER and record.post_hash
+                    }
+                    for entry in result.manifest.files:
+                        entry.target_hash = extracted_hashes.get(Path(entry.target), "")
             with deploy_stage("manifest", internal_id=frozen, mod_pk=pk):
                 try:
                     attach_canonical_targets(result.manifest, ctx)
@@ -3732,7 +3761,7 @@ class ModDeployer:
             }
 
         workshop_target = pack_lines[0].directory
-        old = load_manifest(library, expected_mod_id=pk)
+        old = load_manifest(ctx.manifest_folder(), expected_mod_id=pk)
         if old is not None and getattr(old, "files", None):
             try:
                 Warhammer3Strategy().undeploy(ctx, old)
@@ -3743,7 +3772,7 @@ class ModDeployer:
                     exc_info=True,
                 )
         try:
-            delete_manifest(library)
+            delete_manifest(ctx.manifest_folder())
         except Exception:  # noqa: BLE001
             logger.debug(
                 "%s delete old WH3 copy manifest failed", log_prefix, exc_info=True
@@ -3848,7 +3877,7 @@ class ModDeployer:
         from services.deploy_rules.warhammer3 import Warhammer3Strategy
 
         pk = _sql_pk(ctx)
-        manifest_root = ctx.library_folder()
+        manifest_root = ctx.manifest_folder()
         manifest = load_manifest(manifest_root, expected_mod_id=pk)
         strategy = Warhammer3Strategy()
         result = strategy.undeploy(ctx, manifest)
@@ -4304,7 +4333,7 @@ class ModDeployer:
             if is_paradox_activation_app(ctx.app_id):
                 return self._undeploy_paradox_activation(ctx, log_prefix)
 
-        manifest_root = ctx.library_folder()
+        manifest_root = ctx.manifest_folder()
         manifest = load_manifest(manifest_root, expected_mod_id=pk)
 
         if str(ctx.custom_deploy_path or "").strip():
@@ -4480,7 +4509,7 @@ class ModDeployer:
                     for src, dst, h in undeploy_ownership_plan.restore_predecessors
                 ]
                 expected_b_hashes = {
-                    str(e.target): str(getattr(e, "source_hash", "") or "")
+                    str(e.target): e.target_hash or e.source_hash
                     for e in manifest.files
                     if str(getattr(e, "target", "") or "").strip()
                 }

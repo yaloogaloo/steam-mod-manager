@@ -1,6 +1,10 @@
 """Isolated Stage 2+3 vertical slice through the production business layer."""
 
 from contextlib import closing
+import ctypes
+from ctypes import wintypes
+import hashlib
+import json
 from io import BytesIO
 from pathlib import Path
 import os
@@ -238,6 +242,133 @@ def test_killed_worker_reuses_sealed_zip_and_rejects_old_epoch(worlds, tmp_path)
     assert done["state"] == "COMPLETED" and done["run_epoch"] != before["run_epoch"]
     events = service.store.events(batch_id)
     assert sum(event["new_state"] == "PACKAGING" for event in events) == 1
+
+
+@pytest.mark.skipif(os.environ.get("SMM_STAGE23_SCALE_1000") != "1", reason="Opt-in 1000-mod scale test")
+def test_1000_mod_game_scale_and_retry_cost(worlds, tmp_path):
+    from services.cloud_backup.archive_v2 import build_archive
+    from services.cloud_backup.assets import inventory
+
+    source, _ = worlds
+    payload = (b"SMM-STAGE23-SCALE-PAYLOAD-" * 160)[:4096]
+    total_source_bytes = 0
+    for i in range(1000):
+        make_mod(source, f"ScaleMod-{i:04d}", "steam", {f"data/mod_{i:04d}.bin": payload}, listed=False)
+        total_source_bytes += len(payload)
+
+    drive = ControlledDrive()
+    service = engine(source, drive, lease_seconds=60)
+    db_path = service.store.path
+    db_before = db_path.stat().st_size if db_path.exists() else 0
+
+    t_scan0 = time.perf_counter()
+    scanned = inventory(service.resources.db, service.library, app_id=480, for_archive=True)
+    scan_s = time.perf_counter() - t_scan0
+    assert len(scanned) == 1000
+
+    # Measure isolated SHA-256 baseline throughput
+    t_sha0 = time.perf_counter()
+    h = hashlib.sha256()
+    for _ in range(2500):
+        h.update(payload)
+    _ = h.hexdigest()
+    sha_s = max(time.perf_counter() - t_sha0, 1e-6)
+    sha_mb_s = (len(payload) * 2500 / (1024 * 1024)) / sha_s
+
+    batch_id = service.store.create("account", 480, "scale-1000")
+    fail_once = {"done": False, "count": 0}
+    total_archive_bytes = {"n": 0}
+    max_temp_bytes = {"n": 0}
+    upload_time = {"s": 0.0}
+
+    orig_upload = drive.upload
+
+    def timed_upload(path, metadata, file_id, url, persist, progress):
+        t_u0 = time.perf_counter()
+        try:
+            return orig_upload(path, metadata, file_id, url, persist, progress)
+        finally:
+            upload_time["s"] += time.perf_counter() - t_u0
+
+    drive.upload = timed_upload
+
+    def on_upload(kind, path):
+        if kind == "archive":
+            size = Path(path).stat().st_size
+            total_archive_bytes["n"] += size
+            cur_temp = sum(p.stat().st_size for p in service.work.rglob("*") if p.is_file())
+            if cur_temp > max_temp_bytes["n"]:
+                max_temp_bytes["n"] = cur_temp
+            fail_once["count"] += 1
+            if fail_once["count"] == 500 and not fail_once["done"]:
+                fail_once["done"] = True
+                raise TransferError("synthetic scale failure at 500", code="REMOTE_VERIFY_FAILED")
+
+    drive.on_upload = on_upload
+    t_run0 = time.perf_counter()
+    partial = service.run_next("account")
+    run_s = time.perf_counter() - t_run0
+    assert partial["state"] == "PARTIAL"
+    assert len(drive.archive_puts) == 999
+    failed = next(row for row in service._tasks(batch_id) if row["task_state"] == "FAILED")
+
+    drive.on_upload = lambda *_: None
+    service.store.resume("account", batch_id, retry_failed=True, task_ids=[failed["task_id"]])
+    t_retry0 = time.perf_counter()
+    done = service.run_next("account")
+    retry_s = time.perf_counter() - t_retry0
+    assert done["state"] == "COMPLETED"
+    assert len(drive.archive_puts) == 1000
+
+    manifest = service.manifest("account", done["game_key"], done["manifest_ref"])
+    assert len(manifest["tasks"]) == 1000
+    t_restore0 = time.perf_counter()
+    for row in manifest["tasks"][:50]:
+        service.restore_version("account", done["game_key"], row["mod_uuid"], row["version_ref"],
+                                tmp_path / f"restore_{row['task_id']}")
+    restore_s = time.perf_counter() - t_restore0
+
+    class _PMC(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    pmc = _PMC()
+    pmc.cb = ctypes.sizeof(_PMC)
+    ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    ctypes.windll.psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+    ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb)
+    db_after = db_path.stat().st_size
+
+    metrics = {
+        "mods": 1000,
+        "scan_seconds": round(scan_s, 3),
+        "scan_mods_per_sec": round(1000 / max(scan_s, 1e-6), 1),
+        "e2e_run_seconds": round(run_s, 3),
+        "e2e_mods_per_sec": round(1000 / max(run_s, 1e-6), 1),
+        "total_source_bytes": total_source_bytes,
+        "total_archive_bytes": total_archive_bytes["n"],
+        "compression_ratio": round(total_archive_bytes["n"] / max(total_source_bytes, 1), 3),
+        "sha256_mb_per_sec": round(sha_mb_s, 1),
+        "fakedrive_upload_seconds": round(upload_time["s"], 3),
+        "fakedrive_upload_mods_per_sec": round(1000 / max(upload_time["s"], 1e-6), 1),
+        "restore_50_mods_seconds": round(restore_s, 3),
+        "restore_mods_per_sec": round(50 / max(restore_s, 1e-6), 1),
+        "peak_working_set_mb": round(pmc.PeakWorkingSetSize / (1024 * 1024), 2),
+        "peak_temp_disk_bytes": max_temp_bytes["n"],
+        "db_before_bytes": db_before,
+        "db_after_bytes": db_after,
+        "db_growth_bytes": db_after - db_before,
+        "retry_1_failed_mod_seconds": round(retry_s, 3),
+        "retry_archive_puts_total": len(drive.archive_puts),
+    }
+    out = Path(__file__).resolve().parents[1] / "_tmp" / "agent_runs" / "stage23_takeover" / "scale_1000_metrics.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

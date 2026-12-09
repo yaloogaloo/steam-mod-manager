@@ -247,7 +247,9 @@ def authorize(vault, open_browser, cancelled=lambda: False, timeout=180, *,
         raise CloudCancelled('Google Drive 授权被取消或拒绝。')
     callback_received()
     try:
-        flow.fetch_token(code=result['code'], timeout=15)
+        from .session import drive_proxy_kwargs
+
+        flow.fetch_token(code=result['code'], timeout=15, **drive_proxy_kwargs())
         credentials = flow.credentials
         if not credentials.refresh_token or (credentials.granted_scopes and SCOPE not in credentials.granted_scopes):
             raise ValueError

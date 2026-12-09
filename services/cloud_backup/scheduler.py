@@ -152,9 +152,9 @@ class Run:
     def intent(self, key, updates=None):
         return self._invoke(self.store._intent, key, updates)
 
-    def complete_transfer(self, task_id, receipt_id, digest):
+    def complete_transfer(self, task_id, receipt_id, digest, archive_drive_id=""):
         return self._invoke(self.store._result, task_id, verified_version=receipt_id,
-                            content_sha256=digest, require_commit=True)
+                            content_sha256=digest, archive_drive_id=archive_drive_id, require_commit=True)
 
     def begin_manifest(self):
         self._invoke(self.store._begin_manifest)

@@ -1,9 +1,13 @@
 """Game backup execution through the Stage 1 slot and Drive transfer engine."""
 
+from contextlib import closing
 import errno
 import logging
 from pathlib import Path
+import shutil
+import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Lock
 import time
 
 from services.business_resources import checked_resource_path
@@ -14,7 +18,7 @@ from .assets import inventory, stable_key
 from .batch_store import BLOCK_CODES, TASK_ERROR_CODES, BatchError
 from .cloud_auth import CloudAuthRequired, CloudCancelled, CloudError
 from .google_drive import RetryUpload
-from .repository_v2 import GameRepository, TransferBlocked
+from .repository_v2 import GameRepository, TransferBlocked, safe_drive_label
 
 
 log = logging.getLogger(__name__)
@@ -34,7 +38,7 @@ def _block_code(error):
 
 
 class GameBackupEngine:
-    def __init__(self, scheduler, resources, drive_factory, vault):
+    def __init__(self, scheduler, resources, drive_factory, vault, *, shutdown_requested=None):
         self.scheduler = scheduler
         self.store = scheduler.store
         self.resources = resources
@@ -42,13 +46,39 @@ class GameBackupEngine:
         self.work = resources.path("_tmp/g23")
         self.drive_factory = drive_factory
         self.vault = vault
-        if assert_mutation_allowed(self.work, self.library, self.store.path).mode != "test":
-            raise PermissionError("游戏级备份仅可在隔离环境运行。")
+        self._shutdown_requested = shutdown_requested if callable(shutdown_requested) else (lambda: False)
+        self._drive_lock = Lock()
+        self._active_drive = None
+        assert_mutation_allowed(self.work, self.library, self.store.path)
         self.work.mkdir(parents=True, exist_ok=True)
         self.store.enable_pipeline()
 
+    def _set_active_drive(self, drive):
+        with self._drive_lock:
+            self._active_drive = drive
+
+    def _clear_active_drive(self, drive):
+        with self._drive_lock:
+            if self._active_drive is drive:
+                self._active_drive = None
+
+    def abort_active_network(self):
+        with self._drive_lock:
+            drive = self._active_drive
+        if drive is not None:
+            abort = getattr(drive, "abort", None)
+            if callable(abort):
+                abort()
+            else:
+                try:
+                    drive.session.close()
+                except Exception:
+                    pass
+
     def run_next(self, account):
         """Execute one queued game batch. Returns None while the slot is busy."""
+        if self._shutdown_requested():
+            return None
         run = self.scheduler.claim_next(account)
         if run is None:
             return None
@@ -59,6 +89,9 @@ class GameBackupEngine:
 
         def cancelled():
             nonlocal next_check, next_heartbeat, stopping
+            if self._shutdown_requested():
+                stopping = True
+                return True
             now = time.monotonic()
             if now >= next_check:
                 stopping = bool(run.stop_requested())
@@ -72,21 +105,42 @@ class GameBackupEngine:
             try:
                 drive = self.drive_factory(account, cancelled)
                 drive.cancelled = cancelled
+                self._set_active_drive(drive)
+                if self._shutdown_requested():
+                    raise CloudCancelled("应用正在关闭，已暂停云端任务。")
                 remote = GameRepository(drive, self.vault, account, run.intent, self.work)
                 self._execute(run, remote, cancelled)
             except CloudCancelled:
-                if run.active and run.checkpoint():
-                    self.store.request_stop(run.account, run.batch_id)
-                    run.checkpoint()
+                if run.active:
+                    if self._shutdown_requested():
+                        self.store.request_stop(
+                            run.account, run.batch_id, cancel=False, error_code="APP_SHUTDOWN"
+                        )
+                        run.checkpoint()
+                    elif run.checkpoint():
+                        self.store.request_stop(run.account, run.batch_id)
+                        run.checkpoint()
             except BatchError as exc:
-                if exc.code != "INVALID_STATE" or not run.active or not run.stop_requested():
+                if exc.code != "INVALID_STATE" or not run.active or not (run.stop_requested() or self._shutdown_requested()):
                     raise
+                if self._shutdown_requested():
+                    self.store.request_stop(
+                        run.account, run.batch_id, cancel=False, error_code="APP_SHUTDOWN"
+                    )
                 run.checkpoint()
             except (CloudError, TransferBlocked, ArchiveError, OSError) as exc:
                 if run.active:
-                    run.block(_block_code(exc) or "MANIFEST_FAILED", getattr(exc, "retry_after", None))
+                    if self._shutdown_requested():
+                        self.store.request_stop(
+                            run.account, run.batch_id, cancel=False, error_code="APP_SHUTDOWN"
+                        )
+                        run.checkpoint()
+                    else:
+                        run.block(_block_code(exc) or "MANIFEST_FAILED", getattr(exc, "retry_after", None))
             finally:
                 if drive is not None:
+                    self._clear_active_drive(drive)
+                    drive.cancelled = lambda: False
                     try:
                         drive.session.close()
                     except (AttributeError, OSError):
@@ -96,14 +150,49 @@ class GameBackupEngine:
             self._clean_cancelled(batch)
         return batch
 
+    def _lookup_game_name(self, app_id) -> str:
+        try:
+            with closing(sqlite3.connect(self.resources.db.db_path.as_uri() + "?mode=ro", uri=True)) as conn:
+                row = conn.execute("SELECT name FROM games WHERE app_id = ?", (app_id,)).fetchone()
+                return str(row[0] or "") if row else ""
+        except sqlite3.Error:
+            return ""
+
+    def _lookup_mod_name(self, mod_id) -> str:
+        try:
+            with closing(sqlite3.connect(self.resources.db.db_path.as_uri() + "?mode=ro", uri=True)) as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(title), ''), '') FROM mods WHERE mod_id = ?",
+                    (mod_id,),
+                ).fetchone()
+                return str(row[0] or "") if row else ""
+        except sqlite3.Error:
+            return ""
+
+    def _lookup_mod_names_by_uuid(self) -> dict[str, str]:
+        result: dict[str, str] = {}
+        try:
+            with closing(sqlite3.connect(self.resources.db.db_path.as_uri() + "?mode=ro", uri=True)) as conn:
+                rows = conn.execute(
+                    "SELECT internal_id, COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(title), ''), '') FROM mods"
+                ).fetchall()
+                for uid, name in rows:
+                    if uid and name:
+                        result[str(uid)] = str(name)
+                        result[str(uid).lower()] = str(name)
+        except sqlite3.Error:
+            pass
+        return result
+
     def _execute(self, run, remote, cancelled):
         batch = self.store.batch(run.batch_id)
+        game_name = self._lookup_game_name(batch["local_game_id"])
         while run.active:
             task = run.next_task()
             if task is None:
                 break
             try:
-                self._backup_mod(run, batch, task, remote, cancelled)
+                self._backup_mod(run, batch, task, remote, cancelled, game_name=game_name)
             except (CloudError, TransferBlocked, ArchiveError, OSError) as exc:
                 if isinstance(exc, CloudCancelled) or _block_code(exc):
                     raise
@@ -115,11 +204,12 @@ class GameBackupEngine:
         if not run.active:
             return
         run.begin_manifest()
+        remote.upsert_game_metadata(batch["game_key"], game_name=game_name, app_id=batch["local_game_id"])
         # Remote damage discovered during commit invalidates only that task.
         # Rebuild the next manifest from the durable rows before retrying.
         while True:
             try:
-                ref = remote.publish_manifest(batch, self._tasks(run.batch_id))
+                ref = remote.publish_manifest(batch, self._tasks(run.batch_id), game_name=game_name)
                 break
             except CloudError as exc:
                 task_id = getattr(exc, "task_id", None)
@@ -139,10 +229,11 @@ class GameBackupEngine:
     def _local_archive_id(batch, task):
         return stable_key("v2-stage", batch["account_key"], batch["batch_id"], task["task_id"])[:32]
 
-    def _backup_mod(self, run, batch, task, remote, cancelled):
+    def _backup_mod(self, run, batch, task, remote, cancelled, *, game_name=""):
         task_id = task["task_id"]
         archive_id = self._local_archive_id(batch, task)
         identity = {"game_key": task["game_key"], "source_revision": task["source_revision"]}
+        mod_name = self._lookup_mod_name(task["mod_id"])
 
         def phase(value):
             if cancelled():
@@ -189,9 +280,27 @@ class GameBackupEngine:
             run.progress(task_id, pending)
             phase("REMOTE_VERIFYING")
 
-        committed = remote.publish_mod(task, sealed, on_remote_verify=remote_verifying,
-                                       on_commit=lambda: phase("COMMITTING"), progress=progress)
-        if run.complete_transfer(task_id, committed["receipt_id"], sealed.archive_sha256) == "COMPLETED":
+        try:
+            committed = remote.publish_mod(
+                task, sealed, on_remote_verify=remote_verifying,
+                on_commit=lambda: phase("COMMITTING"), progress=progress,
+                game_name=game_name, mod_name=mod_name,
+            )
+        except CloudCancelled:
+            if pending > 0:
+                try:
+                    run.progress(task_id, pending)
+                except BatchError:
+                    pass
+            raise
+        remote.upsert_mod_metadata(
+            task["game_key"], task["mod_uuid"],
+            mod_name=mod_name, game_name=game_name, app_id=batch["local_game_id"],
+        )
+        if run.complete_transfer(
+            task_id, committed["receipt_id"], sealed.archive_sha256,
+            archive_drive_id=committed.get("archive_id", ""),
+        ) == "COMPLETED":
             if self._remove_staging(archive_id):
                 run.archive_record(task_id, None, "RELEASED")
 
@@ -208,15 +317,24 @@ class GameBackupEngine:
         return removed
 
     def _clean_cancelled(self, batch):
+        cancelled_ids = []
         for task in self._tasks(batch["batch_id"]):
             if task["task_state"] == "CANCELLED":
                 self._remove_staging(self._local_archive_id(batch, task))
+                cancelled_ids.append(task["task_id"])
+        if cancelled_ids:
+            self.store.mark_archives_invalid(batch["batch_id"], cancelled_ids)
 
     def _read_remote(self, account):
-        drive = self.drive_factory(account, lambda: False)
+        if self._shutdown_requested():
+            raise CloudCancelled("应用正在关闭，已中止云端读取。")
+        drive = self.drive_factory(account, self._shutdown_requested)
+        drive.cancelled = self._shutdown_requested
+        self._set_active_drive(drive)
         try:
             return drive, GameRepository(drive, self.vault, account, self._read_only_journal, self.work)
         except BaseException:
+            self._clear_active_drive(drive)
             drive.session.close()
             raise
 
@@ -231,6 +349,7 @@ class GameBackupEngine:
         try:
             return [{**row, "recoverability": "UNVERIFIED"} for row in remote.list_manifests(game_key)]
         finally:
+            self._clear_active_drive(drive)
             drive.session.close()
 
     def manifest(self, account, game_key, manifest_id):
@@ -238,9 +357,14 @@ class GameBackupEngine:
         try:
             return remote.read_manifest(game_key, manifest_id)
         finally:
+            self._clear_active_drive(drive)
             drive.session.close()
 
     def restore_version(self, account, game_key, mod_uuid, receipt_id, target):
+        from .current_index import has_current
+
+        if has_current(self.resources.db, mod_uuid):
+            raise CloudError('此 Mod 使用当前正式资产恢复。')
         target = Path(target).absolute()
         assert_mutation_allowed(target)
         if target.resolve().is_relative_to(self.library.resolve()):
@@ -253,4 +377,141 @@ class GameBackupEngine:
                 archive = receipt["archive"]
                 return restore_archive(staged, archive["manifest"], target, expected_sha256=archive["sha256"])
         finally:
+            self._clear_active_drive(drive)
             drive.session.close()
+
+    def restore_batch(
+        self,
+        *,
+        account: str,
+        game_key: str,
+        batch_id: str = "",
+        manifest_ref: str = "",
+        target_dir: Path | str,
+        overwrite: bool = False,
+    ) -> dict:
+        target_root = Path(target_dir).absolute()
+        assert_mutation_allowed(target_root)
+        if target_root.resolve().is_relative_to(self.library.resolve()):
+            raise PermissionError("恢复目标必须是独立目录。")
+
+        entries = []
+        resolved_batch_id = str(batch_id or "")
+        if resolved_batch_id:
+            rows = self.store.batch_detail_tasks(resolved_batch_id)
+            entries = [
+                {
+                    "mod_uuid": r["mod_uuid"],
+                    "mod_name": r.get("mod_name") or r["mod_uuid"],
+                    "version_ref": r["version_ref"],
+                }
+                for r in rows
+                if r.get("task_state") in ("COMPLETED", "SKIPPED") and r.get("version_ref")
+            ]
+        if not entries and manifest_ref:
+            manifest = self.manifest(account, game_key, manifest_ref)
+            resolved_batch_id = resolved_batch_id or str(manifest.get("batch_id") or "")
+            mod_names = self._lookup_mod_names_by_uuid()
+            for item in manifest.get("tasks") or ():
+                if item.get("task_state") in ("COMPLETED", "SKIPPED") and item.get("version_ref"):
+                    uid = str(item["mod_uuid"])
+                    entries.append({
+                        "mod_uuid": uid,
+                        "mod_name": mod_names.get(uid) or mod_names.get(uid.lower()) or uid,
+                        "version_ref": str(item["version_ref"]),
+                    })
+        if not resolved_batch_id and not manifest_ref:
+            raise ValueError("batch_id or manifest_ref is required")
+
+        from .current_index import statuses
+
+        indexed = statuses(self.resources.db, (item['mod_uuid'] for item in entries))
+        if any(item['published'] for item in indexed.values()):
+            return {"ok": False, "code": "BATCH_CONTAINS_CURRENT_ASSETS",
+                    "batch_id": resolved_batch_id, "target_dir": str(target_root)}
+
+        planned = []
+        for entry in entries:
+            uid = entry["mod_uuid"]
+            mname = entry["mod_name"] or uid
+            label = safe_drive_label(mname) or safe_drive_label(uid) or uid[:16]
+            dest = target_root / f"{label}--{uid[:8]}"
+            planned.append((entry, dest))
+
+        if not overwrite:
+            conflicts = []
+            for entry, dest in planned:
+                if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
+                    conflicts.append({
+                        "mod_uuid": entry["mod_uuid"],
+                        "mod_name": entry["mod_name"],
+                        "target_path": str(dest),
+                    })
+            if conflicts:
+                return {
+                    "ok": False,
+                    "code": "RESTORE_CONFLICT",
+                    "conflicts": conflicts,
+                    "batch_id": resolved_batch_id,
+                    "target_dir": str(target_root),
+                }
+
+        target_root.mkdir(parents=True, exist_ok=True)
+        items = []
+        restored_count = 0
+        failed_count = 0
+        for entry, dest in planned:
+            try:
+                from uuid import uuid4
+
+                with TemporaryDirectory(prefix=".smm-restore-", dir=target_root) as folder:
+                    staged = self.restore_version(
+                        account, game_key, entry["mod_uuid"], entry["version_ref"], Path(folder) / "payload"
+                    )
+                    previous = None
+                    if dest.exists():
+                        assert_mutation_allowed(dest)
+                        if not overwrite and (not dest.is_dir() or any(dest.iterdir())):
+                            raise CloudError('恢复目标在下载期间发生变化。')
+                        previous = dest.with_name('.smm-previous-' + uuid4().hex)
+                        dest.rename(previous)
+                    try:
+                        staged.rename(dest)
+                    except OSError:
+                        if previous is not None and not dest.exists():
+                            previous.rename(dest)
+                        raise
+                    if previous is not None:
+                        if previous.is_dir():
+                            shutil.rmtree(previous)
+                        else:
+                            previous.unlink()
+                restored_count += 1
+                items.append({
+                    "mod_uuid": entry["mod_uuid"],
+                    "mod_name": entry["mod_name"],
+                    "version_ref": entry["version_ref"],
+                    "ok": True,
+                    "target_path": str(dest),
+                })
+            except CloudCancelled:
+                raise
+            except Exception as exc:
+                failed_count += 1
+                items.append({
+                    "mod_uuid": entry["mod_uuid"],
+                    "mod_name": entry["mod_name"],
+                    "version_ref": entry["version_ref"],
+                    "ok": False,
+                    "target_path": str(dest),
+                    "error": str(exc),
+                })
+
+        return {
+            "ok": failed_count == 0,
+            "batch_id": resolved_batch_id,
+            "restored_count": restored_count,
+            "failed_count": failed_count,
+            "items": items,
+            "target_dir": str(target_root),
+        }

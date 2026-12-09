@@ -267,6 +267,14 @@ def resolve_managed_folder(
 
     mid = pk
 
+    from services.cloud_backup.metadata_projection import projection_for
+
+    projected = projection_for(database, mid)
+    if projected is not None:
+        return ResolvedModPath(
+            mod_id=mid, path=projected, workspace_id=wid, resolved_from="asset_metadata"
+        )
+
     from services.managed_path_cache import (
         get_cached_managed_path,
         remember_resolved,

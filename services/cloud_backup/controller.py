@@ -27,17 +27,39 @@ from .session import open_drive
 
 log = logging.getLogger(__name__)
 PAGE = 60
+MOD_PAGE = 50
 SIZE_CONFIRM = 1024 ** 3
+_ACTIVE_PHASES = ('SCANNING', 'PACKAGING', 'VERIFYING', 'UPLOADING', 'REMOTE_VERIFYING', 'COMMITTING')
+_NON_FINAL_BATCH_STATES = ('QUEUED', 'RUNNING', 'PAUSING', 'PAUSED', 'BLOCKED')
+_DISPLAY_STAGE = {
+    'PENDING': 'WAITING',
+    'SCANNING': 'SCANNING',
+    'PACKAGING': 'ARCHIVING',
+    'VERIFYING': 'HASHING',
+    'UPLOADING': 'UPLOADING',
+    'REMOTE_VERIFYING': 'VERIFYING',
+    'COMMITTING': 'COMMITTING',
+    'COMPLETED': 'COMPLETED',
+    'SKIPPED': 'SKIPPED',
+    'FAILED': 'FAILED',
+    'PAUSED': 'PAUSED',
+    'CANCELLED': 'CANCELLED',
+}
 
 
 class Controller:
-    def __init__(self, resources, *, launch_browser=None):
+    def __init__(self, resources, *, launch_browser=None, v2_enabled=None, v2_drive_factory=None):
         self.resources = resources
         self.db = resources.db
         self.library = resources.path('mod')
         self.data = resources.path('data/cloud-backup')
         self.work = resources.path('_tmp/cloud-backup')
         self.vault = CredentialVault(self.data)
+        from .current_assets import CurrentAssets
+        self.current_assets = CurrentAssets(
+            self.db, self.library, resources.path('_tmp/cloud-assets'),
+            self.vault, self._current_account,
+        )
         self.queue = Queue(self.data)
         self.launch_browser = launch_browser or self._system_browser
         self.lock = RLock()
@@ -64,10 +86,42 @@ class Controller:
         self.restore_output = ''
         self.library_revision = 0
         self.client_configured = False
+        self.v2_enabled = True if v2_enabled is None else bool(v2_enabled)
+        self._v2_drive_factory = v2_drive_factory
+        self._v2_engine_inst = None
+        self._v2_reconciled = False
+        self._v2_worker = None
+        self._v2_wake = Event()
+        self._v2_ops = []
+        self._v2_speed = {'task_id': None, 'bytes': 0, 'ts': 0.0, 'bps': 0.0}
+        self._v2_history = {}
+        self._v2_selected_batch = ''
+        self._v2_error = ''
+        self._v2_error_game_key = ''
+        self._v2_errors = {}
+        self._v2_last_restore = None
         try:
             self.client_configured = bool(self.vault.load().get('client'))
         except CloudError as exc:
             self.message = str(exc)
+
+    def _current_account(self, expected):
+        ctx = assert_mutation_allowed(self.data, self.db.db_path)
+        namespace = ('stage23-isolated' if ctx.mode == 'test'
+                     or os.environ.get('SMM_CLOUD_ISOLATED_NAMESPACE') == '1' else 'production')
+        if self._v2_drive_factory is not None:
+            account = expected[1] if expected else self._v2_account()
+            return self._v2_drive_factory(account, self.closing.is_set), account
+        drive = open_drive(self.vault, cancelled=self.closing.is_set, namespace=namespace)
+        try:
+            identity = drive.about()['user']['permissionId']
+            if not isinstance(identity, str) or not identity:
+                raise CloudAuthRequired('Google Drive 未提供帐户标识。')
+            client = self.vault.load()['client']['installed']['client_id']
+            return drive, stable_key(client, identity)
+        except Exception:
+            drive.session.close()
+            raise
 
     @staticmethod
     def _system_browser(url):
@@ -78,12 +132,8 @@ class Controller:
             return False
 
     def stage1_scheduler(self, *, lease_seconds=30.0):
-        """Exercise v2 only in an explicit isolation context.
-
-        The production controller keeps using v1. No v2 publisher is wired.
-        """
-        if assert_mutation_allowed(self.data, self.db.db_path).mode != 'test':
-            raise CloudError('游戏备份调度尚未启用。')
+        """Return the v2 game backup scheduler under an active mutation context."""
+        assert_mutation_allowed(self.data, self.db.db_path)
         from .batch_store import BatchStore
         from .scheduler import Scheduler
 
@@ -91,13 +141,19 @@ class Controller:
         return Scheduler(BatchStore(self.data, self.db.db_path), lease_seconds=lease_seconds)
 
     def stage23_engine(self, *, drive_factory=None, lease_seconds=30.0):
-        """Explicit isolated entry to game backup; the application's v1 worker is separate."""
+        """Game backup engine: isolated namespace in test mode, production Drive root in production mode."""
         from .pipeline import GameBackupEngine
 
+        ctx = assert_mutation_allowed(self.data, self.db.db_path)
         scheduler = self.stage1_scheduler(lease_seconds=lease_seconds)
+        namespace = (
+            'stage23-isolated'
+            if ctx.mode == 'test' or os.environ.get('SMM_CLOUD_ISOLATED_NAMESPACE') == '1'
+            else 'production'
+        )
 
-        def isolated_drive(account, cancelled):
-            drive = open_drive(self.vault, cancelled=cancelled, namespace='stage23-isolated')
+        def default_drive(account, cancelled):
+            drive = open_drive(self.vault, cancelled=cancelled, namespace=namespace)
             try:
                 identity = drive.about()['user']['permissionId']
                 client = self.vault.load()['client']['installed']['client_id']
@@ -108,11 +164,20 @@ class Controller:
                 drive.session.close()
                 raise
 
-        return GameBackupEngine(scheduler, self.resources, drive_factory or isolated_drive, self.vault)
+        return GameBackupEngine(
+            scheduler,
+            self.resources,
+            drive_factory or default_drive,
+            self.vault,
+            shutdown_requested=self.closing.is_set,
+        )
 
     def start(self, operation, args=None):
         args = args or {}
         assert_mutation_allowed(self.data, self.work)
+        if str(operation).startswith('v2-'):
+            self._v2_command(operation, args)
+            return
         with self.lock:
             if self.closing.is_set():
                 raise CloudError('窗口正在关闭。')
@@ -143,11 +208,21 @@ class Controller:
         self.closing.set()
         self.cancel.set()
         self.wake.set()
+        self._v2_wake.set()
+        engine = self._v2_engine_inst
+        if engine is not None:
+            abort = getattr(engine, 'abort_active_network', None)
+            if callable(abort):
+                abort()
 
     def idle(self, timeout):
         if self.thread:
             self.thread.join(timeout)
-        return self.thread is None or not self.thread.is_alive()
+        if self._v2_worker:
+            self._v2_worker.join(timeout)
+        return (self.thread is None or not self.thread.is_alive()) and (
+            self._v2_worker is None or not self._v2_worker.is_alive()
+        )
 
     def _pause(self, task):
         if task and task != self.active:
@@ -210,7 +285,654 @@ class Controller:
             'tasks': [self._public_task(row) for row in tasks[task_page * PAGE:(task_page + 1) * PAGE]],
             'task_page': task_page, 'task_total': len(tasks),
         })
+        if self._v2_active():
+            try:
+                v2 = self._v2_state(args)
+                state['v2'] = v2
+                state['restore_output'] = self.restore_output
+                if not raw_mods:
+                    state['local_count'] = v2['global_mod_total']
+            except Exception as exc:
+                log.exception('SMM cloud v2 state query error: %s', exc)
+                raise
         return state
+
+    def _v2_active(self):
+        if not self.v2_enabled:
+            return False
+        try:
+            assert_mutation_allowed(self.data, self.db.db_path)
+            return True
+        except PermissionError:
+            return False
+
+    def _v2_engine(self):
+        if not self._v2_active():
+            raise CloudError('游戏备份调度尚未启用。')
+        if self._v2_engine_inst is None:
+            engine = self.stage23_engine(drive_factory=self._v2_drive_factory)
+            if not self._v2_reconciled:
+                engine.store.reconcile_startup_batches()
+                self._v2_reconciled = True
+            self._v2_engine_inst = engine
+        return self._v2_engine_inst
+
+    def _v2_account(self, args=None):
+        acct = (args or {}).get('account') or self.account
+        if not acct and self._v2_drive_factory is not None:
+            acct = 'account'
+        if not acct:
+            raise CloudError('请先连接 Google Drive。')
+        return acct
+
+    def _v2_start_worker(self):
+        with self.lock:
+            if self.closing.is_set():
+                return
+            if self._v2_worker is None or not self._v2_worker.is_alive():
+                self._v2_worker = Thread(target=self._v2_loop, name='SMM Drive v2 worker', daemon=False)
+                self._v2_worker.start()
+            self._v2_wake.set()
+
+    def _set_v2_error(self, message, game_key=''):
+        msg = str(message or '').strip()
+        gk = str(game_key or '')
+        with self.lock:
+            if msg:
+                self._v2_errors[gk] = msg
+                self._v2_error = msg
+                self._v2_error_game_key = gk
+            else:
+                self._v2_errors.pop(gk, None)
+                if self._v2_error_game_key == gk:
+                    self._v2_error = ''
+                    self._v2_error_game_key = ''
+
+    def _clear_v2_error(self, game_key=None):
+        with self.lock:
+            if game_key is None:
+                self._v2_errors.clear()
+                self._v2_error = ''
+                self._v2_error_game_key = ''
+            else:
+                gk = str(game_key)
+                self._v2_errors.pop(gk, None)
+                if self._v2_error_game_key == gk:
+                    self._v2_error = ''
+                    self._v2_error_game_key = ''
+
+    def _get_v2_error(self, game_key=''):
+        gk = str(game_key or '')
+        with self.lock:
+            if gk in self._v2_errors:
+                return self._v2_errors[gk]
+            if self._v2_error and self._v2_error_game_key == gk:
+                return self._v2_error
+            return ''
+
+    def _resolve_v2_game_key(self, engine, args):
+        if args.get('game_key'):
+            return str(args['game_key'])
+        raw_app_id = args.get('app_id')
+        if raw_app_id is not None and str(raw_app_id).strip() != '':
+            try:
+                aid = int(raw_app_id)
+                if aid > 0:
+                    return f'steam:{aid}'
+                if aid < 0:
+                    from contextlib import closing
+                    import sqlite3
+                    from core.cloud_game_identity import canonical_uuid
+                    with closing(sqlite3.connect(self.db.db_path.as_uri() + '?mode=ro', uri=True)) as conn:
+                        row = conn.execute('SELECT cloud_game_uuid FROM games WHERE app_id = ?', (aid,)).fetchone()
+                        cu = canonical_uuid(row[0] if row else None)
+                        if cu:
+                            return f'custom:{cu}'
+            except Exception:
+                pass
+        if args.get('batch_id'):
+            try:
+                b_row = engine.store.batch(str(args['batch_id']))
+                return str(b_row.get('game_key') or '')
+            except Exception:
+                pass
+        return ''
+
+    def _v2_command(self, operation, args):
+        from uuid import uuid4
+        from .batch_store import BatchError
+
+        engine = self._v2_engine()
+        if operation == 'v2-select-batch':
+            self._v2_selected_batch = str(args.get('batch_id') or '')
+            return
+        acct = self._v2_account(args)
+        cmd_game_key = self._resolve_v2_game_key(engine, args)
+        self._clear_v2_error(cmd_game_key if cmd_game_key else None)
+        try:
+            if operation == 'v2-create':
+                app_id = int(args['app_id'])
+                req = str(args.get('request_id') or uuid4().hex)
+                mod_ids = args.get('mod_ids')
+                mode = args.get('mode')
+                if mod_ids is not None:
+                    try:
+                        mod_ids = [int(mid) for mid in mod_ids]
+                    except (TypeError, ValueError) as exc:
+                        raise CloudError('备份 Mod 列表无效。') from exc
+                batch_id = engine.store.create(acct, app_id, req, mod_ids=mod_ids, mode=mode)
+                self._v2_selected_batch = batch_id
+                self._v2_start_worker()
+                return
+            if operation == 'v2-pause':
+                engine.store.request_stop(acct, str(args['batch_id']), cancel=False)
+                self._v2_wake.set()
+                return
+            if operation == 'v2-cancel':
+                engine.store.request_stop(acct, str(args['batch_id']), cancel=True)
+                self._v2_wake.set()
+                return
+            if operation == 'v2-resume':
+                engine.store.resume(acct, str(args['batch_id']))
+                self._v2_start_worker()
+                return
+            if operation == 'v2-retry-task':
+                engine.store.resume(acct, str(args['batch_id']), retry_failed=True, task_ids=[int(args['task_id'])])
+                self._v2_start_worker()
+                return
+            if operation == 'v2-retry-failed':
+                engine.store.resume(acct, str(args['batch_id']), retry_failed=True)
+                self._v2_start_worker()
+                return
+        except BatchError as exc:
+            raise CloudError(str(exc)) from exc
+        if operation in ('v2-history', 'v2-restore', 'v2-restore-batch'):
+            if operation == 'v2-restore-batch':
+                if not args.get('batch_id') and not args.get('manifest_ref'):
+                    raise CloudError('整批恢复需要指定批次或云端清单。')
+                if args.get('target_dir'):
+                    assert_mutation_allowed(Path(args['target_dir']).absolute())
+            with self.lock:
+                self._v2_ops.append((operation, dict(args, account=acct)))
+            self._v2_start_worker()
+            return
+        raise CloudError('未知的游戏备份操作。')
+
+    def _v2_loop(self):
+        engine = self._v2_engine()
+        while not self.closing.is_set():
+            op = None
+            args = {}
+            op_game_key = ''
+            with self.lock:
+                if self._v2_ops:
+                    op, args = self._v2_ops.pop(0)
+            try:
+                if op == 'v2-history':
+                    game_key = str(args['game_key'])
+                    op_game_key = game_key
+                    self._v2_history[game_key] = engine.history(args['account'], game_key)
+                    self._clear_v2_error(game_key)
+                    continue
+                if op == 'v2-restore':
+                    from .current_index import has_current
+                    if has_current(self.db, str(args['mod_uuid'])):
+                        raise CloudError('此 Mod 已迁移为当前正式资产，请使用「恢复当前资产」。')
+                    op_game_key = str(args['game_key'])
+                    restore_root = self.resources.path('_tmp/v2_restore')
+                    restore_root.mkdir(parents=True, exist_ok=True)
+                    target = args.get('target_dir') or str(
+                        restore_root / f"{str(args['mod_uuid'])[:16]}_{int(time.time() * 1000)}"
+                    )
+                    restored = engine.restore_version(
+                        args['account'], op_game_key, str(args['mod_uuid']),
+                        str(args['version_ref']), target
+                    )
+                    self.restore_output = str(restored)
+                    self._clear_v2_error(op_game_key)
+                    continue
+                if op == 'v2-restore-batch':
+                    op_game_key = str(args['game_key'])
+                    restore_root = self.resources.path('_tmp/v2_restore')
+                    assert_mutation_allowed(restore_root)
+                    restore_root.mkdir(parents=True, exist_ok=True)
+                    batch_id = str(args.get('batch_id') or '')
+                    manifest_ref = str(args.get('manifest_ref') or '')
+                    from .current_index import statuses
+                    candidates = engine.store.tasks(batch_id, limit=1000) if batch_id else []
+                    while candidates:
+                        chunk = statuses(self.db, (task['mod_uuid'] for task in candidates))
+                        if any(item['published'] for item in chunk.values()):
+                            raise CloudError('此历史批次包含已迁移的 Mod，请按 Mod 恢复当前资产。')
+                        if len(candidates) < 1000:
+                            break
+                        candidates = engine.store.tasks(batch_id, after=candidates[-1]['task_id'], limit=1000)
+                    target = args.get('target_dir') or str(
+                        restore_root / f"batch_{(batch_id or manifest_ref)[:16]}_{int(time.time() * 1000)}"
+                    )
+                    assert_mutation_allowed(Path(target).absolute())
+                    result = engine.restore_batch(
+                        account=args['account'],
+                        game_key=op_game_key,
+                        batch_id=batch_id,
+                        manifest_ref=manifest_ref,
+                        target_dir=target,
+                        overwrite=bool(args.get('overwrite', False)),
+                    )
+                    if isinstance(result, dict):
+                        result.setdefault('game_key', op_game_key)
+                    if result.get('ok'):
+                        self.restore_output = str(result.get('target_dir') or target)
+                        self._clear_v2_error(op_game_key)
+                    else:
+                        self._set_v2_error(str(result.get('code') or 'RESTORE_FAILED'), op_game_key)
+                    self._v2_last_restore = result
+                    continue
+                acct = self.account or ('account' if self._v2_drive_factory is not None else '')
+                if acct:
+                    active_b = engine.store.active_batch(acct)
+                    op_game_key = str((active_b or {}).get('game_key') or '')
+                    ran = engine.run_next(acct)
+                    if ran is not None:
+                        if op_game_key:
+                            self._clear_v2_error(op_game_key)
+                        continue
+            except CloudCancelled:
+                if self.closing.is_set():
+                    break
+            except Exception as exc:
+                self._set_v2_error(str(exc) or exc.__class__.__name__, op_game_key)
+                log.exception('SMM cloud v2 worker error (op=%s, game=%s): %s', op or 'run_next', op_game_key or '-', exc)
+            self._v2_wake.wait(1)
+            self._v2_wake.clear()
+
+    @staticmethod
+    def _parse_mod_files_stats(raw_json):
+        if not raw_json or raw_json == '{}':
+            return 0, 0
+        try:
+            data = json.loads(raw_json)
+        except (ValueError, TypeError):
+            return 0, 0
+        files = data.get('files') if isinstance(data, dict) else None
+        if not isinstance(files, list):
+            return 0, 0
+        total_size = 0
+        for item in files:
+            if isinstance(item, dict):
+                sz = item.get('size') or item.get('file_size') or 0
+                try:
+                    total_size += max(0, int(sz))
+                except (ValueError, TypeError):
+                    pass
+        return len(files), total_size
+
+    @staticmethod
+    def _compute_display_stage(task_state, current_phase):
+        state = str(task_state or '')
+        phase = str(current_phase or '')
+        if state in ('COMPLETED', 'SKIPPED'):
+            return 'COMPLETED'
+        if state in ('PAUSED', 'FAILED', 'CANCELLED'):
+            if phase in _ACTIVE_PHASES:
+                return _DISPLAY_STAGE.get(phase, phase)
+            return 'WAITING'
+        if state == 'PENDING':
+            return 'WAITING'
+        if state in _ACTIVE_PHASES:
+            return _DISPLAY_STAGE.get(state, state)
+        return _DISPLAY_STAGE.get(phase, 'WAITING')
+
+    @staticmethod
+    def _enrich_task(task, mod_names):
+        uid = task.get('mod_uuid') or ''
+        task['mod_name'] = mod_names.get(uid) or mod_names.get(uid.lower()) or uid
+        state = task.get('task_state') or ''
+        phase = task.get('current_phase') or ''
+        task['display_stage'] = Controller._compute_display_stage(state, phase)
+        arch_state = task.get('archive_state') or ''
+        cbytes = int(task.get('confirmed_bytes') or 0)
+        task['can_reuse_archive'] = arch_state == 'SEALED'
+        task['can_resume_upload'] = arch_state == 'SEALED' and (cbytes > 0 or bool(task.get('checkpoint')))
+        return task
+
+    def _v2_state(self, args):
+        from contextlib import closing
+        import sqlite3
+        from core.cloud_game_identity import canonical_uuid
+
+        engine = self._v2_engine()
+        acct = self.account or ('account' if self._v2_drive_factory is not None else None)
+        with closing(sqlite3.connect(self.db.db_path.as_uri() + '?mode=ro', uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            game_names = {}
+            game_uuids = {}
+            for r in conn.execute('SELECT app_id, name, cloud_game_uuid FROM games'):
+                aid = int(r['app_id'])
+                game_names[aid] = r['name'] or ''
+                game_uuids[aid] = r['cloud_game_uuid'] or ''
+            count_rows = list(conn.execute(
+                'SELECT COALESCE(app_id, -1) AS aid, COUNT(*) AS cnt FROM mods GROUP BY COALESCE(app_id, -1)'
+            ))
+            game_counts = {int(r['aid']): int(r['cnt']) for r in count_rows}
+            global_mod_total = sum(game_counts.values())
+            games = [
+                {'app_id': aid, 'name': game_names.get(aid) or f'App {aid}', 'count': cnt}
+                for aid, cnt in sorted(game_counts.items(), key=lambda item: (game_names.get(item[0]) or '').casefold())
+            ]
+
+            selected_app_id = None
+            raw_app_id = args.get('app_id')
+            if raw_app_id is not None and str(raw_app_id).strip() != '':
+                try:
+                    parsed_app_id = int(raw_app_id)
+                    if parsed_app_id in game_counts or parsed_app_id in game_names:
+                        selected_app_id = parsed_app_id
+                except (ValueError, TypeError):
+                    pass
+            if selected_app_id is None and args.get('v2_batch_id'):
+                try:
+                    b_row = engine.store.batch(str(args['v2_batch_id']))
+                    selected_app_id = int(b_row['local_game_id'])
+                except Exception:
+                    pass
+            if selected_app_id is None and games:
+                selected_app_id = games[0]['app_id']
+
+            selected_game_key = ''
+            if selected_app_id is not None:
+                if selected_app_id > 0:
+                    selected_game_key = f'steam:{selected_app_id}'
+                elif selected_app_id < 0:
+                    cu = canonical_uuid(game_uuids.get(selected_app_id))
+                    if cu:
+                        selected_game_key = f'custom:{cu}'
+
+            mod_rows = []
+            if selected_app_id is not None:
+                mod_rows = list(conn.execute("""
+                    SELECT
+                        mod_id,
+                        internal_id,
+                        COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(title), ''), internal_id) AS resolved_name,
+                        COALESCE(platform, '') AS platform,
+                        COALESCE(mod_files, '{}') AS mod_files
+                    FROM mods
+                    WHERE COALESCE(app_id, -1) = ?
+                    ORDER BY mod_id
+                """, (selected_app_id,)))
+
+        mod_names = {}
+        for r in mod_rows:
+            raw_id = r['internal_id'] or ''
+            name = r['resolved_name'] or raw_id
+            mod_names[raw_id] = name
+            cu = canonical_uuid(raw_id)
+            if cu:
+                mod_names[cu] = name
+            mod_names[raw_id.lower()] = name
+
+        task_filter = str(args.get('v2_task_filter') or '')
+        task_page = max(0, int(args.get('v2_task_page', 0) or 0))
+        requested_batch_id = str(args.get('v2_batch_id') or self._v2_selected_batch or '')
+        if selected_game_key:
+            snap = engine.store.game_batch_snapshot(
+                acct,
+                selected_game_key,
+                selected_batch_id=requested_batch_id,
+                state_filter=task_filter,
+                offset=task_page * PAGE,
+                limit=PAGE,
+                batch_limit=50,
+            )
+        else:
+            snap = {
+                'all_batches': [],
+                'active_batches': [],
+                'history_batches': [],
+                'active_batch': None,
+                'selected_batch': None,
+                'selected_batch_id': '',
+                'tasks': [],
+                'task_total': 0,
+                'current_task': None,
+            }
+
+        batches = snap['all_batches']
+        for b in batches:
+            b['game_name'] = game_names.get(b['local_game_id']) or b['game_key']
+            b['items'] = engine.store.batch_detail_tasks(b['batch_id'])
+        active_batches = snap['active_batches']
+        history_batches = snap['history_batches']
+        active_batch = snap['active_batch']
+        selected_batch = snap['selected_batch']
+        selected_id = snap['selected_batch_id']
+        if not active_batch and self._v2_selected_batch and any(
+            b['batch_id'] == self._v2_selected_batch for b in history_batches
+        ):
+            self._v2_selected_batch = ''
+
+        active_global_batch = engine.store.active_batch(acct)
+        if active_global_batch is not None:
+            active_global_batch['game_name'] = (
+                game_names.get(active_global_batch['local_game_id']) or active_global_batch['game_key']
+            )
+
+        latest_states = engine.store.latest_mod_states(acct, selected_game_key) if selected_game_key else {}
+        storage_stats = engine.store.storage_summary(
+            acct,
+            selected_game_key,
+            batch_id=active_batch['batch_id'] if active_batch else '',
+        )
+
+        backed_up_count = 0
+        failed_count = 0
+        last_backup_at = None
+        all_game_mods = []
+        from datetime import datetime
+        from .current_index import statuses
+        live_states = statuses(self.db, (row['internal_id'] for row in mod_rows))
+        for batch in history_batches:
+            for task in batch.get('items', ()):
+                if live_states.get(task.get('mod_uuid'), {}).get('published'):
+                    task['current_managed'] = True
+                    task['version_ref'] = ''
+                    task['archive_drive_id'] = ''
+        for r in mod_rows:
+            raw_id = r['internal_id'] or ''
+            uid = canonical_uuid(raw_id) or raw_id.lower()
+            st = latest_states.get(uid)
+            current = live_states.get(uid) or {}
+            current_published = bool(current.get('published'))
+            has_committed = bool(
+                st and (
+                    st.get('task_state') in ('COMPLETED', 'SKIPPED')
+                    or st.get('last_backup_at') is not None
+                    or bool(st.get('last_version_ref'))
+                )
+            )
+            has_committed = has_committed or current_published
+            is_failed = current.get('status') == 'SYNC_FAILED' if current else bool(st and st.get('task_state') == 'FAILED')
+            if has_committed:
+                backed_up_count += 1
+            if is_failed:
+                failed_count += 1
+            if is_failed and has_committed:
+                cloud_state = 'backed_up_update_failed'
+            elif is_failed:
+                cloud_state = 'failed'
+            elif has_committed:
+                cloud_state = 'backed_up'
+            else:
+                cloud_state = 'pending'
+            mod_last_backup = (datetime.fromisoformat(current['synced_at']).timestamp()
+                               if current_published and current.get('synced_at')
+                               else st.get('last_backup_at') if st else None)
+            if mod_last_backup is not None and (last_backup_at is None or mod_last_backup > last_backup_at):
+                last_backup_at = mod_last_backup
+            json_files, json_size = self._parse_mod_files_stats(r['mod_files'])
+            source_bytes = int(st.get('last_source_bytes') or 0) if st else 0
+            member_count = int(st.get('last_member_count') or 0) if st else 0
+            all_game_mods.append({
+                'mod_id': int(r['mod_id']),
+                'mod_uuid': uid,
+                'name': r['resolved_name'] or raw_id,
+                'source_type': r['platform'] or 'other',
+                'local_size_bytes': source_bytes if source_bytes > 0 else json_size,
+                'source_files_count': member_count if member_count > 0 else json_files,
+                'has_committed': has_committed,
+                'cloud_state': cloud_state,
+                'archive_bytes': current.get('bytes') if current_published else int(st.get('last_archive_bytes') or st.get('archive_bytes') or 0) if st else 0,
+                'archive_sha256': current.get('sha256') if current_published else (st.get('last_archive_sha256') or st.get('archive_sha256') or '') if st else '',
+                'version_ref': '' if current_published else (st.get('last_version_ref') or st.get('version_ref') or '') if st else '',
+                'current_published': current_published,
+                'asset_status': current.get('status') or '',
+                'last_backup_at': mod_last_backup,
+                'error_code': (st.get('error_code') or '') if (st and is_failed) else '',
+                'error_reason': (st.get('error_reason') or '') if (st and is_failed) else '',
+            })
+
+        mod_search = str(args.get('mod_search') or '').casefold().strip()
+        mod_status = str(args.get('mod_status') or '').strip()
+        mod_source = str(args.get('mod_source') or '').strip()
+        filtered_mods = all_game_mods
+        if mod_status == 'backed_up':
+            filtered_mods = [m for m in filtered_mods if m['cloud_state'] in ('backed_up', 'backed_up_update_failed')]
+        elif mod_status == 'failed':
+            filtered_mods = [m for m in filtered_mods if m['cloud_state'] in ('failed', 'backed_up_update_failed')]
+        elif mod_status == 'pending':
+            filtered_mods = [m for m in filtered_mods if m['cloud_state'] == 'pending']
+        if mod_source:
+            filtered_mods = [m for m in filtered_mods if m['source_type'] == mod_source]
+        if mod_search:
+            filtered_mods = [
+                m for m in filtered_mods
+                if mod_search in m['name'].casefold()
+                or mod_search in m['mod_uuid'].casefold()
+                or mod_search in str(m['mod_id'])
+                or mod_search in m['source_type'].casefold()
+            ]
+        game_mods_total = len(filtered_mods)
+        game_mods_pages = max(1, (game_mods_total + MOD_PAGE - 1) // MOD_PAGE)
+        mod_page = max(0, min(int(args.get('mod_page', 0) or 0), game_mods_pages - 1))
+        game_mods = filtered_mods[mod_page * MOD_PAGE:(mod_page + 1) * MOD_PAGE]
+
+        local_total = len(mod_rows)
+        pending_count = max(0, local_total - backed_up_count)
+        game_info = None
+        if selected_app_id is not None:
+            game_info = {
+                'app_id': selected_app_id,
+                'name': game_names.get(selected_app_id) or f'App {selected_app_id}',
+                'game_key': selected_game_key,
+                'local_total': local_total,
+                'backed_up_count': backed_up_count,
+                'pending_count': pending_count,
+                'failed_count': failed_count,
+                'coverage_pct': round((backed_up_count / local_total) * 100.0, 1) if local_total else 0.0,
+                'cloud_bytes': storage_stats['game_cloud_bytes'],
+                'last_backup_at': last_backup_at,
+            }
+
+        storage = {
+            'account_limit_bytes': int(self.quota['limit']) if ('limit' in self.quota and self.quota['limit'] is not None) else 0,
+            'account_used_bytes': int(self.quota.get('usage') or 0),
+            'smm_total_bytes': storage_stats['smm_total_bytes'],
+            'game_cloud_bytes': storage_stats['game_cloud_bytes'],
+            'active_batch_added_bytes': storage_stats['active_batch_added_bytes'],
+        }
+
+        tasks = snap['tasks']
+        task_total = snap['task_total']
+        for t in tasks:
+            self._enrich_task(t, mod_names)
+
+        current_task = None
+        speed_bps = 0.0
+        cur = snap['current_task']
+        if active_batch and cur:
+            self._enrich_task(cur, mod_names)
+            current_task = cur
+            if active_batch['state'] in ('RUNNING', 'PAUSING') and cur.get('task_state') in _ACTIVE_PHASES:
+                now = time.monotonic()
+                prev = self._v2_speed
+                cbytes = int(cur.get('confirmed_bytes') or 0)
+                if prev['task_id'] == cur['task_id'] and now > prev['ts'] and cbytes >= prev['bytes']:
+                    if cbytes > prev['bytes']:
+                        prev['bps'] = (cbytes - prev['bytes']) / (now - prev['ts'])
+                        prev['bytes'] = cbytes
+                        prev['ts'] = now
+                    speed_bps = prev['bps']
+                else:
+                    self._v2_speed = {'task_id': cur['task_id'], 'bytes': cbytes, 'ts': now, 'bps': 0.0}
+                if speed_bps > 0 and active_batch.get('total_bytes', 0) > active_batch.get('uploaded_bytes', 0):
+                    rem = active_batch['total_bytes'] - active_batch['uploaded_bytes']
+                    active_batch['eta_seconds'] = round(rem / speed_bps, 1)
+
+        raw_failed = engine.store.failed_tasks_for_game(acct, selected_game_key, limit=100) if selected_game_key else []
+        failed_tasks = []
+        for ft in raw_failed:
+            self._enrich_task(ft, mod_names)
+            phase = ft.get('current_phase') or ''
+            failed_tasks.append({
+                'task_id': ft['task_id'],
+                'batch_id': ft['batch_id'],
+                'mod_id': ft['mod_id'],
+                'mod_uuid': ft['mod_uuid'],
+                'mod_name': ft['mod_name'],
+                'failed_stage': _DISPLAY_STAGE.get(phase, phase or 'FAILED'),
+                'error_code': ft.get('error_code') or '',
+                'error_reason': ft.get('error_reason') or '',
+                'failed_at': ft.get('updated_at'),
+                'attempt_count': int(ft.get('attempt_count') or 0),
+                'checkpoint': ft.get('checkpoint') or '',
+                'can_reuse_archive': ft['can_reuse_archive'],
+                'can_resume_upload': ft['can_resume_upload'],
+            })
+
+        if acct and active_global_batch and active_global_batch['state'] in ('QUEUED', 'RUNNING'):
+            if self._v2_worker is None or not self._v2_worker.is_alive():
+                self._v2_start_worker()
+
+        if args.get('clear_error') and selected_game_key:
+            self._clear_v2_error(selected_game_key)
+        last_restore = self._v2_last_restore
+        if (
+            isinstance(last_restore, dict)
+            and last_restore.get('game_key')
+            and selected_game_key
+            and last_restore.get('game_key') != selected_game_key
+        ):
+            last_restore = None
+
+        return {
+            'enabled': True,
+            'global_mod_total': global_mod_total,
+            'games': games,
+            'game': game_info,
+            'storage': storage,
+            'game_mods': game_mods,
+            'game_mods_total': game_mods_total,
+            'game_mods_page': mod_page,
+            'game_mods_pages': game_mods_pages,
+            'batches': batches,
+            'active_batches': active_batches,
+            'history_batches': history_batches,
+            'active_global_batch': active_global_batch,
+            'selected_batch_id': selected_id,
+            'selected_batch': selected_batch,
+            'active_batch': active_batch,
+            'current_task': current_task,
+            'speed_bps': speed_bps,
+            'tasks': tasks,
+            'task_total': task_total,
+            'task_page': task_page,
+            'task_filter': task_filter,
+            'failed_tasks': failed_tasks,
+            'history': self._v2_history.get(selected_game_key, []),
+            'last_restore': last_restore,
+            'error': self._get_v2_error(selected_game_key),
+        }
 
     @staticmethod
     def _public_task(row):
@@ -223,6 +945,7 @@ class Controller:
 
     def _run(self):
         repository = None
+        next_current_sync = 0
         while not self.closing.is_set():
             operation = ''
             try:
@@ -237,9 +960,13 @@ class Controller:
                     repository = self._connect_request(operation, args, repository)
                 elif operation:
                     repository = self._operation(operation, args, repository)
+                elif repository and time.monotonic() >= next_current_sync:
+                    next_current_sync = time.monotonic() + 15
+                    with self.resources.bind():
+                        self.current_assets.sync_backlog()
                 elif repository and not self.stop_queue and self._next(repository):
                     continue
-                elif repository and not self.plan and time.monotonic() - self.last_scan >= 45 and self.queue.prefs()['automatic']:
+                elif not self._v2_active() and repository and not self.plan and time.monotonic() - self.last_scan >= 45 and self.queue.prefs()['automatic']:
                     self.cancel.clear()
                     self._automatic(repository)
                 else:
@@ -421,14 +1148,21 @@ class Controller:
 
     def _operation(self, operation, args, repository):
         self.message = ''
+        if operation == 'restore-current':
+            from uuid import uuid4
+            with self.resources.bind():
+                target = self.current_assets.root / 'recovery' / uuid4().hex
+                self.restore_output = str(self.current_assets.restore_current(args.get('mod_uuid'), target))
+            return repository
         if operation == 'resume-startup':
             if not repository and self.vault.load().get('authorization'):
                 repository = self._connect(repository)
-            if self.queue.prefs()['automatic']:
+            if not self._v2_active() and self.queue.prefs()['automatic']:
                 self._scan()
             return repository
         if operation == 'scan':
-            self._scan()
+            if not self._v2_active():
+                self._scan()
             if not repository and self.vault.load().get('authorization'):
                 return self._connect(repository)
             return repository
@@ -449,7 +1183,8 @@ class Controller:
             repository.discover()
             self.quota = repository.drive.about().get('storageQuota', {})
             self._refresh_remote(repository)
-            self._scan()
+            if not self._v2_active():
+                self._scan()
         elif operation == 'prepare':
             self.plan = None
             self._prepare(repository, args)

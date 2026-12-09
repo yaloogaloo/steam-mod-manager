@@ -102,6 +102,10 @@ def content_status_for_mod(
     mid = dal_mod_pk(mod_pk)
     if not mid:
         return row_content_status(None)
+    from services.cloud_backup.current_index import has_current
+
+    if has_current(database, mid, by_pk=True):
+        return 'healthy'
     try:
         row = database.get_mod_backup_row(mid)
     except Exception:  # noqa: BLE001

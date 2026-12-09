@@ -7,13 +7,16 @@ from services.cloud_backup.controller import Controller
 from services.cloud_backup.import_trace import safe_request_id, trace
 
 CLOUD_ACTIONS = frozenset('client connect authorize cancel-connect disconnect scan refresh prepare confirm discard retry download theme '
-                          'pause cancel policy diagnostic open-drive open-recovery'.split())
+                          'pause cancel policy diagnostic open-drive open-recovery '
+                          'migrate-current restore-current '
+                          'v2-create v2-pause v2-cancel v2-resume v2-retry-task v2-retry-failed v2-history v2-restore v2-restore-batch v2-select-batch'.split())
 
 
 def init_cloud(bridge):
     if bridge.resources is None:
         return None
     controller = Controller(bridge.resources)
+    bridge.adapter.db.cloud_assets = controller.current_assets
     if controller.vault.path.is_file():
         controller.start('resume-startup')
     return controller
@@ -139,6 +142,29 @@ def cloud_command(bridge, args, complete, *, request_id=''):
     elif action == 'open-recovery':
         path = controller.restore_output
         return {'opened': bool(path and host_ops.get().open_path(path))}
+    elif action == 'migrate-current':
+        if controller.connection != 'connected':
+            raise CloudError('请先连接 Google Drive。')
+        app_id = args.get('app_id')
+        if type(app_id) is not int or not app_id or controller.db.get_game(app_id) is None:
+            raise ValueError('请先选择要迁移的游戏。')
+        ids = args.get('mod_ids')
+        if ids is not None and (not isinstance(ids, list) or not ids or len(ids) > 2000
+                                or any(type(value) is not int or value <= 0 for value in ids)):
+            raise ValueError('请选择有效的 Mod。')
+        import json
+        with bridge.resources.bind(), controller.db._lock:
+            rows = controller.db._conn.execute("""
+                SELECT m.internal_id FROM mods m
+                LEFT JOIN cloud_current_assets c ON m.internal_id=c.internal_id
+                WHERE m.app_id=? AND m.last_known_path<>'' AND c.current_json IS NULL
+                    AND m.content_status='healthy'
+                    AND (? IS NULL OR m.mod_id IN (SELECT value FROM json_each(?)))
+            """, (app_id, json.dumps(ids) if ids else None, json.dumps(ids))).fetchall()
+            for row in rows:
+                controller.current_assets.enqueue_import(row[0])
+        controller.wake.set()
+        return {'started': bool(rows), 'message': f'{len(rows)} 个 Mod 已排队逐项验证及迁移'}
     controller.start(action, args)
     return {'started': True}
 

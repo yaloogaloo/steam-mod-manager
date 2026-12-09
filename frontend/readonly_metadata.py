@@ -94,4 +94,32 @@ def resolve_cover(db, asset):
         candidates.extend(_file(p) for p in sorted(backup_root.glob('cover.*')))
     row = db.get_mod_backup_row(asset.mod_pk) or {}
     candidates.append(_file(row.get('backup_cover_path')))
-    return next((p for p in candidates if p is not None), None)
+    present = next((p for p in candidates if p is not None), None)
+    if present is not None:
+        return present
+    from services.cloud_backup.assets import DIGEST
+    from services.cloud_backup.current_index import entry
+
+    indexed = entry(db, asset.mod_pk, by_pk=True) or {}
+    current = indexed.get('current_json') or {}
+    if current:
+        from services.cloud_backup.metadata_projection import projection_path
+        from services.business_resources import checked_resource_path
+
+        try:
+            folder = projection_path(db, asset.internal_id)
+            projected = dict(load_metadata(folder) or {}) if folder.is_dir() else {}
+            cover_ref = projected.get('cover_path')
+            if cover_ref and _owned(projected, asset, info.app_id):
+                present = _file(checked_resource_path(folder, folder / cover_ref))
+                if present:
+                    return present
+        except (OSError, ValueError):
+            pass
+    cover = current.get('manifest', {}).get('cover') or {}
+    digest = cover.get('sha256', '')
+    if DIGEST.fullmatch(digest):
+        cache = Path(db.db_path).parent / 'cloud-covers' / digest
+        if cache.is_file() and cache.stat().st_size == cover.get('size'):
+            return cache
+    return None

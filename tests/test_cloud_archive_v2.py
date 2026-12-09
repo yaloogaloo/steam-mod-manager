@@ -2,9 +2,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 from types import SimpleNamespace
 from uuid import uuid4
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
+import zlib
 
 import pytest
 
@@ -247,6 +249,36 @@ def test_7z_bounded_decoder_keeps_original_package_as_one_member(root):
     sealed = build(root, modem(source, ['asset.7z'], platform='github'))
     assert sealed.manifest['layout'] == 'bundle'
     assert digest(restore(root, sealed) / 'asset.7z') == digest(original)
+
+
+@pytest.mark.parametrize('corrupt', [False, True])
+def test_rar_bounded_decoder_and_member_crc(root, corrupt):
+    pytest.importorskip('rarfile')
+    from services.importers.archive import find_7z_executable
+    if not find_7z_executable():
+        pytest.skip('Supported 7-Zip decoder is unavailable.')
+
+    def header(kind, flags, tail=b''):
+        body = struct.pack('<BHH', kind, flags, 7 + len(tail)) + tail
+        return struct.pack('<H', zlib.crc32(body) & 0xFFFF) + body
+
+    # A synthetic stored RAR4 member with independent header and data CRCs.
+    member = b'fixture.bin'
+    payload = b'synthetic fixture'
+    descriptor = struct.pack('<IIBIIBBHI', len(payload), len(payload), 2,
+                             zlib.crc32(payload), 0x52210000, 29, 0x30, len(member), 0x20)
+    original = write(root / 'source' / 'asset.rar', b'Rar!\x1a\x07\x00'
+                     + header(0x73, 0, bytes(6)) + header(0x74, 0x8020, descriptor + member)
+                     + ((b'X' + payload[1:]) if corrupt else payload) + header(0x7B, 0x4000))
+    mod = modem(original.parent, ['asset.rar'])
+    if corrupt:
+        with pytest.raises(engine.ArchiveError) as error:
+            build(root, mod)
+        assert error.value.code == 'ARCHIVE_INVALID'
+    else:
+        sealed = build(root, mod)
+        assert sealed.manifest['layout'] == 'bundle'
+        assert digest(restore(root, sealed) / 'asset.rar') == digest(original)
 
 
 @pytest.mark.skipif(os.environ.get('SMM_STAGE23_LARGE_ZIP64') != '1', reason='Opt-in 4+ GiB physical archive test')

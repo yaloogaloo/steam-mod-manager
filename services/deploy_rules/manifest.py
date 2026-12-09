@@ -77,6 +77,7 @@ class ManifestFileEntry:
     root_kind: str = ""
     relative: str = ""
     source_relative: str = ""
+    target_hash: str = ""
 
 
 @dataclass
@@ -100,6 +101,8 @@ class DeployManifest:
                 item["type"] = f.type
             if f.source_hash:
                 item["source_hash"] = f.source_hash
+            if f.target_hash:
+                item["target_hash"] = f.target_hash
             if f.root_kind:
                 item["root_kind"] = f.root_kind
             if f.relative:
@@ -150,6 +153,7 @@ class DeployManifest:
                         root_kind=str(item.get("root_kind") or ""),
                         relative=str(item.get("relative") or ""),
                         source_relative=str(item.get("source_relative") or ""),
+                        target_hash=str(item.get("target_hash") or ""),
                     )
                 )
         try:

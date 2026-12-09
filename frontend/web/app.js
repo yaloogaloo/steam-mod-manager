@@ -358,7 +358,7 @@ async function load() {
     if (!holdScroll && !userScrolled && $('viewport').scrollTop === scrollTop) restoreIdentityAnchor(anchor);
     await reloadOpenDetails(epoch);
     if (epoch !== S.epoch) return false;
-    if(bridge?.remember_session)bridge.remember_session($('game').value,S.space||'library');
+    if(!S.bootstrapping && bridge?.remember_session)bridge.remember_session($('game').value,S.space||'library');
     return true;
   } catch (error) {
     if (epoch === S.epoch) {
@@ -460,7 +460,7 @@ function restoreAnchor(anchor) {
 
 function cardMeta(a) {
   const label = a.meta_kind === 'game' ? (a.game_name || a.platform) : a.platform;
-  return `<span class="platform">${escape(label)}</span>${a.type_id!=null&&a.type&&a.type!=='类型未知'?`<span class="type-label" title="${escape(a.type)}">${escape(a.type)}</span>`:''}${a.deployed?'<span class="badge deployed">已部署</span>':''}${a.content_status==='content_missing'?'<span class="badge content-missing">内容缺失</span>':''}`;
+  return `<span class="platform">${escape(label)}</span>${a.type_id!=null&&a.type&&a.type!=='类型未知'?`<span class="type-label" title="${escape(a.type)}">${escape(a.type)}</span>`:''}${a.deployed?'<span class="badge deployed">已部署</span>':''}${a.content_status==='content_missing'?'<span class="badge content-missing">内容缺失</span>':''}${['UPDATE_PENDING','SYNC_FAILED','METADATA_PENDING'].includes(a.cloud_status)?'<span class="badge" title="'+escape(({UPDATE_PENDING:'有更新待上传',SYNC_FAILED:'云端同步失败',METADATA_PENDING:'元数据待同步'})[a.cloud_status])+'">待同步</span>':''}`;
 }
 function syncCard(el, a) {
   el.dataset.token = a.token;
@@ -1015,7 +1015,7 @@ function openMoreMenu() {
   // Only explicitly admitted actions have handlers; the bridge checks permission again.
   $('more-menu-items').onclick = event => {
     const item = event.target.closest('[role="menuitem"]');
-    if (item) { event.preventDefault(); if(item.dataset.action==='mod-deregister'&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();openDeregistration();} else if(item.dataset.action==='asset-management'&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();openAssetManagement();} else if(['open-source','open-offline','import-offline','save-offline','cover','refresh-metadata'].includes(item.dataset.action)&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();runInspectorOperation(item.dataset.action);} else if(['content-add','content-rescan','open-folder'].includes(item.dataset.action)&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();registrationAssetAction(item.dataset.action==='open-folder'?'content-open':item.dataset.action);} else if(item.dataset.action==='tags' && item.getAttribute('aria-disabled')==='false') { closeMoreMenu(); openTags(); } else $('more-menu-reason').textContent = item.dataset.reason; }
+    if (item) { event.preventDefault(); if(item.dataset.action==='mod-deregister'&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();openDeregistration();} else if(item.dataset.action==='asset-management'&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();openAssetManagement();} else if(['open-source','open-offline','import-offline','save-offline','cover','refresh-metadata'].includes(item.dataset.action)&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();runInspectorOperation(item.dataset.action);} else if(['content-add','content-rescan','open-folder','cloud-replace-zip','cloud-publish-current','cloud-sync-workspace'].includes(item.dataset.action)&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();registrationAssetAction(item.dataset.action==='open-folder'?'content-open':item.dataset.action);} else if(item.dataset.action==='tags' && item.getAttribute('aria-disabled')==='false') { closeMoreMenu(); openTags(); } else $('more-menu-reason').textContent = item.dataset.reason; }
   };
   $('more-menu-reason').textContent = actions[0].reason;
   document.querySelector('#more-menu .menu-caption').textContent=S.readOnly?'更多操作 · 只读预览':'更多操作';
@@ -1270,6 +1270,31 @@ document.addEventListener('keydown', e => {
   }
   if (e.key === 'Escape' && !$('detail').open && !$('editor').open) closeInspector();
 });
+
+let cloudAssetPollInFlight = false;
+setInterval(async () => {
+  if (cloudAssetPollInFlight || S.space !== 'library' || S.readOnly ||
+      !S.assets.some(asset => asset.cloud_status)) return;
+  const snapshot = S.snapshot;
+  cloudAssetPollInFlight = true;
+  try {
+    const states = await rpc('cloud-asset-states', {game: $('game').value, snapshot}, false, {timeout: 5000});
+    if (snapshot !== S.snapshot) return;
+    let changed = false;
+    for (const asset of S.assets) {
+      const status = states[asset.internal_id] || '';
+      if (asset.cloud_status !== status) {
+        asset.cloud_status = status;
+        changed = true;
+      }
+    }
+    if (changed) renderGrid();
+  } catch {
+    // A game switch can invalidate the snapshot while this observation is queued.
+  } finally {
+    cloudAssetPollInFlight = false;
+  }
+}, 3000);
 document.addEventListener('click', e => {
   if (e.target.closest('.description a')) e.preventDefault();
 });
@@ -1316,6 +1341,18 @@ for (const id of ['standard', 'compact']) $(id).onclick = () => {
   reflow(anchor);
 };
 $('refresh').onclick = load;
+function resolveInitialGame(games, session) {
+  const savedKey = String(session?.game_key || '');
+  const savedUuid = String(session?.game_uuid || '');
+  const savedName = String(session?.game_name || '');
+  return (
+    (savedKey && games.find(g => String(g.key) === savedKey)) ||
+    (savedUuid && games.find(g => g.cloud_game_uuid && String(g.cloud_game_uuid) === savedUuid)) ||
+    (savedName && games.find(g => g.name === savedName)) ||
+    games.find(g => g.key !== '0') ||
+    games[0]
+  );
+}
 $('game').onchange = () => {
   $('editor').close();
   $('organization').close();
@@ -1324,6 +1361,7 @@ $('game').onchange = () => {
   $('status').value = 'all';
   $('type').value = '';
   ++S.detailEpoch;
+  if (bridge?.remember_session) bridge.remember_session($('game').value, S.space || 'library');
   load();
 };
 $('library-nav').onclick = () => {
@@ -1343,9 +1381,18 @@ new QWebChannel(qt.webChannelTransport, async channel => {
     $('game').replaceChildren(...result.games.map(g => new Option(g.name, g.key)));
     syncGamePicker();
     if (result.games.length) {
-      $('game').value = (result.games.find(g=>g.name===result.session?.game_name) || result.games.find(g => g.key !== '0') || result.games[0]).key;
-      await load();
-      showSpace(({0:'acquire',1:'library',2:'deployment'})[result.session?.page]||'library');
+      const initialGame = resolveInitialGame(result.games, result.session);
+      const initialSpace = ({0:'acquire',1:'library',2:'deployment'})[result.session?.page] || 'library';
+      S.bootstrapping = true;
+      try {
+        $('game').value = initialGame.key;
+        syncGamePicker();
+        S.space = initialSpace;
+        await load();
+        showSpace(initialSpace);
+      } finally {
+        S.bootstrapping = false;
+      }
     } else {
       $('results').textContent = '数据库中没有游戏记录';
       $('summary').textContent = '0 个 Mod';

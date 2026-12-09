@@ -145,6 +145,15 @@ def _resolve_managed_path(
     from core.paths import default_mod_library
 
     database = db if db is not None else get_db()
+    from services.cloud_backup.current_index import has_current
+
+    token = str(mod_id)
+    if has_current(database, token, by_pk=token.isdecimal()):
+        provider = getattr(database, 'cloud_assets', None)
+        if provider is not None:
+            identity = (database.get_mod_backup_row(token) or {}).get('internal_id') if token.isdecimal() else token
+            return provider.deployment_source(identity) if identity else None
+        return None
     library_root = None
     try:
         library_root = default_mod_library()

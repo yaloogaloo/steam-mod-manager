@@ -480,7 +480,7 @@ def commit_deploy_ownership(
                 continue
             key = _norm(raw_target)
             tpath = Path(raw_target)
-            content_hash = str(getattr(entry, "source_hash", "") or "").strip()
+            content_hash = (entry.target_hash or entry.source_hash).strip()
             if not content_hash and tpath.is_file():
                 content_hash = _file_sha256(tpath)
 
@@ -660,7 +660,7 @@ def plan_undeploy_ownership(
 
             if is_top and tpath.is_file():
                 expected_live = str(
-                    our_layer.get("content_hash") or getattr(entry, "source_hash", "") or ""
+                    our_layer.get("content_hash") or entry.target_hash or entry.source_hash
                 ).strip()
                 if expected_live:
                     actual_live = _file_sha256(tpath)

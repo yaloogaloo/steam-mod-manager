@@ -1,10 +1,14 @@
 """Drive v3 transport. Resumable-upload session URLs stay in the DPAPI vault."""
 
 import hashlib
+import json
+import re
 import time
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
 from .cloud_auth import CloudAuthRequired, CloudCancelled, CloudError
 
@@ -80,14 +84,29 @@ class Drive:
         self.folders = {}
         self.respect_retry_after = False
 
+    def abort(self):
+        try:
+            session = self.session
+            if session is not None:
+                session.close()
+        except Exception:
+            pass
+
     def request(self, method, url, *, allowed=(), retry=True, **kwargs):
         from requests import RequestException
+        from requests.exceptions import ProxyError
 
         for attempt in range(3 if retry else 1):
             check_cancel(self.cancelled)
             try:
                 response = self.session.request(method, url, timeout=(5, 18), allow_redirects=False, **kwargs)
-            except RequestException:
+            except ProxyError:
+                check_cancel(self.cancelled)
+                raise RetryUpload('Python Runtime 无法通过当前代理连接 Google Drive。',
+                                  code='PROXY_UNAVAILABLE') from None
+            except (RequestException, OSError):
+                if self.cancelled():
+                    raise CloudCancelled('已暂停云端任务。') from None
                 if not retry or attempt == 2:
                     raise RetryUpload('Google Drive 网络连接中断或超时。') from None
             else:
@@ -138,6 +157,74 @@ class Drive:
         with self.request('GET', API + '/files/' + quote(file_id, safe=''),
                           params={'fields': FIELDS}, allowed=(404,)) as response:
             return None if response.status_code == 404 else self.body(response)
+
+    def rename_file(self, file_id: str, new_name: str) -> dict[str, Any]:
+        return self.body(self.request(
+            'PATCH',
+            API + '/files/' + quote(file_id, safe=''),
+            params={'fields': 'id,name,parents,appProperties'},
+            json={'name': new_name},
+        ))
+
+    def delete_file(self, file_id: str) -> None:
+        with self.request('DELETE', API + '/files/' + quote(file_id, safe=''), allowed=(404,)):
+            pass
+        if file_id in self.folders.values():
+            self.folders = {key: value for key, value in self.folders.items() if value != file_id}
+
+    def replace_json(self, file_id, contents, properties):
+        """Replace the bytes and their integrity metadata in one Drive update."""
+        boundary = 'smm-' + uuid4().hex
+        part = ('--' + boundary + '\r\n').encode()
+        body = (part + b'Content-Type: application/json; charset=UTF-8\r\n\r\n'
+                + json.dumps({'appProperties': properties}).encode('utf-8') + b'\r\n'
+                + part + b'Content-Type: application/json\r\n\r\n'
+                + contents + b'\r\n--' + boundary.encode() + b'--\r\n')
+        with self.request(
+            'PATCH', UPLOAD + '/files/' + quote(file_id, safe=''),
+            params={'uploadType': 'multipart', 'fields': FIELDS},
+            headers={'Content-Type': 'multipart/related; boundary=' + boundary},
+            data=body, retry=False,
+        ) as response:
+            return self.body(response)
+
+    def download_resumable(self, file_id, partial, props):
+        """Resume a private partial file and verify the complete response before use."""
+        from requests import RequestException
+
+        partial = Path(partial)
+        expected = int(props['size'])
+        size = partial.stat().st_size if partial.exists() else 0
+        if size > expected:
+            partial.unlink()
+            size = 0
+        try:
+            if size < expected:
+                headers = {'Range': f'bytes={size}-'} if size else {}
+                with self.request('GET', API + '/files/' + quote(file_id, safe=''), stream=True,
+                                  params={'alt': 'media'}, headers=headers) as response:
+                    if response.status_code == 206:
+                        match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',
+                                             response.headers.get('Content-Range', ''))
+                        if not match or tuple(map(int, match.groups())) != (size, expected - 1, expected):
+                            raise CloudError('Google Drive 返回了不匹配的续传范围。')
+                    else:
+                        size = 0
+                    with partial.open('ab' if size else 'wb') as output:
+                        for block in response.iter_content(CHUNK):
+                            check_cancel(self.cancelled)
+                            size += len(block)
+                            if size > expected:
+                                raise CloudError('云端下载超过已登记的大小。')
+                            output.write(block)
+        except (RequestException, OSError) as exc:
+            check_cancel(self.cancelled)
+            raise RetryUpload('Google Drive 下载中断，可继续下载。') from exc
+        if size != expected:
+            raise RetryUpload('Google Drive 下载未完成，可继续下载。')
+        if hashes(partial, self.cancelled)[:2] != (expected, props['sha256']):
+            partial.unlink(missing_ok=True)
+            raise CloudError('下载文件的 SHA-256 校验失败。')
 
     def list_files(self, expression):
         token = None
@@ -208,6 +295,16 @@ class Drive:
         raise CloudError('Google Drive 返回了异常的续传偏移。')
 
     def upload(self, path, metadata, file_id, url, persist_url, progress):
+        from requests import RequestException
+
+        try:
+            return self._upload_impl(path, metadata, file_id, url, persist_url, progress)
+        except (RequestException, OSError):
+            if self.cancelled():
+                raise CloudCancelled('已暂停云端任务。') from None
+            raise
+
+    def _upload_impl(self, path, metadata, file_id, url, persist_url, progress):
         size = int(metadata['appProperties']['size'])
         if size <= 0:
             raise CloudError('空文件无法作为云端备份。')
@@ -280,7 +377,9 @@ class Drive:
                     output.write(data)
                     digest.update(data)
                     progress(size)
-        except RequestException:
+        except (RequestException, OSError):
+            if self.cancelled():
+                raise CloudCancelled('已暂停云端任务。') from None
             if self.respect_retry_after:
                 raise RetryUpload('Google Drive 下载中断，请重试。') from None
             raise CloudError('Google Drive 下载中断，请重试。') from None

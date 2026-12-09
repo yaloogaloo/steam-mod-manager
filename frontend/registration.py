@@ -7,7 +7,8 @@ from pathlib import Path
 from secrets import token_urlsafe
 from urllib.parse import urlsplit
 
-ACTIONS={'registration-save','content-add','content-rescan','content-open','content-cancel'}
+ACTIONS={'registration-save','content-add','content-rescan','content-open','content-cancel',
+         'cloud-publish-current','cloud-replace-zip','cloud-sync-workspace'}
 
 
 def resolve_target_game(bridge, args):
@@ -236,6 +237,41 @@ def _execute(bridge,action,args):
     r=bridge.resources;db=bridge.adapter.db
     if action=='content-add':
         return complete_content(bridge,args)
+    if action in ('cloud-publish-current','cloud-replace-zip','cloud-sync-workspace','content-open','content-rescan'):
+        with bridge._lock:
+            asset, _ = bridge._command_asset(args)
+        from services.cloud_backup.current_index import has_current
+
+        provider = getattr(db, 'cloud_assets', None)
+        published = has_current(db, asset.internal_id)
+        if action.startswith('cloud-') or published:
+            if provider is None:
+                raise ValueError('云端资产服务未初始化。')
+            with r.bind():
+                if action == 'cloud-publish-current':
+                    provider.enqueue_import(asset.internal_id)
+                    provider.complete_import(asset.internal_id)
+                elif action == 'cloud-replace-zip':
+                    provider.replace_zip(asset.internal_id, incoming(r, args['_selected_source']))
+                elif action == 'cloud-sync-workspace':
+                    from services.cloud_backup.current_index import entry
+                    indexed = entry(db, asset.internal_id) or {}
+                    if indexed.get('workshop_json') and not provider.inspect_workspace(asset.internal_id):
+                        pending = json.loads(indexed['workshop_json'])
+                        provider.sync_workshop(asset.internal_id, r.validate(pending['path']))
+                    else:
+                        provider.sync_workspace(asset.internal_id)
+                elif action == 'content-open':
+                    from frontend import host_ops
+                    path = provider.open_workspace(asset.internal_id)
+                    if not host_ops.get().open_path(path):
+                        raise RuntimeError('无法打开已经准备的编辑工作区。')
+                    bridge.cloud_workspace_ready.emit(asset.internal_id)
+                    return {'success': True, 'internal_id': asset.internal_id, 'managed_path': str(path),
+                            'message': '已打开云端资产编辑工作区'}
+                else:
+                    provider.sync_metadata(asset.internal_id)
+            return {'success': True, 'internal_id': asset.internal_id, 'message': '云端资产已同步'}
     with bridge._lock,db._lock,r.bind():
         bridge._command_game(args)
         if action=='registration-save':
@@ -392,6 +428,15 @@ def execute(bridge,action,args):
         return result
     except Exception as exc:
         if job:job.update(state='failed',message=str(exc))
+        if action.startswith('cloud-') and bridge.resources is not None:
+            provider = getattr(bridge.adapter.db, 'cloud_assets', None)
+            if provider is not None:
+                try:
+                    with bridge._lock, bridge.resources.bind():
+                        asset, _ = bridge._command_asset(args)
+                        provider.record_failure(asset.internal_id, exc)
+                except (OSError, RuntimeError, ValueError):
+                    pass
         raise
 
 

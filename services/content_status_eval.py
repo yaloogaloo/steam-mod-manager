@@ -66,6 +66,11 @@ def evaluate_content_status(
 ) -> str:
     """Compute content_status ∈ {healthy, content_missing} (no identity/backup)."""
     del backup_status, metadata_missing
+    from services.cloud_backup.current_index import has_current
+
+    identity = str(internal_id or '')
+    if identity and has_current(db, identity, by_pk=identity.isdecimal()):
+        return 'healthy'
     if not folder_present:
         return CONTENT_CONTENT_MISSING
     missing = evaluate_missing_content(

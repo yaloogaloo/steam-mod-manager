@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import time
 
@@ -17,7 +18,8 @@ from .google_drive import Drive, DriveQuota, FOLDER, RetryUpload, _literal, chec
 SCHEMA = 2
 METADATA_LIMIT = 64 * 1024 * 1024
 PROGRESS_STEP = 8 * 1024 * 1024
-MIMES = {'archive': 'application/zip', 'receipt': 'application/json', 'manifest': 'application/json'}
+MIMES = {'archive': 'application/zip', 'receipt': 'application/json', 'manifest': 'application/json',
+         'cover': 'application/octet-stream', 'current': 'application/json'}
 FINAL_TASK_STATES = frozenset(('COMPLETED', 'SKIPPED', 'FAILED', 'CANCELLED'))
 GOOD_TASK_STATES = frozenset(('COMPLETED', 'SKIPPED'))
 
@@ -42,6 +44,23 @@ def _digest(value):
 def _object_id(value):
     return (isinstance(value, str) and 0 < len(value) <= 250 and value.isascii()
             and all(c.isalnum() or c in '_-:/.' for c in value))
+
+
+_UNSAFE_DRIVE_CHARS = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]+')
+_WHITESPACE = re.compile(r'\s+')
+
+
+def safe_drive_label(text: str, max_len: int = 48) -> str:
+    raw = str(text or '')
+    cleaned = _UNSAFE_DRIVE_CHARS.sub(' ', raw)
+    cleaned = _WHITESPACE.sub(' ', cleaned).strip(' .')
+    if max_len > 0 and len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(' .')
+    return cleaned
+
+
+def _utc_stamp() -> str:
+    return time.strftime('%Y%m%d-%H%M%S', time.gmtime())
 
 
 class GameRepository:
@@ -116,23 +135,46 @@ class GameRepository:
             raise TransferError('云端备份目录的标记错误。')
         if parent == 'root' and parent not in row.get('parents', ()):
             root = self._call(self.drive.file, 'root') or {}
-            parent = root.get('id', 'root')
+            if root.get('id'):
+                parent = root['id']
+            elif any(item.get('id') == file_id for item in self._find('root', 'folder', marker, folder=True)):
+                return file_id
+            else:
+                raise TransferError('云端备份目录已移动。')
         if row.get('parents') != [parent]:
             raise TransferError('云端备份目录已移动。')
         return file_id
 
-    def _parent(self, game_key, *, mod_uuid=None, kind, create):
+    def _account_label(self) -> str:
+        return f'Account--{self.account[:8]}'
+
+    @staticmethod
+    def _game_label(game_key: str, game_name: str = '') -> str:
+        base = game_key.replace(':', '-')
+        safe = safe_drive_label(game_name)
+        return f'{base}--{safe}' if safe else base
+
+    @staticmethod
+    def _mod_label(mod_uuid: str, mod_name: str = '') -> str:
+        safe = safe_drive_label(mod_name)
+        return f'{safe}--{mod_uuid[:8]}' if safe else mod_uuid
+
+    def _parent(self, game_key, *, mod_uuid=None, kind, create, game_name='', mod_name=''):
         root_name = 'SMM' if self.drive.namespace == 'production' else 'SMM-' + self.drive.namespace
         root = self._folder('root', 'root', root_name, create=create)
         versioned = self._folder(root, 'v2', 'Game Backups', create=create)
-        account = self._folder(versioned, 'a:' + stable_key(self.account), 'Account', create=create)
-        game = self._folder(account, 'g:' + stable_key(game_key), game_key, create=create)
+        account = self._folder(versioned, 'a:' + stable_key(self.account), self._account_label(), create=create)
+        game = self._folder(account, 'g:' + stable_key(game_key), self._game_label(game_key, game_name), create=create)
+        if kind == 'game':
+            return game
         if kind == 'manifest':
-            return self._folder(game, 'manifests', 'Manifests', create=create)
-        if kind not in ('archive', 'receipt') or not mod_uuid:
+            return self._folder(game, 'manifests', 'Batches', create=create)
+        if kind not in ('mod', 'archive', 'receipt') or not mod_uuid:
             raise ValueError('archive and receipt objects need a Mod')
         mods = self._folder(game, 'mods', 'Mods', create=create)
-        mod = self._folder(mods, 'm:' + stable_key(mod_uuid), mod_uuid, create=create)
+        mod = self._folder(mods, 'm:' + stable_key(mod_uuid), self._mod_label(mod_uuid, mod_name), create=create)
+        if kind == 'mod':
+            return mod
         return self._folder(mod, kind, 'Archives' if kind == 'archive' else 'Versions', create=create)
 
     def _asset(self, kind, game_key, mod_uuid, digest):
@@ -142,6 +184,15 @@ class GameRepository:
         return {'scope': self.scope, 'asset': self._asset(kind, game_key, mod_uuid, sha256),
                 'type': kind, 'sha256': sha256, 'md5': md5, 'size': str(size)}
 
+    @staticmethod
+    def _mime_matches(kind, actual):
+        expected = MIMES[kind]
+        if actual == expected:
+            return True
+        if kind == 'cover' and isinstance(actual, str) and actual != FOLDER and actual.startswith('image/'):
+            return True
+        return False
+
     def _read_row(self, file_id, kind, parent, game_key, mod_uuid, *, expected=None):
         if not _object_id(file_id):
             raise TransferError('云端文件 ID 无效。')
@@ -150,7 +201,7 @@ class GameRepository:
             raise TransferError('云端备份对象缺失。', code='REMOTE_OBJECT_MISSING')
         props = row.get('appProperties') or {}
         digest, size, md5 = props.get('sha256'), props.get('size'), props.get('md5')
-        if (row.get('id') != file_id or row.get('parents') != [parent] or row.get('mimeType') != MIMES[kind]
+        if (row.get('id') != file_id or row.get('parents') != [parent] or not self._mime_matches(kind, row.get('mimeType'))
                 or props.get('scope') != self.scope or props.get('type') != kind or not _digest(digest)
                 or not isinstance(md5, str) or len(md5) != 32 or not all(c in '0123456789abcdef' for c in md5)
                 or not isinstance(size, str) or not size.isascii() or not size.isdecimal()
@@ -199,7 +250,7 @@ class GameRepository:
                 known = None
         return (rows[0]['id'] if rows else None), known
 
-    def _publish(self, path, kind, game_key, mod_uuid, parent, props, on_verifying, progress):
+    def _publish(self, path, kind, game_key, mod_uuid, parent, props, on_verifying, progress, *, display_name=None):
         key = 'v2-object:' + props['asset']
         prior = self.journal(key) or {}
         if prior.get('parent') and prior['parent'] != parent:
@@ -214,7 +265,8 @@ class GameRepository:
             if not reserved:
                 self.journal(key, {'id': file_id, 'parent': parent, 'offset': 0, 'verified': False})
             session_key = 'v2-upload:' + stable_key(self.scope, self.account, file_id)
-            metadata = {'name': props['asset'] + ('.zip' if kind == 'archive' else '.json'),
+            file_name = display_name or (props['asset'] + ('.zip' if kind == 'archive' else '.json'))
+            metadata = {'name': file_name,
                         'mimeType': MIMES[kind], 'parents': [parent], 'appProperties': props}
             last_offset = prior.get('offset', 0) if reserved else 0
             last_write = time.monotonic()
@@ -277,7 +329,7 @@ class GameRepository:
             raise TransferError('备份元数据账户、游戏或格式不符。')
         return value
 
-    def _commit_json(self, kind, game_key, mod_uuid, parent, content):
+    def _commit_json(self, kind, game_key, mod_uuid, parent, content, *, display_name=None):
         data = json_bytes(content)
         if len(data) > METADATA_LIMIT:
             raise TransferError('云端元数据超过写入限制。')
@@ -287,14 +339,18 @@ class GameRepository:
             props = self._properties(kind, game_key, mod_uuid, size=len(data),
                                      sha256=hashlib.sha256(data).hexdigest(),
                                      md5=hashlib.md5(data, usedforsecurity=False).hexdigest())
-            file_id = self._publish(path, kind, game_key, mod_uuid, parent, props, lambda: None, lambda _: None)
+            file_id = self._publish(path, kind, game_key, mod_uuid, parent, props,
+                                    lambda: None, lambda _: None, display_name=display_name)
         if self._get_json(file_id, kind, parent, game_key, mod_uuid) != json.loads(data):
             raise TransferError('远端元数据读回与待提交内容不一致。')
         return file_id
 
     def publish_mod(self, task, sealed, *, on_remote_verify=lambda: None,
-                    on_commit=lambda: None, progress=lambda _: None):
+                    on_commit=lambda: None, progress=lambda _: None,
+                    game_name='', mod_name=''):
         game_key, mod_uuid, source_revision = (task[key] for key in ('game_key', 'mod_uuid', 'source_revision'))
+        game_name = game_name or task.get('game_name', '')
+        mod_name = mod_name or task.get('mod_name', '')
         if ((game_key, mod_uuid, source_revision) != (sealed.game_key, sealed.mod_uuid, sealed.source_revision)
                 or not isinstance(sealed.manifest, dict)):
             raise TransferError('本地封存件身份与 Mod 任务不符。', code='VERIFY_FAILED')
@@ -305,9 +361,13 @@ class GameRepository:
             raise TransferError('本地封存件已丢失或不可读。', code='VERIFY_FAILED') from None
         if (size, sha256) != (sealed.archive_bytes, sealed.archive_sha256):
             raise TransferError('本地封存件已损坏或发生变化。', code='VERIFY_FAILED')
-        parent = self._parent(game_key, mod_uuid=mod_uuid, kind='archive', create=True)
+        parent = self._parent(game_key, mod_uuid=mod_uuid, kind='archive', create=True,
+                              game_name=game_name, mod_name=mod_name)
         props = self._properties('archive', game_key, mod_uuid, size=size, sha256=sha256, md5=md5)
-        archive_id = self._publish(sealed.path, 'archive', game_key, mod_uuid, parent, props, on_remote_verify, progress)
+        archive_label = safe_drive_label(mod_name or mod_uuid, 36) or mod_uuid[:36]
+        archive_name = f'{archive_label}--{sha256[:12]}.zip'
+        archive_id = self._publish(sealed.path, 'archive', game_key, mod_uuid, parent, props,
+                                   on_remote_verify, progress, display_name=archive_name)
         try:
             after = sealed.path.stat()
         except OSError:
@@ -321,8 +381,12 @@ class GameRepository:
                    'archive': {'id': archive_id, 'sha256': sha256, 'size': size, 'md5': md5,
                                'source_bytes': sealed.source_bytes, 'member_count': sealed.member_count,
                                'format_version': sealed.archive_format_version, 'manifest': sealed.manifest}}
-        directory = self._parent(game_key, mod_uuid=mod_uuid, kind='receipt', create=True)
-        receipt_id = self._commit_json('receipt', game_key, mod_uuid, directory, receipt)
+        directory = self._parent(game_key, mod_uuid=mod_uuid, kind='receipt', create=True,
+                                 game_name=game_name, mod_name=mod_name)
+        rev8 = (source_revision or sha256)[:8]
+        receipt_name = f'v-{_utc_stamp()}--{rev8}.json'
+        receipt_id = self._commit_json('receipt', game_key, mod_uuid, directory, receipt,
+                                       display_name=receipt_name)
         return {'receipt_id': receipt_id, 'archive_id': archive_id, 'receipt': receipt}
 
     def _verify_receipt(self, game_key, mod_uuid, receipt_id):
@@ -367,14 +431,16 @@ class GameRepository:
             result.append(entry)
         return sorted(result, key=lambda entry: entry['task_id'])
 
-    def publish_manifest(self, batch, tasks):
+    def publish_manifest(self, batch, tasks, *, game_name=''):
         game_key = batch['game_key']
+        game_name = game_name or batch.get('game_name', '')
         if batch.get('account_key', self.account) != self.account:
             raise TransferError('游戏批次的账户不匹配。')
         content = {'schema': SCHEMA, 'kind': 'manifest', 'account': self.account, 'game_key': game_key,
                    'batch_id': batch['batch_id'], 'tasks': self._manifest_items(game_key, tasks)}
-        directory = self._parent(game_key, kind='manifest', create=True)
-        return self._commit_json('manifest', game_key, None, directory, content)
+        directory = self._parent(game_key, kind='manifest', create=True, game_name=game_name)
+        manifest_name = f"batch-{_utc_stamp()}--{str(batch['batch_id'])[:8]}.json"
+        return self._commit_json('manifest', game_key, None, directory, content, display_name=manifest_name)
 
     def list_manifests(self, game_key):
         """Return cloud history objects. Call read_manifest to establish recoverability."""
@@ -416,3 +482,292 @@ class GameRepository:
             else:
                 os.link(local, target)
         return receipt
+
+    def _upsert_sidecar(self, parent, filename, kind, content):
+        data = json_bytes(content)
+        if len(data) > METADATA_LIMIT:
+            raise TransferError('云端元数据超过写入限制。')
+        digest = hashlib.sha256(data).hexdigest()
+        md5 = hashlib.md5(data, usedforsecurity=False).hexdigest()
+        existing = [
+            row for row in self._find(parent, 'sidecar', filename)
+            if (row.get('appProperties') or {}).get('scope') == self.scope
+        ]
+        for row in existing:
+            if (row.get('appProperties') or {}).get('sha256') == digest:
+                return {'file_id': row['id'], 'created': False, 'updated': False, 'name': filename}
+        props = {
+            'scope': self.scope,
+            'type': kind,
+            'sidecar': filename,
+            'sha256': digest,
+            'md5': md5,
+            'size': str(len(data)),
+        }
+        file_id = self._call(self.drive.reserve_id)
+        if not _object_id(file_id):
+            raise TransferError('Google Drive 未提供有效的预留文件 ID。')
+        metadata = {
+            'name': filename,
+            'mimeType': 'application/json',
+            'parents': [parent],
+            'appProperties': props,
+        }
+        with self._temporary() as temp:
+            path = Path(temp) / filename
+            path.write_bytes(data)
+            returned = self._call(
+                self.drive.upload, path, metadata, file_id, None, lambda _: None, lambda _: None
+            )
+        if returned.get('id') != file_id:
+            raise TransferError('上传返回的文件 ID 与预留对象不一致。')
+        for old in existing:
+            if old['id'] != file_id:
+                self._call(self.drive.delete_file, old['id'])
+        return {'file_id': file_id, 'created': not existing, 'updated': bool(existing), 'name': filename}
+
+    def upsert_game_metadata(self, game_key, *, game_name='', app_id=None, extra=None):
+        parent = self._parent(game_key, kind='game', create=True, game_name=game_name)
+        content = {
+            'schema': SCHEMA,
+            'kind': 'game_meta',
+            'account': self.account,
+            'game_key': game_key,
+            'game_name': game_name or '',
+            'app_id': app_id,
+        }
+        if isinstance(extra, dict):
+            content.update(extra)
+        return self._upsert_sidecar(parent, 'game.json', 'game_meta', content)
+
+    def upsert_mod_metadata(self, game_key, mod_uuid, *, mod_name='', game_name='', app_id=None, extra=None):
+        parent = self._parent(game_key, mod_uuid=mod_uuid, kind='mod', create=True,
+                              game_name=game_name, mod_name=mod_name)
+        content = {
+            'schema': SCHEMA,
+            'kind': 'mod_meta',
+            'account': self.account,
+            'game_key': game_key,
+            'mod_uuid': mod_uuid,
+            'mod_name': mod_name or '',
+            'game_name': game_name or '',
+            'app_id': app_id,
+        }
+        if isinstance(extra, dict):
+            content.update(extra)
+        return self._upsert_sidecar(parent, 'mod.json', 'mod_meta', content)
+
+    def list_batch_manifests(self, game_key):
+        return self.list_manifests(game_key)
+
+    def get_batch_manifest(self, file_id, game_key=None):
+        if game_key is not None:
+            return self.read_manifest(game_key, file_id)
+        if not _object_id(file_id):
+            raise TransferError('云端文件 ID 无效。')
+        row = self._call(self.drive.file, file_id)
+        if not row or row.get('trashed'):
+            raise TransferError('云端备份对象缺失。', code='REMOTE_OBJECT_MISSING')
+        props = row.get('appProperties') or {}
+        digest, size = props.get('sha256'), props.get('size')
+        if (props.get('scope') != self.scope or props.get('type') != 'manifest'
+                or not _digest(digest) or not isinstance(size, str) or not size.isdecimal()
+                or int(size) <= 0 or int(size) > METADATA_LIMIT):
+            raise TransferError('云端批次清单元数据无效。')
+        with self._temporary() as temp:
+            path = Path(temp) / 'manifest.json'
+            self._download(file_id, path, props)
+            try:
+                value = json.loads(path.read_bytes())
+            except (ValueError, OSError, RecursionError):
+                raise TransferError('云端备份元数据格式无效。') from None
+        if (not isinstance(value, dict) or value.get('schema') != SCHEMA
+                or value.get('kind') != 'manifest' or value.get('account') != self.account
+                or not isinstance(value.get('tasks'), list)):
+            raise TransferError('备份元数据账户、游戏或格式不符。')
+        return value
+
+    def delete_version_if_unreferenced(self, game_key, mod_uuid, receipt_id) -> dict:
+        referenced_by = []
+        for row in self.list_batch_manifests(game_key):
+            manifest = self.get_batch_manifest(row['id'])
+            for item in manifest.get('tasks') or ():
+                if not isinstance(item, dict):
+                    continue
+                if item.get('version_ref') == receipt_id or item.get('receipt_id') == receipt_id:
+                    referenced_by.append(manifest.get('batch_id') or row['id'])
+                    break
+        if referenced_by:
+            return {'deleted': False, 'code': 'VERSION_REFERENCED', 'referenced_by': referenced_by}
+
+        receipt_dir = self._parent(game_key, mod_uuid=mod_uuid, kind='receipt', create=False)
+        receipt = self._get_json(receipt_id, 'receipt', receipt_dir, game_key, mod_uuid)
+        archive_id = (receipt.get('archive') or {}).get('id') or ''
+        if archive_id:
+            from .current_repository import CurrentRepository
+
+            _, current = CurrentRepository(
+                self.drive, self.vault, self.account, self.journal, self.work
+            ).read_current(game_key, mod_uuid)
+            if current and current.get('asset', {}).get('id') == archive_id:
+                return {'deleted': False, 'code': 'CURRENT_ASSET_REFERENCED', 'referenced_by': []}
+
+        self._call(self.drive.delete_file, receipt_id)
+
+        archive_still_referenced = False
+        if archive_id:
+            remaining = [
+                row for row in self._find(receipt_dir, 'type', 'receipt')
+                if row['id'] != receipt_id and (row.get('appProperties') or {}).get('scope') == self.scope
+            ]
+            for rem in remaining:
+                rem_receipt = self._get_json(rem['id'], 'receipt', receipt_dir, game_key, mod_uuid)
+                if (rem_receipt.get('archive') or {}).get('id') == archive_id:
+                    archive_still_referenced = True
+                    break
+
+        archive_deleted = False
+        if archive_id and not archive_still_referenced:
+            self._call(self.drive.delete_file, archive_id)
+            archive_deleted = True
+
+        return {
+            'deleted': True,
+            'receipt_id': receipt_id,
+            'archive_deleted': archive_deleted,
+            'archive_id': archive_id,
+        }
+
+    def migrate_game_layout(self, game_key, *, app_id=None, game_name='', mod_names=None, dry_run=False) -> dict:
+        mod_names = dict(mod_names or {})
+        actions = []
+        rollback_actions = []
+        created_sidecars = []
+        renamed_count = 0
+        skipped_count = 0
+
+        try:
+            root_name = 'SMM' if self.drive.namespace == 'production' else 'SMM-' + self.drive.namespace
+            root_id = self._folder('root', 'root', root_name, create=False)
+            v2_id = self._folder(root_id, 'v2', 'Game Backups', create=False)
+            account_id = self._folder(v2_id, 'a:' + stable_key(self.account), self._account_label(), create=False)
+            game_id = self._folder(account_id, 'g:' + stable_key(game_key),
+                                   self._game_label(game_key, game_name), create=False)
+        except TransferError as exc:
+            if exc.code == 'REMOTE_OBJECT_MISSING':
+                return {
+                    'game_key': game_key,
+                    'dry_run': bool(dry_run),
+                    'actions': [],
+                    'created_sidecars': [],
+                    'renamed_count': 0,
+                    'skipped_count': 0,
+                    'rollback_plan': {'actions': [], 'created_sidecars': []},
+                }
+            raise
+
+        candidates = [
+            ('account', account_id, self._account_label()),
+            ('game', game_id, self._game_label(game_key, game_name)),
+        ]
+
+        manifests_found = self._find(game_id, 'folder', f'smm:{self.drive.namespace}:manifests', folder=True)
+        if manifests_found:
+            candidates.append(('manifests', manifests_found[0]['id'], 'Batches'))
+
+        matched_mods = []
+        mods_found = self._find(game_id, 'folder', f'smm:{self.drive.namespace}:mods', folder=True)
+        if mods_found:
+            mods_id = mods_found[0]['id']
+            prefix = f'smm:{self.drive.namespace}:m:'
+            mod_by_hash = {stable_key(uid): (uid, name) for uid, name in mod_names.items()}
+            for child in self._call(self.drive.children, [mods_id]):
+                self._check_cancel()
+                if child.get('trashed') or child.get('mimeType') != FOLDER:
+                    continue
+                marker = (child.get('appProperties') or {}).get('folder') or ''
+                if not marker.startswith(prefix):
+                    continue
+                mod_hash = marker[len(prefix):]
+                if mod_hash in mod_by_hash:
+                    uid, mname = mod_by_hash[mod_hash]
+                    matched_mods.append((uid, mname))
+                    candidates.append(('mod', child['id'], self._mod_label(uid, mname)))
+
+        for role, fid, target_name in candidates:
+            row = self._call(self.drive.file, fid)
+            if not row or row.get('trashed'):
+                continue
+            old_name = row.get('name') or ''
+            if old_name == target_name:
+                skipped_count += 1
+                actions.append({
+                    'file_id': fid,
+                    'role': role,
+                    'old_name': old_name,
+                    'new_name': target_name,
+                    'status': 'skipped',
+                })
+                continue
+            if not dry_run:
+                self._call(self.drive.rename_file, fid, target_name)
+            renamed_count += 1
+            entry = {
+                'file_id': fid,
+                'role': role,
+                'old_name': old_name,
+                'new_name': target_name,
+                'status': 'planned' if dry_run else 'renamed',
+            }
+            actions.append(entry)
+            rollback_actions.append({
+                'file_id': fid,
+                'role': role,
+                'old_name': old_name,
+                'new_name': target_name,
+            })
+
+        if not dry_run:
+            game_meta = self.upsert_game_metadata(game_key, game_name=game_name, app_id=app_id)
+            if game_meta.get('created'):
+                created_sidecars.append(game_meta['file_id'])
+            for uid, mname in matched_mods:
+                mod_meta = self.upsert_mod_metadata(
+                    game_key, uid, mod_name=mname, game_name=game_name, app_id=app_id
+                )
+                if mod_meta.get('created'):
+                    created_sidecars.append(mod_meta['file_id'])
+
+        rollback_plan = {
+            'actions': rollback_actions,
+            'created_sidecars': list(created_sidecars),
+        }
+        return {
+            'game_key': game_key,
+            'dry_run': bool(dry_run),
+            'actions': actions,
+            'created_sidecars': list(created_sidecars),
+            'renamed_count': renamed_count,
+            'skipped_count': skipped_count,
+            'rollback_plan': rollback_plan,
+        }
+
+    def rollback_layout(self, rollback_plan: dict) -> dict:
+        plan = rollback_plan.get('rollback_plan') if isinstance(rollback_plan, dict) and 'rollback_plan' in rollback_plan else rollback_plan
+        plan = plan if isinstance(plan, dict) else {}
+        restored_count = 0
+        deleted_sidecars = 0
+        for item in reversed(plan.get('actions') or ()):
+            fid = item.get('file_id')
+            old_name = item.get('old_name')
+            if fid and old_name is not None:
+                self._call(self.drive.rename_file, fid, old_name)
+                restored_count += 1
+        for sidecar_id in plan.get('created_sidecars') or ():
+            if sidecar_id:
+                self._call(self.drive.delete_file, sidecar_id)
+                deleted_sidecars += 1
+        return {
+            'restored_count': restored_count,
+            'deleted_sidecars': deleted_sidecars,
+        }

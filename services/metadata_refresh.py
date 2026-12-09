@@ -910,9 +910,10 @@ def refresh_steam_mod_metadata(
         new_path = folder
         renamed = False
         try:
-            new_path, renamed = rename_managed_folder_for_title(
-                folder, meta, library_root=root
-            )
+            from services.cloud_backup.metadata_projection import projection_for
+
+            if projection_for(database, mid) is None:
+                new_path, renamed = rename_managed_folder_for_title(folder, meta, library_root=root)
         except OSError as exc:
             _log_mod_refresh_failed(
                 mod_id=mid,

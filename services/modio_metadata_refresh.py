@@ -377,8 +377,10 @@ def refresh_modio_mod_metadata(
     database = db if db is not None else get_db()
 
     from services.path_lifecycle import resolve_refresh_folder
+    from services.cloud_backup.metadata_projection import projection_for
 
     folder = resolve_refresh_folder(mid, managed_path, db=database)
+    projected = projection_for(database, mid) is not None
 
     if not allow_official_sync or database.is_official_metadata_synced(mid):
         title = folder.name
@@ -526,7 +528,7 @@ def refresh_modio_mod_metadata(
         target_probe = (folder.parent / desired).resolve()
         skip_rename_same_mod_duplicate = False
         if (
-            desired
+            not projected and desired
             and desired != folder.name
             and target_probe.exists()
             and not _is_same_managed_directory(folder, target_probe)
@@ -572,7 +574,7 @@ def refresh_modio_mod_metadata(
 
         new_path = folder
         renamed = False
-        if skip_rename_same_mod_duplicate:
+        if projected or skip_rename_same_mod_duplicate:
             new_path = folder
             renamed = False
         else:

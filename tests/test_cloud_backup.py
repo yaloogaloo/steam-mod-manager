@@ -74,6 +74,17 @@ class FakeDrive:
     def file(self, file_id):
         return self.rows.get(file_id)
 
+    def rename_file(self, file_id, new_name):
+        row = self.rows.get(file_id)
+        if not row:
+            raise CloudError('file not found')
+        row['name'] = new_name
+        return dict(row)
+
+    def delete_file(self, file_id):
+        self.rows.pop(file_id, None)
+        self.bytes.pop(file_id, None)
+
     def upload(self, path, metadata, file_id, url, persist, progress):
         self.uploads += 1
         self.bytes[file_id] = Path(path).read_bytes()

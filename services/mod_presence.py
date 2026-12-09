@@ -303,6 +303,12 @@ def deployment_capability(
             source_kind=SOURCE_WORKSHOP,
             reason="workshop_source_missing",
         )
+    from services.cloud_backup.current_index import has_current
+
+    if row and has_current(database, mid, by_pk=True):
+        return DeploymentCapability(
+            allowed=True, source_available=True, source_kind='cloud', reason=''
+        )
     if live:
         return DeploymentCapability(
             allowed=True,

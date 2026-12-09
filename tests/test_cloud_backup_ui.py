@@ -1,4 +1,4 @@
-"""Render the bundled SMM cloud page using the real Qt WebEngine window."""
+"""Render the bundled SMM game-first Cloud Backup V2 page using the real Qt WebEngine window."""
 import json
 import os
 from pathlib import Path
@@ -29,38 +29,56 @@ def test_cloud_workspace_actual_render(worlds, viewport, tmp_path):
     try:
         wait_until(window, "typeof S!=='undefined' && !!S.snapshot")
         evaluate(window, "$('cloud-nav').click()")
-        wait_until(window, "S.space==='cloud' && $('cloud-assets-body').textContent.includes('Synthetic test case')")
+        wait_until(window, "S.space==='cloud' && $('v2-mods-body').textContent.includes('Synthetic test case')")
         controller = window.bridge.cloud
         controller.connection = 'connected'
         controller.user = 'synthetic@example.test'
         controller.quota = {'limit': '10737418240', 'usage': '5368709120'}
         controller.root_id = 'synthetic'
         controller.account = 'fixture'
-        wait_until(window, "$('cloud-assets-body').querySelector('[data-cloud-upload]') !== null")
+        evaluate(window, "refreshCloud(true)")
+        wait_until(window, "$('v2-mods-body').querySelector('[data-v2-mod-backup]') !== null && !$('v2-btn-full').disabled")
+        assert evaluate(window, "$('v2-kpi-local').textContent") == '1'
+        assert evaluate(window, "$('v2-kpi-pending').textContent") == '1'
+        assert evaluate(window, "$('v2-kpi-backed-up').textContent") == '0'
+        assert evaluate(window, "$('v2-kpi-failed').textContent") == '0'
+        # 3-row UI/UX invariants: single game switcher, circular coverage ring, no 3rd goto-tasks button,
+        # contextual hidden #v2-backup-selected, 8-col Mod table, 4-col Task table, no nested v-scroll
+        assert evaluate(window, "$('v2-game-select') === null && Boolean($('v2-game-title').textContent.trim()) && Boolean($('v2-game-sub').textContent.trim())")
+        assert evaluate(window, "$('v2-btn-goto-tasks') === null && $('v2-compact-kpi') === null && $('v2-kpi-cloud-bytes') === null")
+        assert evaluate(window, "$('v2-kpi-coverage-ring') !== null && $('v2-kpi-coverage-ring-text').textContent.trim() === '0%'")
+        assert evaluate(window, "$('v2-backup-selected').hidden === true")
+        assert evaluate(window, "$('cloud-usage').textContent.includes('/') && $('v2-storage-smm').textContent.trim() !== ''")
+        assert evaluate(window, "$('v2-mods-table').querySelectorAll('thead th').length") == 8
+        assert evaluate(window, "$('v2-task-table').querySelectorAll('thead th').length") == 4
+        assert evaluate(window, "!$('v2-hero-card').hidden && !$('cloud-ctrl-overview').hidden && $('cloud-ctrl-tasks').hidden")
+        assert evaluate(window, "$('v2-pause').hidden && $('v2-resume').hidden && $('v2-cancel').hidden && $('v2-retry-failed').hidden")
+        assert evaluate(window, "(() => { const el = $('cloud-view-overview').querySelector('.cloud-table-scroll'); return getComputedStyle(el).maxHeight === 'none' && el.scrollHeight <= el.clientHeight + 1; })()")
         dpr = evaluate(window, 'window.devicePixelRatio')
+        prefix = os.environ.get('SMM_CLOUD_UI_EVIDENCE')
+        destination = Path(prefix) if prefix else tmp_path
+        destination.mkdir(parents=True, exist_ok=True)
         for theme in ('dark', 'light'):
             controller.queue.prefs({'light_theme': theme == 'light'})
+            evaluate(window, "refreshCloud(true)")
             wait_until(window, f"$('cloud-space').dataset.theme==={json.dumps(theme)}")
-            QTest.qWait(500)
+            QTest.qWait(400)
             metrics = json.loads(evaluate(window, """JSON.stringify({
                 panel: $('cloud-space').getBoundingClientRect().height,
-                scroll: $('cloud-space').querySelector('.cloud-table-scroll').getBoundingClientRect().width,
-                buttonWidths: [...$('cloud-assets-body').querySelectorAll('button')].map(b => [
+                scroll: $('cloud-view-overview').querySelector('.cloud-table-scroll').getBoundingClientRect().width,
+                buttonWidths: [...$('v2-mods-body').querySelectorAll('[data-v2-mod-backup]')].map(b => [
                     b.getBoundingClientRect().width, b.scrollWidth, b.clientWidth,
-                    b.getBoundingClientRect().right, $('cloud-space').querySelector('.cloud-table-scroll').getBoundingClientRect().right
+                    b.getBoundingClientRect().right, $('cloud-view-overview').querySelector('.cloud-table-scroll').getBoundingClientRect().right
                 ]),
                 hidden: document.querySelector('.workspace').hidden,
                 background: getComputedStyle($('app')).getPropertyValue('--bg').trim(),
                 dpr: window.devicePixelRatio
             })"""))
             assert metrics['panel'] > 200 and metrics['scroll'] > 700
-            assert metrics['hidden'] and len(metrics['buttonWidths']) == 2
+            assert metrics['hidden'] and len(metrics['buttonWidths']) == 1
             assert metrics['background'] == ('#f2f5f4' if theme == 'light' else '#151c20')
             assert all(width > 34 and scroll <= client and right < edge
                        for width, scroll, client, right, edge in metrics['buttonWidths'])
-            prefix = os.environ.get('SMM_CLOUD_UI_EVIDENCE')
-            destination = Path(prefix) if prefix else tmp_path
-            destination.mkdir(parents=True, exist_ok=True)
             filename = destination / f'{viewport[0]}x{viewport[1]}-{theme}-dpr{dpr}.png'
             frame = window.grab()
             pixels = frame.toImage()
@@ -69,18 +87,32 @@ def test_cloud_workspace_actual_render(worlds, viewport, tmp_path):
             assert len(colors) > 20, 'Qt compositor captured a blank or unpainted frame'
             assert frame.save(str(filename))
             filename.with_suffix('.json').write_text(json.dumps(metrics, indent=2), encoding='utf-8')
-        controller.queue.download('fixture', 'task-1', {'direction': 'download', 'id': 'fixture',
-                                                       'name': 'Synthetic long download ZIP 测试.zip', 'size': 1000})
-        controller.queue.status('fixture', 'task-1', status='downloading', progress=450)
-        evaluate(window, "$('cloud-tab-tasks').click()")
-        assert evaluate(window, "!$('cloud-view-tasks').hidden && $('cloud-view-assets').hidden")
-        wait_until(window, "$('cloud-tasks-body').querySelector('progress')?.value===450")
+        # Create a synthetic V2 batch so the Tasks tab renders live task rows
+        batch_id = controller._v2_engine().store.create('fixture', 480, 'ui-render-req', mode='full')
+        evaluate(window, "$('cloud-tab-tasks').click(); refreshCloud(true);")
+        assert evaluate(window, "!$('cloud-view-tasks').hidden && $('cloud-view-overview').hidden && !$('v2-hero-card').hidden && !$('cloud-ctrl-tasks').hidden && $('cloud-ctrl-overview').hidden")
+        wait_until(window, "$('v2-tasks-body').querySelector('progress') !== null")
+        assert evaluate(window, "$('v2-tasks-body').querySelectorAll('tr:not(.cloud-detail) td').length") == 4
+        assert evaluate(window, "$('v2-tasks-tab-badge').textContent === '排队中'")
+        assert evaluate(window, "!$('v2-pause').hidden && !$('v2-cancel').hidden && $('v2-resume').hidden")
+        evaluate(window, "$('v2-tasks-body').querySelector('[data-v2-task-expand]').click()")
+        assert evaluate(window, "$('v2-tasks-body').querySelector('tr.cloud-detail') !== null")
         QTest.qWait(130)
         assert window.grab().save(str(destination / f'{viewport[0]}x{viewport[1]}-tasks-dpr{dpr}.png'))
+        evaluate(window, "$('cloud-tab-failed').click()")
+        assert evaluate(window, "!$('cloud-view-failed').hidden && $('cloud-view-tasks').hidden")
+        # Mark synthetic batch completed so History tab renders real batch tree + full-batch restore button
+        with controller._v2_engine().store._connect() as conn:
+            conn.execute("UPDATE backup_batches SET state = 'COMPLETED', finished_at = created_at + 1 WHERE batch_id = ?", (batch_id,))
+            conn.execute("UPDATE backup_tasks SET task_state = 'COMPLETED', version_ref = 'ver-ui-1', archive_drive_id = 'drv-ui-1' WHERE batch_id = ?", (batch_id,))
+        evaluate(window, "$('cloud-tab-history').click(); refreshCloud(true);")
+        assert evaluate(window, "!$('cloud-view-history').hidden && $('cloud-view-failed').hidden")
+        wait_until(window, "$('v2-history-batches').querySelector('[data-v2-restore-batch]') !== null")
+        assert evaluate(window, "$('v2-history-batches').querySelectorAll('[data-v2-history-batch]').length") == 1
+        assert evaluate(window, "$('v2-history-batches').querySelectorAll('[data-v2-restore]').length") == 1
         evaluate(window, "$('library-nav').click()")
         assert evaluate(window, "$('cloud-space').hidden && !document.querySelector('.workspace').hidden")
     finally:
         window.close()
         window.deleteLater()
         app.processEvents()
-

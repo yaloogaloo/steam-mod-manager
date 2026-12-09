@@ -181,8 +181,22 @@ class _Job(QObject):
             items=[]
             with bridge.resources.bind():
                 from services.local_file_index import has_local_mod_payload
+                from services.cloud_backup.current_index import has_current
+                provider = getattr(bridge.adapter.db, 'cloud_assets', None)
                 for wid in self.ids:
                     asset=assets.get(wid);error=failed.get(wid)
+                    if not error and asset and provider and has_current(bridge.adapter.db, asset.internal_id):
+                        try:
+                            path = bridge.resources.validate(source_root(bridge, self.args['game']) / wid)
+                            pending = provider.notice_workshop(asset.internal_id, path)
+                            message = '有更新待上传' if pending else '实际内容未变化'
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            pending = False
+                            message = 'Steam 同步完成，云端内容指纹待核实：' + str(exc)
+                        items.append({'id':wid,'name':asset.name,'state':'updated' if pending else 'skipped',
+                                      'message':message,
+                                      'internal_id':asset.internal_id})
+                        continue
                     if not error and (not asset or not has_local_mod_payload(bridge.resources.validate(asset.managed_path),mod_id=asset.mod_pk,db=bridge.adapter.db)):
                         error='未形成已持久化的 Mod 身份与真实本体'
                     items.append({'id':wid,'name':asset.name if asset else 'Workshop '+wid,'state':'failed' if error else 'updated' if wid in updated else 'skipped' if wid in skipped else 'success','message':error or '身份与实际归档已重新读取确认','internal_id':asset.internal_id if asset and not error else None})

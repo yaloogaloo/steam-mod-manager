@@ -46,7 +46,11 @@ def ensure_other_file_list(bridge, asset) -> None:
     folder = Path(str(getattr(asset, 'managed_path', '') or ''))
     if not folder.is_dir():
         return
+    from services.cloud_backup.current_index import has_current
     from services.importers.source_files import persist_reconciled_managed_files
+
+    if has_current(bridge.adapter.db, asset.internal_id):
+        return
 
     try:
         persist_reconciled_managed_files(
@@ -112,6 +116,7 @@ class _Task(QRunnable):
 class LibraryBridge(QObject):
     response = Signal(str)
     offline_ready = Signal(str,object,object)
+    cloud_workspace_ready = Signal(str)
 
     def __init__(self, adapter, parent=None, *, resources=None):
         super().__init__(parent)
@@ -155,6 +160,11 @@ class LibraryBridge(QObject):
         self._oauth_import = None
         self._oauth_cancel = None
         self.cloud = init_cloud(self)
+        self.cloud_workspace_watch = None
+        if self.cloud is not None:
+            from frontend.cloud_workspace_watch import CloudWorkspaceWatch
+            self.cloud_workspace_watch = CloudWorkspaceWatch(self)
+            self.cloud_workspace_ready.connect(self.cloud_workspace_watch.arm, Qt.QueuedConnection)
 
     def _launch_offline(self,request_id,args,result):
         try:
@@ -178,7 +188,7 @@ class LibraryBridge(QObject):
         if self._closed:
             return
         try:
-            if operation not in {'bootstrap', 'library', 'detail', 'detail-preview', 'ensure-managed-files', 'cover', 'tags', 'acquisition','deployment','deployment-snapshots','registration-preview','workshop-scan','offline-preview','batch-share-preview','game-config','app-settings','game-path-check','mod-types','asset-management','conflict-report','batch-management','deregister-preview','archive-state','cloud-state'}:
+            if operation not in {'bootstrap', 'library', 'detail', 'detail-preview', 'ensure-managed-files', 'cover', 'tags', 'acquisition','deployment','deployment-snapshots','registration-preview','workshop-scan','offline-preview','batch-share-preview','game-config','app-settings','game-path-check','mod-types','asset-management','conflict-report','batch-management','deregister-preview','archive-state','cloud-state','cloud-asset-states'}:
                 raise PermissionError('Unsupported read capability')
             if len(arguments) > (400000 if operation in ('offline-preview','batch-management','batch-share-preview') else 2048) or len(request_id) > 100:
                 raise ValueError('Request too large')
@@ -216,18 +226,61 @@ class LibraryBridge(QObject):
         with self._lock:
             self._requests.discard(request_id)
 
+    @staticmethod
+    def _session_settings():
+        from PySide6.QtCore import QSettings
+        return QSettings('SteamModManager', 'WorkshopLibrary')
+
+    def _resolve_session_game(self, game):
+        from core.other_game_group import OTHER_GROUP_KEY, OTHER_GROUP_NAME, is_other_group_key
+
+        game_key = str(game or '').strip()
+        if not game_key:
+            return None
+        if is_other_group_key(game_key):
+            return OTHER_GROUP_KEY, '', OTHER_GROUP_NAME
+        if game_key == '0':
+            return '0', '', '未归属资产'
+        try:
+            app_id = int(game_key)
+        except (ValueError, TypeError):
+            return None
+        info = self.adapter.db.get_game(app_id)
+        if info is None:
+            return None
+        game_uuid = str(getattr(info, 'cloud_game_uuid', '') or '')
+        if not game_uuid and app_id < 0:
+            try:
+                with self.adapter.db._lock:
+                    row = self.adapter.db._conn.execute(
+                        'SELECT cloud_game_uuid FROM games WHERE app_id = ?', (app_id,)
+                    ).fetchone()
+                if row and row[0]:
+                    game_uuid = str(row[0])
+            except Exception:
+                game_uuid = ''
+        return str(app_id), game_uuid, (info.name or '')
+
     @Slot(str,str)
     def remember_session(self,game,space):
         # Session UI preferences are not Mod business commands. Only the normal
         # production window persists the original settings keys.
         if self._closed or not getattr(self.resources,'production',False) or not self.adapter.writable:return
-        if game!=self._game or space not in ('library','deployment','acquire'):return
-        from PySide6.QtCore import QSettings
-        info=self.adapter.db.get_game(int(game))
-        if info is None:return
-        settings=QSettings('SteamModManager','WorkshopLibrary')
-        settings.setValue('ui/game_filter',info.name)
-        settings.setValue('ui/page_index',{'acquire':0,'library':1,'deployment':2}[space])
+        resolved = self._resolve_session_game(game)
+        if resolved is None:
+            return
+        canonical_key, game_uuid, game_name = resolved
+        with self._lock:
+            if not self._game or canonical_key in {g.key for g in self.adapter.games()}:
+                self._game = canonical_key
+        settings = self._session_settings()
+        settings.setValue('ui/game_key', canonical_key)
+        settings.setValue('ui/game_uuid', game_uuid)
+        settings.setValue('ui/game_filter', game_name)
+        page_index = {'acquire': 0, 'library': 1, 'deployment': 2}.get(str(space or '').strip())
+        if page_index is not None:
+            settings.setValue('ui/page_index', page_index)
+        settings.sync()
 
     @Slot(str,str)
     def remember_registration(self,game,choices):
@@ -351,6 +404,10 @@ class LibraryBridge(QObject):
                 args['_full_sync']=action=='workshop-sync-all'
                 start_workshop(self,request_id,args)
             elif action == 'content-open':
+                from services.cloud_backup.current_index import has_current
+                if has_current(self.adapter.db, args['internal_id']):
+                    self.pool.start(_CommandTask(self,request_id,action,args))
+                    return
                 with self._lock,self.resources.bind():
                     self._command_game(args)
                     _,path=registration_managed(self,args)
@@ -359,6 +416,23 @@ class LibraryBridge(QObject):
                     raise RuntimeError('无法打开已验证的托管目录')
                 self._busy.discard(args['_busy_key'])
                 self.response.emit(json.dumps({'request':request_id,'result':{'success':True,'managed_path':str(path),'message':'已打开当前 Mod 托管目录'}}))
+            elif action == 'cloud-replace-zip':
+                from frontend import host_ops
+                from desktop.smm_runtime.pipe_session import IpcHostOps
+                if args.get('_host_drop_failed'):
+                    raise ValueError('无法读取拖放的本地 ZIP 文件。')
+                if args.get('_host_drop') and not isinstance(host_ops.get(), IpcHostOps):
+                    raise PermissionError('本地拖放必须由正式宿主提供源文件。')
+                chosen = args.get('_host_drop') or host_ops.get().pick_open_file(
+                    '替换当前 Mod 的云端资产', 'ZIP (*.zip)'
+                )
+                self._command_asset(args)
+                if not chosen:
+                    self._busy.discard(args['_busy_key'])
+                    self.response.emit(json.dumps({'request':request_id,'result':{'cancelled':True}}))
+                    return
+                args['_selected_source'] = str(self.resources.select_input(chosen))
+                self.pool.start(_CommandTask(self,request_id,action,args))
             elif action in ACQUISITION_ACTIONS:
                 start_acquisition(self,request_id,action,args)
             elif action in {'deploy', 'redeploy', 'undeploy'}:
@@ -728,6 +802,9 @@ class LibraryBridge(QObject):
                 'edit': edit, 'menu': []}
 
     def inspector_actions(self, asset, source_url):
+        from services.cloud_backup.current_index import has_current
+
+        published = has_current(self.adapter.db, asset.internal_id)
         # Use the raw persisted fact: DAL list/display fallbacks turn empty status
         # into not_deployed. That fallback must not choose an operation slot.
         with self.adapter.db._lock:
@@ -758,7 +835,8 @@ class LibraryBridge(QObject):
                 why = '该操作尚未完成可写迁移' if '只读预览' in why else why
             if key=='mod-deregister' and self.resources is not None and self.adapter.writable and identity_ok:
                 return {'id':key,'label':label,'icon':icon,'enabled':True,'reason':''}
-            if key in ('asset-management','tags','content-add','content-rescan','open-folder') and self.resources is not None and self.adapter.writable and identity_ok:
+            if key in ('asset-management','tags','content-add','content-rescan','open-folder',
+                       'cloud-replace-zip','cloud-publish-current','cloud-sync-workspace') and self.resources is not None and self.adapter.writable and identity_ok:
                 return {'id': key, 'label': label, 'icon': icon, 'enabled': True, 'reason': ''}
             if key in MOD_ACTIONS and self.adapter.writable and self.resources is not None and identity_ok:
                 why=''
@@ -767,14 +845,16 @@ class LibraryBridge(QObject):
                     elif key=='open-offline':
                         from services.offline.paths import resolve_offline_page
                         from services.info_asset_runtime import probe_offline_open
-                        if not resolve_offline_page(Path(asset.managed_path)) and not (lambda p: p.cache_hit or p.can_materialize)(probe_offline_open(asset.managed_path,mod_id=str(asset.mod_pk))):
+                        if not (asset.managed_path and resolve_offline_page(Path(asset.managed_path))) and not (lambda p: p.cache_hit or p.can_materialize)(probe_offline_open(asset.managed_path or None,mod_id=str(asset.mod_pk))):
                             why='未保存离线页面'
                     elif key=='save-offline' and source_platform not in ('steam','github','mod.io','modio'):why='此来源没有离线保存服务'
                     elif key=='import-offline' and source_platform!='nexus':why='旧版手动关联 HTML/MHTML 仅支持 Nexus'
                     elif key=='refresh-metadata':
                         platform=source_platform
                         if platform not in ('nexus','github','other','mod.io','modio','steam'):why='此来源没有原版元数据刷新服务'
-                    if key not in ('open-source','cover') and not Path(asset.managed_path).is_dir():why='托管目录缺失，需先补齐资源'
+                    if (not published and key not in ('open-source','cover','open-offline')
+                            and not (asset.managed_path and Path(asset.managed_path).is_dir())):
+                        why='托管目录缺失，需先补齐资源'
                 except Exception as exc:why=str(exc)
                 return {'id':key,'label':label,'icon':icon,'enabled':not bool(why),'reason':why}
             if key == 'edit' and self.adapter.writable and identity_ok:
@@ -829,6 +909,7 @@ class LibraryBridge(QObject):
         opening = '只读预览：尚未准入安全外部打开桥接'
         platform = str(row['platform'] or '').lower() if row else ''
         import_only = platform in ('nexus', 'other')
+        cloud_connected = self.cloud is not None and (published or self.cloud.client_configured)
         return {'state': state, 'primary': primary,
                 'undeploy': deploy_action('undeploy', '取消部署', 'package-minus') if state == 'deployed' else None,
                 'edit': action('edit', '编辑', 'pencil', '只读预览：编辑信息会写入 SQLite'),
@@ -837,7 +918,10 @@ class LibraryBridge(QObject):
                     action('open-folder', '打开资产目录', 'folder', '目录身份及路径未准入打开校验；' + opening),
                     action('open-offline', '打开离线页面', 'file-text', '离线打开可能触发 CAS 资源物化；当前只读桥接未开放'),
                     *([action('import-offline' if source_platform=='nexus' else 'save-offline', '导入离线网页' if source_platform=='nexus' else '保存离线网页', 'upload' if source_platform=='nexus' else 'download', '只读预览：离线保存或导入会写入资源')] if source_platform in ('nexus','steam','github','mod.io','modio') else []),
-                    action('content-add', '补齐本地内容', 'package', '只读模式：不允许归档写入'),
+                    action('cloud-replace-zip', '导入 / 替换 Mod 资产', 'package', '只读模式：不允许归档写入')
+                    if cloud_connected else action('content-add', '导入 Mod 本体', 'package', '只读模式：不允许归档写入'),
+                    *([action('cloud-publish-current', '将本地资产导入云端', 'upload', reason)] if cloud_connected and not published else []),
+                    *([action('cloud-sync-workspace', '上传编辑工作区', 'upload', reason)] if published else []),
                     action('content-rescan', '重新识别内容', 'refresh', '只读模式：不允许更新内容状态'),
                     action('asset-management', '文件、关系与用户标记', 'layers', '只读模式：不可修改文件、关系或标记'),
                     action('tags', '管理标签', 'tags', '只读预览：标签管理会写入 SQLite'),
@@ -847,6 +931,15 @@ class LibraryBridge(QObject):
                 ]}
 
     def execute(self, operation, args):
+        if operation == 'cloud-asset-states':
+            from services.cloud_backup.current_index import statuses
+            with self._lock:
+                self._command_game(args)
+                identities = {asset.internal_id for token, asset in self._assets.items()
+                              if self._snapshots.get(token) == self._generation}
+                return {uid: (row['status'] if row['status'] in ('SYNC_FAILED','UPLOADING','UPDATE_PENDING')
+                              else 'METADATA_PENDING' if row['metadata_pending'] else row['status'])
+                        for uid, row in statuses(self.adapter.db, identities).items()}
         if operation == 'cloud-state':
             from frontend.cloud_backup import cloud_state
             return cloud_state(self, args)
@@ -926,10 +1019,17 @@ class LibraryBridge(QObject):
                     'sync_public':bool(self.resources and self.resources.steam_public),
                     'sync_allowed':(not other_group) and bool(self.resources and (self.resources.steam_api_url or self.resources.steam_public) and self.adapter.writable)}
         if operation == 'bootstrap':
-            from PySide6.QtCore import QSettings
             from .registration_preferences import read as read_registration_preferences
-            preferences=QSettings('SteamModManager','WorkshopLibrary')
-            session={'game_name':preferences.value('ui/game_filter','',str),'page':preferences.value('ui/page_index',1,int)} if getattr(self.resources,'production',False) else {}
+            if getattr(self.resources, 'production', False):
+                preferences = self._session_settings()
+                session = {
+                    'game_key': preferences.value('ui/game_key', '', str) or '',
+                    'game_uuid': preferences.value('ui/game_uuid', '', str) or '',
+                    'game_name': preferences.value('ui/game_filter', '', str) or '',
+                    'page': preferences.value('ui/page_index', 1, int),
+                }
+            else:
+                session = {}
             return {'games': [asdict(g) for g in self.adapter.games()], 'readOnly': not self.adapter.writable,
                     'session':session,
                     'registrationPreferences':{g.key:read_registration_preferences(g.key) for g in self.adapter.games()},
@@ -965,10 +1065,13 @@ class LibraryBridge(QObject):
             _platform_label = {'steam': 'Steam', 'nexus': 'Nexus', 'github': 'GitHub',
                                'modio': 'mod.io', 'other': 'Other'}
             result, bindings = [], {}
+            from services.cloud_backup.current_index import statuses
+            cloud_states = statuses(self.adapter.db, (asset.internal_id for asset in assets))
             for asset in assets:
                 token = token_urlsafe(18)
                 bindings[token] = asset
                 row = rows[asset.mod_pk]
+                cloud_state = cloud_states.get(asset.internal_id, {})
                 source_label = (_platform_label.get(asset.platform.lower(), asset.platform) or '来源未知')
                 game_name = asset.game_name or str(row.get('game_name') or '') or '未命名游戏'
                 # 「其它」: card meta shows belonging game; source stays in source_platform.
@@ -997,8 +1100,10 @@ class LibraryBridge(QObject):
                     'type': type_label,
                     'size': row.get('local_size_bytes') if row.get('local_size_status') == 'ok' else None,
                     'deploy_state':row['deploy_status'],
-                    'deployed': asset.deployed, 'favorite': asset.favorite, 'status': asset.status,
-                    'content_status': row['content_status'],
+                    'deployed': asset.deployed, 'favorite': asset.favorite,
+                    'status': '' if cloud_state.get('published') and asset.status in ('待补齐内容', '目录缺失') else asset.status,
+                    'content_status': 'healthy' if cloud_state.get('published') else row['content_status'],
+                    'cloud_status': 'METADATA_PENDING' if cloud_state.get('metadata_pending') else cloud_state.get('status', ''),
                     **query_data[asset.mod_pk]})
             collections = []
             if not other_group:
@@ -1155,7 +1260,8 @@ class LibraryBridge(QObject):
         }
 
     def shutdown(self):
-        self._closed = True
+        if self.cloud_workspace_watch is not None:
+            self.cloud_workspace_watch.stop()
         if self.cloud is not None:
             self.cloud.stop()
         archive = getattr(self, '_archive_controller', None)
@@ -1172,5 +1278,8 @@ class LibraryBridge(QObject):
         # yet cleared its slot (deploy/register/archive bookkeeping).
         with self._lock:
             marked_busy = bool(self._busy or self._jobs)
-        cloud_idle = self.cloud is None or self.cloud.idle(0.05)
-        return pool_idle and jobs_idle and archive_idle and cloud_idle and not marked_busy
+        cloud_idle = self.cloud is None or self.cloud.idle(0.25)
+        ready = pool_idle and jobs_idle and archive_idle and cloud_idle and not marked_busy
+        if ready:
+            self._closed = True
+        return ready

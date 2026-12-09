@@ -49,6 +49,7 @@ class Member:
     name: str
     directory: bool
     size: int | None
+    encrypted: bool = False
 
 
 def _memory_job(process):
@@ -82,7 +83,11 @@ def _decode(source, arguments, sink, limit, cancel_check):
     from services.importers.archive import find_7z_executable
     seven = find_7z_executable()
     if not seven: raise ValueError('需要可用的 7-Zip 解码组件；未找到 7z/7zz，未宣称支持该归档')
-    command = [seven, *arguments, '-sccUTF-8', '-mmt=2', '-pSMM_NO_PASSWORD', '--', str(source)]
+    has_password_arg = any(str(arg).startswith('-p') for arg in arguments)
+    command = [seven, *arguments, '-sccUTF-8', '-mmt=2']
+    if not has_password_arg:
+        command.append('-pSMM_NO_PASSWORD')
+    command.extend(['--', str(source)])
     from services.business_resources import archive_decoder
     with archive_decoder(command, source):
         process = subprocess.Popen(command, executable=seven, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -130,12 +135,14 @@ def _decode(source, arguments, sink, limit, cancel_check):
         if close_job: close_job()
 
 
-def inspect_archive(source, *, max_bytes=MAX_BYTES, max_files=MAX_FILES, cancel_check=lambda: None):
+def inspect_archive(source, *, max_bytes=MAX_BYTES, max_files=MAX_FILES, cancel_check=lambda: None,
+                    allow_encrypted=False):
     source = Path(source)
     if not source.is_file(): raise ValueError('归档文件不存在：' + str(source))
     if source.stat().st_size > max_bytes: raise ValueError('输入归档超过限额')
     data = bytearray()
-    _decode(source, ['l', '-slt'], data.extend, 16 * 1024**2, cancel_check)
+    listing_limit = max(16 * 1024**2, min(int(max_files) * 1024, 128 * 1024**2))
+    _decode(source, ['l', '-slt'], data.extend, listing_limit, cancel_check)
     text = data.decode('utf8', errors='strict').replace('\r', '')
     header, separator, entries = text.partition('----------\n')
     fields = dict(line.split(' = ', 1) for line in header.splitlines() if ' = ' in line)
@@ -145,12 +152,12 @@ def inspect_archive(source, *, max_bytes=MAX_BYTES, max_files=MAX_FILES, cancel_
     if kind == 'zip':
         import zipfile
         with zipfile.ZipFile(source) as archive:
-            if any(stat.S_ISLNK(i.external_attr >> 16) or i.flag_bits & 1 for i in archive.infolist()):
+            if any(stat.S_ISLNK(i.external_attr >> 16) or (not allow_encrypted and i.flag_bits & 1) for i in archive.infolist()):
                 raise ValueError('不支持链接、特殊文件类型或加密归档')
     if kind in ('rar', 'rar5'):
         import rarfile
         with rarfile.RarFile(source) as archive:
-            if archive.needs_password(): raise ValueError('加密 RAR 归档不支持')
+            if not allow_encrypted and archive.needs_password(): raise ValueError('加密 RAR 归档不支持')
             if any(i.is_symlink() or getattr(i, 'file_redir', None) for i in archive.infolist()): raise ValueError('不支持 RAR 链接')
     members = []; seen = set(); directories=set(); files=set(); total = count = 0
     for record in entries.strip().split('\n\n'):
@@ -161,7 +168,8 @@ def inspect_archive(source, *, max_bytes=MAX_BYTES, max_files=MAX_FILES, cancel_
             props['Path'] = source.stem
         name = safe_member(props.get('Path', '')).as_posix(); key = name.casefold()
         mode = (props.get('Mode', '') + ' ' + props.get('Attributes', '')).split()
-        if (props.get('Encrypted') == '+' or props.get('Symbolic Link') or props.get('Hard Link')
+        encrypted = props.get('Encrypted') == '+'
+        if ((not allow_encrypted and encrypted) or props.get('Symbolic Link') or props.get('Hard Link')
             or any(len(m) >= 10 and m[0] in 'lbcps' for m in mode)):
             raise ValueError('不支持链接、特殊文件类型或加密归档：' + name)
         directory = props.get('Folder') == '+' or any(m.startswith('D') or m.startswith('d') for m in mode)
@@ -176,7 +184,7 @@ def inspect_archive(source, *, max_bytes=MAX_BYTES, max_files=MAX_FILES, cancel_
         count += not directory
         if len(seen) > max_files * 2 or count > max_files or total > max_bytes:
             raise ValueError('归档内容体积或文件数超过限额')
-        members.append(Member(name, directory, size))
+        members.append(Member(name, directory, size, encrypted=encrypted))
     if not any(not m.directory for m in members): raise ValueError('归档没有内容文件')
     return kind, members
 

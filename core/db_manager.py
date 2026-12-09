@@ -838,6 +838,8 @@ class DatabaseManager:
             self._migrate_games_table()
             self._migrate_mods_table()
             self.ensure_cloud_game_identity()
+            from services.cloud_backup.current_index import migrate as migrate_current_assets
+            migrate_current_assets(self._conn)
             self._backfill_witcher3_game_version()
             self._backfill_steam_platform_fields()
             self._backfill_workspace_ids()

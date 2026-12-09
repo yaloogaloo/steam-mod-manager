@@ -302,10 +302,13 @@ class ProductionResources(BusinessResources):
         if custom:strategy='custom_path'
         from services.deploy_rules.manifest import load_manifest
         row=self.db.get_mod_backup_row(entity.mod_pk)
-        if not row or not row.get('last_known_path'):raise PermissionError('Mod 缺少权威归档路径')
-        managed=self.validate(row['last_known_path'])
-        if managed==self.library or not managed.is_relative_to(self.library):
+        from services.cloud_backup.current_index import has_current
+        provider = getattr(self.db, 'cloud_assets', None) if has_current(self.db, internal_id) else None
+        if not row or (not row.get('last_known_path') and not provider):raise PermissionError('Mod 缺少权威归档路径')
+        legacy = self.validate(row['last_known_path']) if row.get('last_known_path') else None
+        if legacy is not None and (legacy==self.library or not legacy.is_relative_to(self.library)):
             raise PermissionError('Mod 归档不属于当前资源库')
+        managed = provider.deployment_manifest_dir(internal_id, legacy, ensure=scan) if provider else legacy
         if strategy=='warhammer3_pack':
             from services.steam_sync_junction import is_junction
             from services.wh3_activation import workshop_content_root
@@ -349,7 +352,7 @@ class ProductionResources(BusinessResources):
             self.validate_write(config.mod_path)
         else:
             from services.deploy import ModDeployer
-            context,error,_=ModDeployer(library_root=self.library,db=self.db)._resolve_context(internal_id,prepare_archives=False,for_undeploy=not require_payload)
+            context,error,_=ModDeployer(library_root=self.library,db=self.db)._resolve_context(internal_id,prepare_archives=False,for_undeploy=not require_payload,inspect_only=not scan)
             if context is None:raise PermissionError((error or {}).get('error','无法解析原部署策略 '+strategy))
         if scan and managed.is_dir():
             for path in managed.rglob('*'):self.validate(path)

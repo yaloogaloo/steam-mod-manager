@@ -271,7 +271,7 @@ def _zip_members(archive):
     return files
 
 
-def _check_nested(source, cancelled):
+def _check_nested(source, cancelled, *, require_decryption=False):
     if source.path.suffix.casefold() == '.zip' or zipfile.is_zipfile(_native(source.path)):
         with _zip_reader(source.path) as archive:
             members = _zip_members(archive)
@@ -290,37 +290,58 @@ def _check_nested(source, cancelled):
         check_cancel(cancelled)
 
     try:
-        _, members = inspect_archive(Path(_native(source.path)), max_bytes=MAX_EXPANDED_BYTES,
-                                     max_files=MAX_MEMBERS, cancel_check=stop)
+        native_path = Path(_native(source.path))
+        _, members = inspect_archive(native_path, max_bytes=MAX_EXPANDED_BYTES,
+                                     max_files=MAX_MEMBERS, cancel_check=stop,
+                                     allow_encrypted=True)
         files = [member for member in members if not member.directory]
-        remaining = MAX_EXPANDED_BYTES
-        for member in files:
-            check_cancel(cancelled)
-            actual = _decode(Path(_native(source.path)),
-                             ['x', '-so', '-spd', '-i!' + member.name.replace('/', os.sep)],
-                             lambda _block: None, min(remaining, member.size if member.size is not None else remaining),
-                             stop)
-            if member.size is not None and actual != member.size:
-                raise ArchiveError('VERIFY_FAILED', 'Decoded archive member length mismatch.')
-            remaining -= actual
+        if any(getattr(member, 'encrypted', False) for member in files):
+            if require_decryption:
+                raise ValueError('加密归档不支持按 internal_path 解密验证')
+            return tuple(member.name for member in files)
+        check_cancel(cancelled)
+        test_limit = max(16 * 1024**2, min(int(MAX_MEMBERS) * 1024, 128 * 1024**2))
+        _decode(native_path, ['t', '-p-', '-spd'], lambda _block: None, test_limit, stop)
         return tuple(member.name for member in files)
     except (CloudCancelled, ArchiveError):
         raise
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
-        raise ArchiveError('ARCHIVE_INVALID', 'Archive is damaged or its bounded decoder is unavailable.') from exc
+        raise ArchiveError('ARCHIVE_INVALID', f'{source.relative}: {exc}') from exc
 
 
 def _verify_package_coverage(mod, sources, cancelled):
+    entries_by_relative = {}
+    for entry in mod.bundle.files:
+        registered = mod.archives.get(entry.id)
+        if registered:
+            rel = _rel(registered[0])
+            entries_by_relative.setdefault(rel, []).append(entry)
+
+    single_zip_candidate = (
+        len(sources) == 1
+        and sources[0].stamp[2] > 0
+        and (sources[0].path.suffix.casefold() == '.zip' or zipfile.is_zipfile(_native(sources[0].path)))
+    )
+
     names = {}
     for source in sources:
-        if source.package or is_archive_path(source.path):
-            names[source.relative] = _check_nested(source, cancelled)
+        entries = entries_by_relative.get(source.relative, ())
+        has_internal_path = any(bool(entry.metadata.get('internal_path')) for entry in entries)
+        any_enabled = any(getattr(entry, 'is_selected', bool(entry.enabled)) for entry in entries)
+        if source.package:
+            if source.stamp[2] == 0 and not any_enabled and not has_internal_path:
+                continue
+            names[source.relative] = _check_nested(source, cancelled, require_decryption=has_internal_path)
+        elif single_zip_candidate:
+            names[source.relative] = _check_nested(source, cancelled, require_decryption=False)
+
     for entry in mod.bundle.files:
         registered = mod.archives.get(entry.id)
         internal = entry.metadata.get('internal_path')
         if registered and internal:
+            rel = _rel(registered[0])
             name = _rel(str(internal).rstrip('/\\'))
-            if not any(path == name or path.startswith(name + '/') for path in names[registered[0]]):
+            if rel not in names or not any(path == name or path.startswith(name + '/') for path in names[rel]):
                 raise ArchiveError('MISSING_RESOURCE', 'Original archive does not cover its registered member.')
     return names
 
@@ -367,7 +388,11 @@ def _write_bundle(sources, part, nested, cancelled):
                 member = zipfile.ZipInfo(PAYLOAD_PREFIX + source.relative, date_time=(1980, 1, 1, 0, 0, 0))
                 member.create_system = 3
                 member.external_attr = (stat.S_IFREG | 0o644) << 16
-                member.compress_type = zipfile.ZIP_STORED if source.relative in nested else zipfile.ZIP_DEFLATED
+                member.compress_type = (
+                    zipfile.ZIP_STORED
+                    if source.relative in nested or is_archive_path(source.path)
+                    else zipfile.ZIP_DEFLATED
+                )
                 with archive.open(member, 'w', force_zip64=True) as writer:
                     members.append(_read_source(source, writer, cancelled))
             archive.writestr(ZIP_MANIFEST, json_bytes(members))

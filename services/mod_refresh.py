@@ -287,15 +287,16 @@ def refresh_mod(
     from services.path_lifecycle import resolve_managed_folder
 
     database = db if db is not None else get_db()
+    from services.cloud_backup.metadata_projection import projection_for
     mid = str(mod_id or "").strip()
     plat = normalize_platform(platform)
 
     with lifecycle_scope("refresh"):
         folder = _resolve_refresh_folder(mid, managed_path, db=database)
 
-        local = reconcile_local_state(
-            mid, folder, library_root=library_root, db=database
-        )
+        projected = projection_for(database, mid) is not None
+        local = (LocalReconcileResult(mid, folder_present=False) if projected else
+                 reconcile_local_state(mid, folder, library_root=library_root, db=database))
 
         if not _should_attempt_official_sync(database, mid):
             logger.info(
@@ -303,7 +304,7 @@ def refresh_mod(
                 mid,
             )
             msg = "已刷新本地状态"
-            if not local.folder_present:
+            if not local.folder_present and not projected:
                 msg = "已刷新本地状态（Mod 目录缺失）"
             return ModRefreshResult(
                 mod_id=mid,
@@ -348,7 +349,7 @@ def refresh_mod(
                 )
             else:
                 # Nexus / GitHub / other — local only; mark synced if folder exists
-                if local.folder_present:
+                if local.folder_present or projected:
                     database.set_official_metadata_synced(mid, True)
                 return ModRefreshResult(
                     mod_id=mid,
@@ -391,9 +392,8 @@ def refresh_mod(
             )
             # Reconcile again after official writes (.info / rename / cover)
             final_path = provider_result.managed_path or folder
-            local = reconcile_local_state(
-                mid, final_path, library_root=library_root, db=database
-            )
+            if not projected:
+                local = reconcile_local_state(mid, final_path, library_root=library_root, db=database)
             return ModRefreshResult(
                 mod_id=mid,
                 success=True,

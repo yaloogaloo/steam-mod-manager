@@ -76,11 +76,20 @@ def archive_decoder(command, source):
     executable = find_7z_executable()
     if not executable or Path(command[0]).resolve()!=Path(executable).resolve():
         raise PermissionError('未获准入的归档解码器')
-    tail=['-sccUTF-8','-mmt=2','-pSMM_NO_PASSWORD','--',str(source)]
-    prefix=command[1:-len(tail)]
-    if command[-len(tail):]!=tail or not (prefix==['l','-slt'] or
-        (len(prefix)==4 and prefix[:3]==['x','-so','-spd'] and prefix[3].startswith('-i!'))):
-        raise PermissionError('归档解码仅允许受控列表或单成员输出')
+    tail = ['-sccUTF-8', '-mmt=2', '-pSMM_NO_PASSWORD', '--', str(source)]
+    test_tail = ['-sccUTF-8', '-mmt=2', '--', str(source)]
+    prefix = command[1:-len(tail)]
+    test_prefix = command[1:-len(test_tail)]
+    allowed = (
+        (command[-len(tail):] == tail and (
+            prefix == ['l', '-slt']
+            or prefix == ['t', '-spd']
+            or (len(prefix) == 4 and prefix[:3] == ['x', '-so', '-spd'] and prefix[3].startswith('-i!'))
+        ))
+        or (command[-len(test_tail):] == test_tail and test_prefix == ['t', '-p-', '-spd'])
+    )
+    if not allowed:
+        raise PermissionError('归档解码仅允许受控列表、完整性校验或单成员输出')
     scope=_scope.get()
     if scope:
         path=scope.resources.validate(source)
@@ -472,7 +481,10 @@ class BusinessResources:
         if config is None:
             raise PermissionError('缺少隔离游戏配置')
         strategy = resolve_deploy_type(info.app_id, config.deploy_type)
-        if strategy not in ('folder_copy', 'warhammer3_pack'):
+        from services.cloud_backup.current_index import has_current
+        provider = getattr(self.db, 'cloud_assets', None) if has_current(self.db, internal_id) else None
+        cloud_anno = provider is not None and info.app_id == 916440 and strategy == 'anno_1800'
+        if strategy not in ('folder_copy', 'warhammer3_pack') and not cloud_anno:
             raise PermissionError('该部署策略尚未完成隔离验收，拒绝执行')
         if not self.path('config/game_capabilities.json').is_file():
             raise PermissionError('缺少隔离能力配置，拒绝读取生产默认值')
@@ -529,7 +541,8 @@ class BusinessResources:
                     for path in base.rglob('*'):
                         self.validate(path)
         from services.deploy_rules.manifest import load_manifest
-        manifest = load_manifest(Path(managed)) if scan or strategy == 'warhammer3_pack' else None
+        manifest = load_manifest(provider.deployment_manifest_dir(internal_id, managed)
+                                 if provider else Path(managed)) if scan or strategy == 'warhammer3_pack' else None
         if manifest is not None:
             if strategy == 'warhammer3_pack' and manifest.files:
                 raise PermissionError('WH3 历史复制 manifest 的备份恢复尚未准入，请先处理旧部署记录')

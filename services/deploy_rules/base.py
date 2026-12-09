@@ -81,6 +81,7 @@ class DeployContext:
     # Extracted archive trees only. Outer managed files stay on content_root
     # and are never copied into this overlay.
     extract_overlay_roots: tuple[Path, ...] = ()
+    ownership_root: Path | None = None
 
     def content_root(self) -> Path:
         """Directory whose files are copied (may be an extract staging folder)."""
@@ -89,6 +90,9 @@ class DeployContext:
     def library_folder(self) -> Path:
         """Original managed Mod folder under the library."""
         return Path(self.managed_path) if self.managed_path is not None else Path(self.source)
+
+    def manifest_folder(self) -> Path:
+        return self.ownership_root if self.ownership_root is not None else self.library_folder()
 
 
 @dataclass

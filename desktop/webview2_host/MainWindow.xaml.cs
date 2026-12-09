@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -22,15 +23,16 @@ public partial class MainWindow : Window
     bool _ipcEnded;
     bool _pageReady;
     bool _closing;
+    bool _closingInProgress;
     bool _readerStop;
     bool _probeStarted;
     bool _viewportMatched;
-    bool _closeRetryScheduled;
     bool _shutdownAccepted;
     string? _handshakeError;
     string? _processFailed;
     Dictionary<string, object?>? _chrome;
     ManualResetEventSlim? _shutdownReply;
+    TaskCompletionSource<bool>? _shutdownReplyTcs;
 
     public MainWindow(HostOptions options)
     {
@@ -70,6 +72,58 @@ public partial class MainWindow : Window
             if (WebView.ActualWidth < 2 || WebView.ActualHeight < 2)
                 HostLog.Write("webview-zero-size", null, SurfaceFields());
         };
+    }
+
+    async Task<string> ResolveCloudDropAsync(string message)
+    {
+        JsonNode? envelope;
+        try { envelope = JsonNode.Parse(message); }
+        catch (JsonException) { return message; }
+        if (envelope is not JsonObject request || request["params"] is not JsonObject parameters
+            || parameters["action"]?.ToString() != "cloud-replace-zip")
+            return message;
+        JsonObject arguments;
+        try { arguments = JsonNode.Parse(parameters["arguments"]?.ToString() ?? "") as JsonObject ?? new(); }
+        catch (JsonException) { return message; }
+        arguments.Remove("_host_drop");
+        if (arguments.Remove("dropFile"))
+        {
+            arguments["_host_drop_failed"] = true;
+            string? objectId = null;
+            var web = WebView.CoreWebView2;
+            try
+            {
+                var evaluated = await web.CallDevToolsProtocolMethodAsync("Runtime.evaluate",
+                    JsonSerializer.Serialize(new { expression =
+                        "(() => { const file = window.__smmZipDrop; delete window.__smmZipDrop; return file; })()" }));
+                using var result = JsonDocument.Parse(evaluated);
+                if (result.RootElement.GetProperty("result").TryGetProperty("objectId", out var value))
+                {
+                    objectId = value.GetString();
+                    var fileInfo = await web.CallDevToolsProtocolMethodAsync("DOM.getFileInfo",
+                        JsonSerializer.Serialize(new { objectId }));
+                    using var file = JsonDocument.Parse(fileInfo);
+                    var path = file.RootElement.GetProperty("path").GetString();
+                    if (path is not null && Path.IsPathFullyQualified(path) &&
+                        Path.GetExtension(path).Equals(".zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        arguments["_host_drop"] = path;
+                        arguments.Remove("_host_drop_failed");
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is COMException or InvalidOperationException or JsonException
+                                       or KeyNotFoundException or ArgumentException) { }
+            finally
+            {
+                if (objectId is not null)
+                    try { await web.CallDevToolsProtocolMethodAsync("Runtime.releaseObject",
+                        JsonSerializer.Serialize(new { objectId })); }
+                    catch (Exception ex) when (ex is COMException or InvalidOperationException) { }
+            }
+        }
+        parameters["arguments"] = arguments.ToJsonString();
+        return request.ToJsonString();
     }
 
     async void OnLoaded(object sender, RoutedEventArgs e)
@@ -187,7 +241,7 @@ public partial class MainWindow : Window
         };
         WebView.CoreWebView2.DOMContentLoaded += (_, _) =>
             HostLog.Write("dom-loaded", WebView.CoreWebView2.Source);
-        WebView.CoreWebView2.WebMessageReceived += (_, args) =>
+        WebView.CoreWebView2.WebMessageReceived += async (_, args) =>
         {
             if (!IsAllowedNavigation(args.Source))
                 return;
@@ -199,6 +253,7 @@ public partial class MainWindow : Window
                 HostLog.Write("frontend", diag.GetValueOrDefault("kind")?.ToString(), diag);
                 return;
             }
+            text = await ResolveCloudDropAsync(text);
             var bytes = System.Text.Encoding.UTF8.GetBytes(text);
             var oauth = OAuthId(text, "id");
             if (oauth is not null)
@@ -554,13 +609,15 @@ public partial class MainWindow : Window
                 var name = message.TryGetValue("name", out var evt) ? evt.GetString() : "";
                 if (kind.GetString() == "res" && id == "shutdown")
                 {
-                    _shutdownAccepted = message.TryGetValue("ok", out var ok) && ok.ValueKind == JsonValueKind.True
+                    var accepted = message.TryGetValue("ok", out var ok) && ok.ValueKind == JsonValueKind.True
                         && message.TryGetValue("result", out var result)
                         && result.ValueKind == JsonValueKind.Object
                         && result.TryGetProperty("closed", out var closed)
                         && closed.ValueKind == JsonValueKind.True;
-                    HostLog.Write("shutdown-reply", _shutdownAccepted ? "closed" : "busy");
+                    _shutdownAccepted = accepted;
+                    HostLog.Write("shutdown-reply", accepted ? "closed" : "busy");
                     _shutdownReply?.Set();
+                    Interlocked.Exchange(ref _shutdownReplyTcs, null)?.TrySetResult(accepted);
                     continue;
                 }
                 // BeginInvoke: OnClosing may be waiting on the UI thread for shutdown-reply.
@@ -621,6 +678,7 @@ public partial class MainWindow : Window
             _ipcReady = false;
             _pendingWebMessages.Clear();
         }
+        Interlocked.Exchange(ref _shutdownReplyTcs, null)?.TrySetResult(true);
         Dispatcher.BeginInvoke(() =>
         {
             if (_closing || WebView.CoreWebView2 is null) return;
@@ -811,6 +869,74 @@ public partial class MainWindow : Window
                 return;
             }
 
+            if (_options.Scenario == "cloud-v2-e2e")
+            {
+                if (string.IsNullOrEmpty(_options.IsolatedRoot))
+                    throw new InvalidOperationException("cloud-v2-e2e probe requires an isolated root.");
+                await EvalVoid("window.__smmScenario=null;$('cloud-nav').click();" +
+                    "void (async()=>{" +
+                    "const deadline=Date.now()+20000;" +
+                    "while(Date.now()<deadline&&!(cloudView.state?.v2?.enabled&&cloudView.state?.connection==='connected'&&!$('cloud-space').hidden&&(cloudResolveAppId()||cloudView.state?.v2?.game?.app_id))){await refreshCloud(true);await new Promise(r=>setTimeout(r,250));}" +
+                    "const selectedGame=String(cloudResolveAppId()||cloudView.state?.v2?.game?.app_id||'');" +
+                    "const st0=await rpc('cloud-state',{app_id:selectedGame});" +
+                    "const gameTitle=($('v2-game-title')?.textContent||'').trim();" +
+                    "const gameCount=$('game')?.options?.length||(cloudView.state?.v2?.games||[]).length;" +
+                    "const noDupGameSelect=!$('v2-game-select');" +
+                    "const noGotoTasks=!$('v2-btn-goto-tasks')&&!$('v2-compact-kpi');" +
+                    "const backupSelectedHidden=$('v2-backup-selected')?.hidden===true;" +
+                    "const modTableCols=$('v2-mods-table')?$('v2-mods-table').querySelectorAll('thead th').length:0;" +
+                    "const hasCoverageRing=Boolean($('v2-kpi-coverage-ring')&&$('v2-kpi-coverage-ring-text'));" +
+                    "if(selectedGame&&!$('v2-btn-full').disabled){$('v2-btn-full').click();}" +
+                    "const d2=Date.now()+130000;" +
+                    "let st1=st0;" +
+                    "while(Date.now()<d2){st1=await rpc('cloud-state',{app_id:selectedGame});const hb=st1.v2?.history_batches||[];if(hb.length>0&&hb[0].state&&!['QUEUED','RUNNING','PAUSING'].includes(hb[0].state)&&!st1.v2?.active_batch){break;}await new Promise(r=>setTimeout(r,300));}" +
+                    "await refreshCloud(true);" +
+                    "let historyBatchCards=0,restoreBatchBtns=0;" +
+                    "if((st1.v2?.history_batches||st1.v2?.batches||[]).length>0){$('cloud-tab-history').click();$('v2-history-btn').click();const d3=Date.now()+20000;while(Date.now()<d3){st1=await rpc('cloud-state',{app_id:selectedGame});if((st1.v2?.history||[]).length>0)break;await new Promise(r=>setTimeout(r,250));}await refreshCloud(true);historyBatchCards=$('v2-history-batches').querySelectorAll('[data-v2-history-batch]').length;restoreBatchBtns=$('v2-history-batches').querySelectorAll('[data-v2-restore-batch]').length;}" +
+                    "$('cloud-tab-tasks').click();" +
+                    "const panelVisible=!$('cloud-space').hidden&&!$('cloud-view-tasks').hidden;" +
+                    "const summaryText=($('v2-batch-summary').textContent||'').trim();" +
+                    "const tasksEmptyCalm=summaryText.includes('当前没有正在执行的备份任务')&&$('v2-batch-select').hidden&&$('v2-batch-state').hidden;" +
+                    "const rowCount=$('v2-tasks-body').querySelectorAll('tr').length;" +
+                    "const taskTableCols=$('v2-task-table')?$('v2-task-table').querySelectorAll('thead th').length:0;" +
+                    "const batches=st1.v2?.history_batches||st1.v2?.batches||[];" +
+                    "const tasks=st1.v2?.tasks||[];" +
+                    "const history=st1.v2?.history||[];" +
+                    "const batchItems=batches[0]?.items||[];" +
+                    "window.__smmScenario={ok:Boolean(st1.v2?.enabled)&&panelVisible&&noDupGameSelect&&noGotoTasks&&backupSelectedHidden&&hasCoverageRing&&modTableCols===8&&Boolean(selectedGame)&&Boolean(gameTitle)&&batches.length>0&&batches[0]?.state==='COMPLETED'&&tasksEmptyCalm&&tasks.length===0&&taskTableCols===4&&batchItems.length>=2&&historyBatchCards>0&&restoreBatchBtns>0," +
+                    "v2_enabled:Boolean(st1.v2?.enabled),panel_visible:panelVisible,no_dup_game_select:noDupGameSelect,no_goto_tasks:noGotoTasks,backup_selected_hidden:backupSelectedHidden,has_coverage_ring:hasCoverageRing,mod_table_cols:modTableCols,client:Boolean(st1.client),connection:st1.connection," +
+                    "selected_game:selectedGame,game_title:gameTitle,game_count:gameCount,batch_count:batches.length,batch_state:batches[0]?.state||null,tasks_empty_calm:tasksEmptyCalm,task_count:tasks.length,row_count:rowCount,task_table_cols:taskTableCols,history_count:history.length,history_batch_cards:historyBatchCards,restore_batch_btns:restoreBatchBtns," +
+                    "cloud_message:($('cloud-message').textContent||'').trim(),v2_error:st1.v2?.error||'',summary_text:summaryText};" +
+                    "})()");
+                var result = await WaitScenarioAsync(1800);
+                snapshot["scenario"] = result;
+                snapshot["ok"] = result is Dictionary<string, object?> cv2 && cv2.GetValueOrDefault("ok") is true;
+                if (!string.IsNullOrEmpty(_options.Evidence))
+                {
+                    async Task Snap(string name)
+                    {
+                        await Task.Delay(250);
+                        await using var s = File.Create(Path.Combine(_options.Evidence, name));
+                        await WebView.CoreWebView2!.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, s);
+                    }
+                    await Snap("03_tasks_monitor.png");
+                    await EvalVoid("$('cloud-tab-overview').click();");
+                    await Snap("01_overview_game_mods.png");
+                    await EvalVoid("(()=>{const d=$('cloud-link-actions')?.querySelector('details');if(d)d.open=true;})();");
+                    await Snap("02_connection_drawer.png");
+                    await EvalVoid("(()=>{const d=$('cloud-link-actions')?.querySelector('details');if(d)d.open=false;$('cloud-tab-failed').click();})();");
+                    await Snap("04_failed_management.png");
+                    await EvalVoid("$('cloud-tab-history').click();");
+                    await Snap("05_history_recovery.png");
+                    await EvalVoid("(()=>{$('cloud-tab-overview').click();const t=$('cloud-theme');if(t){t.value='light';t.dispatchEvent(new Event('change'));}})();");
+                    await Task.Delay(450);
+                    await Snap("06_light_theme_overview.png");
+                }
+                WriteEvidence(snapshot);
+                Close();
+                return;
+            }
+
             if (string.Equals(_options.Scenario, "busy-shutdown", StringComparison.OrdinalIgnoreCase))
             {
                 snapshot["busyShutdown"] = await RunBusyShutdownAsync();
@@ -917,6 +1043,71 @@ public partial class MainWindow : Window
             {
                 await EvalVoid("window.__smmScenario=null;" + DeployScenarioScript);
                 snapshot["scenario"] = await WaitScenarioAsync();
+            }
+            else if (string.Equals(_options.Scenario, "cloud-current-local", StringComparison.OrdinalIgnoreCase))
+            {
+                await Capture("cloud-current-update-detected",
+                    "S.assets.some(row => row.app_id === 916440 && row.cloud_status === 'UPDATE_PENDING')");
+                await EvalVoid("""
+                    window.__smmScenario = null;
+                    (async () => {
+                      const samples = S.assets.filter(row => row.app_id === 916440 && row.cloud_status);
+                      const asset = samples.find(row => row.cloud_status === 'UPDATE_PENDING') || samples[0];
+                      if (!asset || samples.some(row => row.content_status !== 'healthy')) throw Error('Cloud-only Anno fixture not indexed');
+                      await inspect(asset);
+                      const pending = asset.cloud_status === 'UPDATE_PENDING';
+                      const args = {game: $('game').value, snapshot: S.snapshot,
+                        token: asset.token, internal_id: asset.internal_id};
+                      const packageCount = {};
+                      for (const sample of samples) {
+                        const index = await rpc('asset-management', {...args, token: sample.token, internal_id: sample.internal_id});
+                        packageCount[sample.internal_id] = index.files.files.length;
+                      }
+                      const renamed = await rpc('metadata-save', {...args,
+                        fields: {display_name: 'Isolated Anno Metadata Verified',
+                          custom_description: '', user_notes: 'edited with source physically absent'}}, true);
+                      if (!renamed.success) throw Error('Detached metadata edit failed');
+                      await load();
+                      if (!S.assets.some(row => row.internal_id === asset.internal_id
+                          && row.name === 'Isolated Anno Metadata Verified')) throw Error('Edited name missing from library');
+                      const deployed = [];
+                      for (const sample of samples) {
+                        const current = S.assets.find(row => row.internal_id === sample.internal_id);
+                        try {
+                          const installed = await rpc('deploy', {game: $('game').value, snapshot: S.snapshot,
+                            token: current.token, internal_id: current.internal_id}, true);
+                          deployed.push({id: current.internal_id, ok: installed.success, target: installed.deployment?.target});
+                        } catch(error) {
+                          deployed.push({id: current.internal_id, ok: false, error: String(error)});
+                        }
+                        await load();
+                      }
+                      window.__smmScenario = {ok: deployed.every(row => row.ok), id: asset.internal_id,
+                        count: samples.length, pending, packageCount, metadataSaved: true, deployed};
+                    })().catch(error => {window.__smmScenario = {ok: false, error: String(error)};});
+                    """);
+                snapshot["scenario"] = await WaitScenarioAsync();
+                if (snapshot["scenario"] is Dictionary<string, object?> assetRow
+                    && assetRow.ContainsKey("deployed"))
+                {
+                    await Capture("cloud-current-deployed");
+                    await EvalVoid("""
+                        window.__smmScenario = null;
+                        (async () => {
+                          const deployed = S.assets.filter(row => row.app_id === 916440 && row.deployed);
+                          if (!deployed.length) throw Error('Missing deployed Anno fixtures');
+                          for (const sample of deployed) {
+                            const asset = S.assets.find(row => row.internal_id === sample.internal_id);
+                            const removed = await rpc('undeploy', {game: $('game').value, snapshot: S.snapshot,
+                              token: asset.token, internal_id: asset.internal_id}, true);
+                            if (!removed.success) throw Error(removed.error || 'Undeploy failed');
+                            await load();
+                          }
+                          window.__smmScenario = {ok: true, count: deployed.length, undeployed: !S.assets.some(row => row.deployed)};
+                        })().catch(error => {window.__smmScenario = {ok: false, error: String(error)};});
+                        """);
+                    snapshot["assetUndeploy"] = await WaitScenarioAsync();
+                }
             }
             else if (string.Equals(_options.Scenario, "stability", StringComparison.OrdinalIgnoreCase))
             {
@@ -1142,6 +1333,13 @@ public partial class MainWindow : Window
                 ? !string.IsNullOrEmpty(_processFailed)
                 : page.TryGetProperty("assets", out var loaded) && loaded.GetInt32() >= 1
                     && string.Equals(WebView.CoreWebView2?.Source, "https://smm.local/index.html", StringComparison.OrdinalIgnoreCase);
+            if (_options.Scenario == "cloud-current-local")
+                snapshot["ok"] = snapshot["ok"] is true
+                    && snapshot.GetValueOrDefault("scenario") is Dictionary<string, object?> deployed
+                    && deployed.GetValueOrDefault("ok") is true
+                    && snapshot.GetValueOrDefault("assetUndeploy") is Dictionary<string, object?> removed
+                    && removed.GetValueOrDefault("ok") is true
+                    && removed.GetValueOrDefault("undeployed") is true;
         }
         catch (Exception ex)
         {
@@ -3677,74 +3875,122 @@ public partial class MainWindow : Window
 
     void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        // Match Qt WebLibraryWindow.closeEvent: bridge.shutdown() must succeed
-        // before the window dies. Never Kill a busy deploy/archive process.
-        if (_python is null || _python.HasExited)
+        // Never block the WPF UI thread on synchronous pipe waits.
+        if (_python is null || _python.HasExited || _shutdownAccepted)
         {
             _readerStop = true;
             _closing = true;
             return;
         }
 
-        _shutdownAccepted = false;
-        using var reply = new ManualResetEventSlim(false);
-        _shutdownReply = reply;
+        e.Cancel = true;
+        if (_closingInProgress)
+            return;
+        _closingInProgress = true;
+        _ = BeginGracefulShutdownAsync();
+    }
+
+    async Task BeginGracefulShutdownAsync()
+    {
+        var maxGraceMs = _options.Probe ? 60000 : 10000;
+        const int perCallTimeoutMs = 2000;
+        var sw = Stopwatch.StartNew();
+        var accepted = false;
         try
         {
-            _pipe?.WriteMessage(new { v = 1, type = "req", id = "shutdown", cmd = "shutdown", @params = new { } });
-            var timeoutMs = _options.Probe ? 5000 : 8000;
-            var gotReply = reply.Wait(timeoutMs);
-            if (gotReply && _shutdownAccepted)
+            while (sw.ElapsedMilliseconds < maxGraceMs)
             {
-                if (!_python.WaitForExit(timeoutMs))
+                if (_python is null || _python.HasExited || _ipcEnded)
                 {
-                    HostLog.Write("shutdown-hang", "backend accepted close but did not exit");
-                    // Accepted idle shutdown then hung — last-resort terminate.
-                    StopBackendProcess(force: true);
+                    accepted = true;
+                    break;
                 }
-                _readerStop = true;
-                _closing = true;
-                return;
+
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref _shutdownReplyTcs, tcs);
+                try
+                {
+                    await Task.Run(() => _pipe?.WriteMessage(new
+                    {
+                        v = 1,
+                        type = "req",
+                        id = "shutdown",
+                        cmd = "shutdown",
+                        @params = new { }
+                    })).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref _shutdownReplyTcs, null, tcs);
+                    HostLog.Write("shutdown-error", ex.Message);
+                    if (_python is null || _python.HasExited || _ipcEnded)
+                    {
+                        accepted = true;
+                        break;
+                    }
+                    await Task.Delay(200).ConfigureAwait(false);
+                    continue;
+                }
+
+                var completed = await Task.WhenAny(tcs.Task, Task.Delay(perCallTimeoutMs)).ConfigureAwait(false);
+                Interlocked.CompareExchange(ref _shutdownReplyTcs, null, tcs);
+                if (completed == tcs.Task)
+                {
+                    if (tcs.Task.Result)
+                    {
+                        accepted = true;
+                        break;
+                    }
+                    HostLog.Write("shutdown-busy", "refused");
+                }
+                else
+                {
+                    HostLog.Write("shutdown-busy", "timeout");
+                }
+                await Task.Delay(200).ConfigureAwait(false);
             }
 
-            HostLog.Write("shutdown-busy", gotReply ? "refused" : "timeout");
-            e.Cancel = true;
-            _closing = false;
-            ScheduleCloseRetry();
+            if (!accepted && _python is { HasExited: false })
+            {
+                if (_options.Probe)
+                {
+                    _closingInProgress = false;
+                    return;
+                }
+                HostLog.Write("shutdown-grace-timeout", $"grace period ({maxGraceMs}ms) expired; closing host");
+            }
+            else if (accepted && _python is { HasExited: false })
+            {
+                var exitSw = Stopwatch.StartNew();
+                while (exitSw.ElapsedMilliseconds < 3000 && _python is { HasExited: false })
+                    await Task.Delay(50).ConfigureAwait(false);
+                if (_python is { HasExited: false })
+                {
+                    HostLog.Write("shutdown-hang", "backend accepted close but did not exit");
+                    StopBackendProcess(force: true);
+                }
+            }
+
+            _shutdownAccepted = true;
+            _readerStop = true;
+            _closing = true;
+            await Dispatcher.InvokeAsync(Close);
         }
         catch (Exception ex)
         {
             HostLog.Write("shutdown-error", ex.Message);
-            e.Cancel = true;
-            _closing = false;
-            ScheduleCloseRetry();
+            _shutdownAccepted = true;
+            _readerStop = true;
+            _closing = true;
+            try
+            {
+                await Dispatcher.InvokeAsync(Close);
+            }
+            catch
+            {
+                /* closing */
+            }
         }
-        finally
-        {
-            _shutdownReply = null;
-        }
-    }
-
-    void ScheduleCloseRetry()
-    {
-        // Same cadence as Qt QTimer.singleShot(200, self.close).
-        if (_closeRetryScheduled || !IsVisible)
-            return;
-        _closeRetryScheduled = true;
-        var timer = new System.Windows.Threading.DispatcherTimer
-        {
-            Interval = TimeSpan.FromMilliseconds(200)
-        };
-        timer.Tick += (_, _) =>
-        {
-            timer.Stop();
-            _closeRetryScheduled = false;
-            if (IsVisible && _python is { HasExited: false })
-                Close();
-            else if (IsVisible && (_python is null || _python.HasExited))
-                Close();
-        };
-        timer.Start();
     }
 
     void OnClosed(object? sender, EventArgs e)

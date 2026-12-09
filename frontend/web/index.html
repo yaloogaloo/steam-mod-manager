@@ -16,43 +16,175 @@
   <section id="custom-space" hidden><div class="custom-tabs" role="tablist"><button type="button" class="custom-tab active">Mod 归档压缩</button></div><div class="custom-split"><section class="custom-panel custom-settings" aria-label="压缩设置"><div class="custom-settings-body"><div class="custom-tool-head"><h2>Mod 归档压缩</h2><p class="quiet custom-tool-summary">将源目录中已注册的 Mod 文件夹增量归档为 7z；未变化且归档有效时自动跳过。</p><p class="quiet archive-scope-note">压缩源目录以本页手动选择为准，不随当前游戏库路径自动切换。</p><details class="archive-help"><summary>规则与风险说明</summary><p class="quiet">第一次执行会为源目录下每个已注册 Mod 生成一个 7z。之后只压缩新增、内容变化，或归档缺失/损坏的项。</p><p class="quiet">变更检测使用内容校验缓存。路径、大小和修改时间都没变时复用已缓存哈希；修改时间变了会重新计算。此模式不能发现大小和修改时间都没变、但字节被改写的极端情况。</p></details></div><h2>压缩设置</h2><label>源目录<div class="org-input-row"><input id="archive-source" spellcheck="false"><button type="button" id="archive-source-pick">选择目录</button></div></label><label>压缩输出目录<div class="org-input-row"><input id="archive-output" spellcheck="false"><button type="button" id="archive-output-pick">选择目录</button></div></label><div class="archive-settings-grid"><label>压缩格式<input id="archive-format" value="7z" disabled></label><label>压缩级别<input id="archive-level" type="number" min="0" max="9" step="1" value="9"></label><label>压缩工具<input id="archive-tool-name" value="Bandizip" disabled></label></div><details class="archive-advanced"><summary>高级配置 · 工具路径与完成后行为</summary><label>工具可执行文件<div class="org-input-row"><input id="archive-tool" spellcheck="false"><button type="button" id="archive-tool-pick">选择文件</button></div></label><label class="archive-check"><input id="archive-open" type="checkbox">完成后打开输出目录</label></details><p id="archive-settings-scroll-hint" class="quiet archive-settings-scroll-hint" hidden>向下滚动可查看更多设置</p></div><div class="archive-actions"><button type="button" id="archive-start" class="primary">开始压缩</button><button type="button" id="archive-save">保存默认设置</button></div></section><section class="custom-panel custom-records" aria-label="压缩记录"><div class="archive-record-head"><h2>压缩记录</h2><button type="button" id="archive-refresh">刷新</button></div><div class="archive-stats"><div><b id="archive-total">0</b><span>总记录数</span></div><div><b id="archive-compressed">0</b><span>已压缩</span></div><div><b id="archive-skipped">0</b><span>本轮跳过（未变化）</span></div><div><b id="archive-failed">0</b><span>本轮失败</span></div></div><div class="archive-table-wrap"><table class="archive-table"><thead><tr><th>时间</th><th>Mod 名称</th><th>状态</th><th>类型</th><th>归档大小</th><th>操作</th></tr></thead><tbody id="archive-rows"></tbody></table></div><div class="archive-pages"><button type="button" id="archive-prev">上一页</button><span id="archive-page"></span><button type="button" id="archive-next">下一页</button></div></section></div><section class="custom-log-panel" data-state="idle" aria-label="执行日志"><div class="archive-record-head"><h2>执行日志</h2><p id="archive-progress" role="status"></p></div><div id="archive-log"></div></section></section>
  <section id="acquisition-space" hidden><div class="acquisition-forms"><form id="sync-form"><h2>同步 Steam 创意工坊</h2><p id="sync-note" class="quiet"></p><p class="sync-source" id="workshop-source"></p><div class="sync-actions"><button id="sync-start" class="primary">扫描并同步全部 Mod</button><button type="button" id="sync-game-settings">管理来源目录</button></div></form><section class="registration-entry"><h2>添加与注册 Mod</h2><p class="quiet">从来源 URL、离线页面或本地内容登记身份；本体归档另确认。</p><div class="registration-entry-actions"><button id="acquisition-add" type="button">添加 Mod</button><button id="batch-share-open" type="button">批量注册</button></div></section></div><p id="acquisition-message" role="status"></p><div class="acquisition-tasks-head"><h2>最近任务</h2></div><div id="acquisition-tasks" class="acquisition-tasks" data-empty="true"></div></section>
  <section id="cloud-space" hidden aria-label="云端备份">
-  <div class="cloud-connection">
-   <div class="cloud-connection-line"><strong>Google Drive</strong><span id="cloud-account" class="quiet">未连接</span>
+  <div class="cloud-page-head">
+   <h2>云端备份</h2>
+   <p>管理游戏 Mod 的云端备份，保证数据安全，支持完整备份与增量备份</p>
+  </div>
+
+  <!-- Row 1: Game Context + Google Drive + Storage & Quick Actions -->
+  <header class="cloud-bar cloud-row1" aria-label="游戏与云端连接概览">
+   <div class="cloud-r1-game">
+    <span class="cloud-game-icon" aria-hidden="true">
+     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4"/><circle cx="15.5" cy="11" r="0.9" fill="currentColor" stroke="none"/><circle cx="17.5" cy="13" r="0.9" fill="currentColor" stroke="none"/></svg>
+    </span>
+    <div class="cloud-game-meta">
+     <h3 id="v2-game-title">正在读取当前游戏…</h3>
+     <span class="cloud-game-hint">顶部切换游戏</span>
+    </div>
+    <span id="v2-game-appid" class="cloud-appid-pill" hidden></span>
+    <span id="v2-game-sub" class="cloud-game-sub"><span id="v2-global-total">正在读取库内统计…</span></span>
+   </div>
+   <span class="cloud-vsep" aria-hidden="true"></span>
+   <div class="cloud-r1-drive">
+    <span class="cloud-drive-icon" aria-hidden="true">
+     <svg viewBox="0 0 24 24"><path fill="#0066DA" d="M7.71 3.5L1.15 15l3.43 6 6.55-11.5L7.71 3.5z"/><path fill="#00AC47" d="M22.85 15l-6.56-11.5H9.43l6.56 11.5h6.86z"/><path fill="#FFBA00" d="M7.71 15l-3.13 6h13.71l3.14-6H7.71z"/></svg>
+    </span>
+    <div class="cloud-drive-meta">
+     <span class="cloud-drive-line1">Google Drive <span class="cloud-drive-sep">·</span> <span id="cloud-account" class="cloud-conn-status" data-conn-state="disconnected"><span id="cloud-account-text">未连接</span></span></span>
+     <span id="cloud-account-email" class="cloud-drive-email">尚未连接账号</span>
+    </div>
+   </div>
+   <span class="cloud-vsep" aria-hidden="true"></span>
+   <div class="cloud-r1-right">
+    <div class="cloud-storage-block" id="cloud-capacity-strip" title="Google Drive 与 SMM 云端占用">
+     <div class="cloud-storage-top">
+      <span class="cloud-storage-used">已用 <b id="cloud-usage">—</b></span>
+      <span class="cloud-storage-smm">SMM 云端占用 <b id="v2-storage-smm">—</b></span>
+     </div>
+     <div class="cloud-storage-track"><div id="v2-storage-bar" class="cloud-storage-fill" style="width:0%"></div></div>
+    </div>
     <div class="cloud-link-actions" id="cloud-link-actions">
-     <button id="cloud-connect" hidden>连接</button><button id="cloud-cancel" hidden>取消</button>
-     <button id="cloud-open-drive" hidden>打开云盘</button>
-     <details><summary>连接管理</summary><div class="cloud-connection-menu">
-      <button id="cloud-import">导入 OAuth 客户端</button><button id="cloud-refresh" disabled>测试连接并刷新</button>
-      <button id="cloud-disconnect" disabled>解除本地关联</button><label>外观 <select id="cloud-theme"><option value="dark">深色</option><option value="light">浅色</option></select></label>
+     <button type="button" id="cloud-connect" class="cloud-btn-mint cloud-btn-sm" hidden>连接</button>
+     <button type="button" id="cloud-cancel-connect" class="cloud-btn-outline cloud-btn-sm" hidden>取消</button>
+     <button type="button" id="cloud-open-drive" class="cloud-btn-outline cloud-btn-sm" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span>打开云盘</span></button>
+     <details class="cloud-more-details"><summary aria-label="连接管理" title="连接管理">···</summary><div class="cloud-connection-menu">
+      <button type="button" id="cloud-import">导入 OAuth 客户端</button>
+      <button type="button" id="cloud-refresh" disabled>测试连接并刷新</button>
+      <button type="button" id="cloud-disconnect" disabled>解除本地关联</button>
+      <label class="cloud-theme-row">外观 <select id="cloud-theme"><option value="dark">深色</option><option value="light">浅色</option></select></label>
      </div></details>
     </div>
    </div>
-   <div class="cloud-connection-line"><progress id="cloud-quota" aria-label="Google Drive 容量" hidden></progress><span id="cloud-usage" class="quiet">容量待连接</span></div>
-  </div>
-  <div class="cloud-overview"><div><b id="cloud-local-total">—</b><span>本地 Mod</span></div><div><b id="cloud-complete-total">—</b><span>完整备份</span></div><div><b id="cloud-pending-total">—</b><span>待完成传输</span></div></div>
-  <div class="workbench-tabs"><button id="cloud-tab-assets" class="active">备份资产</button><button id="cloud-tab-tasks">传输任务</button><button id="cloud-tab-policy">备份策略</button></div>
-  <p class="cloud-message" id="cloud-message" role="alert"></p><p class="cloud-message" id="cloud-client-status" role="status"></p><p class="cloud-message" id="cloud-worker-status" role="status"></p>
-  <div id="cloud-plan" class="cloud-plan" hidden><strong>确认备份范围</strong><p id="cloud-plan-summary"></p><p id="cloud-plan-size"></p><button id="cloud-confirm" class="primary">开始备份</button> <button id="cloud-discard">取消</button></div>
-  <div id="cloud-view-assets" class="cloud-view">
-   <div class="cloud-toolbar"><input id="cloud-search" aria-label="搜索云端资产" placeholder="搜索 Mod 或文件名">
-    <select id="cloud-game" aria-label="按游戏筛选"><option value="">全部游戏</option></select>
-    <select id="cloud-source" aria-label="按来源筛选"><option value="">全部来源</option></select>
-    <select id="cloud-status" aria-label="按云端状态筛选"><option value="">全部云端状态</option><option value="complete">已备份</option><option value="partial">部分备份</option><option value="pending">未备份</option><option value="remote">云端独有</option></select>
-    <button id="cloud-backup-selected" class="primary" disabled>备份已选</button><button id="cloud-backup-game" disabled>备份所选游戏</button>
+  </header>
+
+  <div id="cloud-disconnected-banner" class="cloud-banner cloud-banner-info" hidden><span>尚未连接 Google Drive。请点击右上角「···」导入 OAuth 客户端并完成授权，即可开始游戏级云端备份。</span></div>
+  <div id="cloud-error-banner" class="cloud-banner cloud-banner-error" hidden><span id="cloud-message" role="alert"></span><button type="button" id="cloud-error-retry">重试刷新</button></div>
+  <p class="cloud-message" id="cloud-client-status" role="status"></p>
+  <p class="cloud-message" id="cloud-worker-status" role="status"></p>
+
+  <!-- Row 2: Compact KPI Metrics + Circular Coverage Ring + 2 Backup Buttons -->
+  <section id="v2-hero-card" class="cloud-bar cloud-row2" aria-label="当前游戏备份概览">
+   <div id="v2-kpi-strip" class="cloud-r2-metrics">
+    <div class="cloud-metric">
+     <svg class="cloud-m-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+     <span class="cloud-m-label">本地 Mod</span>
+     <b id="v2-kpi-local" class="cloud-m-val">—</b>
+    </div>
+    <span class="cloud-vsep" aria-hidden="true"></span>
+    <div class="cloud-metric">
+     <svg class="cloud-m-ico is-ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><path d="m9.5 13 2 2 4-4"/></svg>
+     <span class="cloud-m-label">累计已备份</span>
+     <b id="v2-kpi-backed-up" class="cloud-m-val is-ok">—</b>
+    </div>
+    <span class="cloud-vsep" aria-hidden="true"></span>
+    <div class="cloud-metric">
+     <svg class="cloud-m-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+     <span class="cloud-m-label">待备份</span>
+     <b id="v2-kpi-pending" class="cloud-m-val">—</b>
+    </div>
+    <span class="cloud-vsep" aria-hidden="true"></span>
+    <div class="cloud-metric">
+     <svg class="cloud-m-ico is-err" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+     <span class="cloud-m-label">失败</span>
+     <b id="v2-kpi-failed" class="cloud-m-val is-err">—</b>
+    </div>
    </div>
-   <div class="cloud-table-scroll"><table aria-label="Mod 备份资产"><thead><tr><th scope="col">选择</th><th scope="col">Mod</th><th scope="col">所属游戏</th><th scope="col">来源</th><th scope="col">文件</th><th scope="col">大小</th><th scope="col">本地</th><th scope="col">云端</th><th scope="col">操作</th></tr></thead><tbody id="cloud-assets-body"></tbody></table></div>
-   <div class="cloud-pagination"><span id="cloud-asset-page" class="quiet"></span><button id="cloud-prev" disabled>上一页</button><button id="cloud-next" disabled>下一页</button></div>
+   <span class="cloud-vsep" aria-hidden="true"></span>
+   <div class="cloud-r2-coverage">
+    <div class="cloud-ring-wrap" aria-label="备份覆盖率">
+     <svg class="cloud-ring-svg" viewBox="0 0 44 44" aria-hidden="true">
+      <circle class="cloud-ring-track" cx="22" cy="22" r="18"></circle>
+      <circle id="v2-kpi-coverage-ring" class="cloud-ring-fill" cx="22" cy="22" r="18" stroke-dasharray="113.1" stroke-dashoffset="113.1"></circle>
+     </svg>
+     <span id="v2-kpi-coverage-ring-text" class="cloud-ring-text">0%</span>
+    </div>
+    <div class="cloud-cov-meta">
+     <span class="cloud-cov-title">备份覆盖率</span>
+     <small id="v2-kpi-last-backup" class="cloud-cov-sub">尚未备份</small>
+    </div>
+   </div>
+   <div class="cloud-r2-actions">
+    <button type="button" id="v2-btn-full" class="cloud-btn-mint" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg><span id="v2-btn-full-label">完整备份当前游戏</span></button>
+    <button type="button" id="v2-btn-incremental" class="cloud-btn-outline-mint" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>增量备份</span></button>
+   </div>
+  </section>
+
+  <!-- Row 3: Functional Navigation Tabs (Left) + Context-Sensitive Controls (Right) -->
+  <div class="cloud-row3-bar">
+   <div class="cloud-subtabs" role="tablist">
+    <button type="button" id="cloud-tab-overview" class="active" role="tab" aria-selected="true">游戏 Mod</button>
+    <button type="button" id="cloud-tab-tasks" role="tab" aria-selected="false">备份任务 <span id="v2-tasks-tab-badge" class="cloud-tab-badge" hidden></span></button>
+    <button type="button" id="cloud-tab-failed" role="tab" aria-selected="false">失败管理 <span id="v2-failed-tab-badge" class="cloud-tab-badge is-err" hidden></span></button>
+    <button type="button" id="cloud-tab-history" role="tab" aria-selected="false">备份历史</button>
+   </div>
+   <div class="cloud-row3-controls">
+    <div id="cloud-ctrl-overview" class="cloud-ctrl-group">
+     <label class="cloud-search-box">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="v2-mod-search" type="search" aria-label="搜索当前游戏 Mod" placeholder="搜索 Mod 名称、UUID 或 ID">
+     </label>
+     <select id="v2-mod-status" aria-label="按云端状态筛选"><option value="">全部状态</option><option value="backed_up">已备份</option><option value="pending">待备份</option><option value="failed">失败</option></select>
+     <select id="v2-mod-source" aria-label="按来源筛选"><option value="">全部来源</option><option value="steam">Steam</option><option value="nexus">Nexus</option><option value="other">其他</option></select>
+     <button type="button" id="v2-backup-selected" class="cloud-btn-mint cloud-btn-sm" hidden disabled>备份已选</button>
+    </div>
+    <div id="cloud-ctrl-tasks" class="cloud-ctrl-group" hidden>
+     <select id="v2-batch-select" aria-label="选择备份批次"></select>
+     <span id="v2-batch-state" class="badge cloud-badge" hidden></span>
+     <button type="button" id="v2-pause" class="cloud-btn-outline cloud-btn-sm" hidden disabled>暂停</button>
+     <button type="button" id="v2-resume" class="cloud-btn-mint cloud-btn-sm" hidden disabled>继续</button>
+     <button type="button" id="v2-cancel" class="cloud-btn-danger cloud-btn-sm" hidden disabled>取消</button>
+     <button type="button" id="v2-retry-failed" class="cloud-btn-outline cloud-btn-sm" hidden disabled>重试失败项</button>
+     <select id="v2-task-filter" aria-label="筛选批次任务"><option value="">全部任务</option><option value="running">进行中</option><option value="waiting">等待中</option><option value="completed">已完成</option><option value="failed">仅失败</option></select>
+    </div>
+    <div id="cloud-ctrl-failed" class="cloud-ctrl-group" hidden>
+     <span id="v2-failed-summary" class="cloud-ctrl-summary">当前游戏无失败项</span>
+     <button type="button" id="v2-failed-retry-all" class="cloud-btn-mint cloud-btn-sm" hidden disabled>批量重试</button>
+     <button type="button" id="v2-failed-refresh" class="cloud-btn-outline cloud-btn-sm">刷新</button>
+    </div>
+    <div id="cloud-ctrl-history" class="cloud-ctrl-group" hidden>
+     <select id="v2-history-status" aria-label="按批次状态筛选"><option value="">全部状态</option><option value="COMPLETED">已完成</option><option value="PARTIAL">部分完成</option><option value="CANCELLED">已取消</option><option value="FAILED">失败</option></select>
+     <select id="v2-history-type" aria-label="按批次类型筛选"><option value="">全部类型</option><option value="full">完整备份</option><option value="incremental">增量备份</option><option value="selected">选中备份</option><option value="retry">失败重试</option></select>
+     <span id="cloud-restore-output" class="cloud-restore-path quiet"></span>
+     <button type="button" id="cloud-open-recovery" class="cloud-btn-outline cloud-btn-sm" hidden>打开恢复目录</button>
+     <button type="button" id="v2-history-btn" class="cloud-btn-outline cloud-btn-sm">刷新历史</button>
+    </div>
+   </div>
+  </div>
+
+  <!-- Main Workspace Views -->
+  <div id="cloud-view-overview" class="cloud-view">
+   <div class="cloud-table-scroll"><table id="v2-mods-table" class="cloud-mods-table" aria-label="当前游戏 Mod 备份清单"><thead><tr><th scope="col"><input type="checkbox" id="v2-mod-select-all" aria-label="全选当前页"></th><th scope="col">Mod 名称</th><th scope="col">来源</th><th scope="col">本地大小</th><th scope="col">归档大小</th><th scope="col">云端状态</th><th scope="col">最近备份</th><th scope="col">操作</th></tr></thead><tbody id="v2-mods-body"></tbody></table></div>
+   <div class="cloud-pagination"><span id="v2-mod-page-info" class="quiet">正在加载…</span><button type="button" id="v2-mod-prev" disabled>上一页</button><button type="button" id="v2-mod-next" disabled>下一页</button></div>
   </div>
   <div id="cloud-view-tasks" class="cloud-view" hidden>
-   <div class="cloud-table-scroll"><table aria-label="云端传输任务"><thead><tr><th scope="col">资产</th><th scope="col">方向</th><th scope="col">大小</th><th scope="col">进度</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody id="cloud-tasks-body"></tbody></table></div>
-   <div class="cloud-pagination"><span id="cloud-restore-output" class="cloud-restore-path quiet"></span><button id="cloud-open-recovery" hidden>打开恢复位置</button><button id="cloud-task-prev" disabled>上一页</button><button id="cloud-task-next" disabled>下一页</button></div>
+   <div id="v2-global-slot-banner" class="cloud-banner cloud-banner-warn" hidden></div>
+   <div class="cloud-batch-card">
+    <div id="v2-batch-summary" class="cloud-v2-summary">暂无备份批次</div>
+    <div id="v2-pipeline-strip" class="cloud-pipeline-strip" hidden></div>
+   </div>
+   <div class="cloud-table-scroll"><table id="v2-task-table" class="cloud-tasks-table" aria-label="游戏批次 Mod 任务明细"><thead><tr><th scope="col">Mod 名称</th><th scope="col">状态 / 阶段</th><th scope="col">上传进度</th><th scope="col">操作</th></tr></thead><tbody id="v2-tasks-body"></tbody></table></div>
+   <div class="cloud-pagination"><span id="v2-task-page-info" class="quiet"></span><button type="button" id="v2-task-prev" disabled>上一页</button><button type="button" id="v2-task-next" disabled>下一页</button></div>
   </div>
-  <div id="cloud-view-policy" class="cloud-view" hidden>
-   <section class="cloud-policy-panel"><h2>备份范围</h2><div class="cloud-toolbar"><button id="cloud-backup-all" data-cloud-write disabled>备份全部本地 Mod</button><button id="cloud-backup-metadata" data-cloud-write disabled>备份 Mod 元数据</button></div>
-    <label><input id="cloud-automatic" type="checkbox" data-cloud-write disabled> 自动备份此后新增或归档更新的资产</label>
-    <label><input id="cloud-metadata" type="checkbox" data-cloud-write checked disabled> 同时保管备注、标签、类型及合集关系</label></section>
-   <section class="cloud-policy-panel"><h2>数据库快照</h2><p class="quiet">下载后生成隔离数据库并预检，不覆盖运行中的数据库。</p><button id="cloud-backup-database" data-cloud-write disabled>生成并备份快照</button><ul id="cloud-database-list"></ul></section>
-   <section class="cloud-policy-panel"><details><summary>技术诊断</summary><p class="quiet">使用独立云端目录及合成资源验证真实上传、下载和隔离恢复。</p><button id="cloud-diagnostic" data-cloud-write disabled>运行真实 Drive 诊断</button><pre id="cloud-diagnostic-result" class="cloud-task-error" style="white-space:pre-wrap; overflow-wrap:anywhere"></pre></details></section>
+  <div id="cloud-view-failed" class="cloud-view" hidden>
+   <div class="cloud-table-scroll"><table class="cloud-failed-table" aria-label="当前游戏失败任务"><thead><tr><th scope="col">Mod 名称</th><th scope="col">失败阶段</th><th scope="col">错误码与原因</th><th scope="col">失败时间</th><th scope="col">复用能力</th><th scope="col">操作</th></tr></thead><tbody id="v2-failed-body"></tbody></table></div>
+  </div>
+  <div id="cloud-view-history" class="cloud-view" hidden>
+   <div id="v2-restore-feedback" class="cloud-banner" hidden></div>
+   <div id="v2-history-batches" class="cloud-history-list"></div>
+   <div class="cloud-history-remote">
+    <h3>云端清单记录</h3>
+    <ul id="v2-history-list" class="cloud-v2-history"></ul>
+   </div>
   </div>
  </section>
 <div id="collection-tools" class="collection-tools" hidden></div>

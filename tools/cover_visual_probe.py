@@ -313,7 +313,7 @@ def _run_formal():
 
     WebLibraryWindow.__init__ = init
     main._notify_already_running = lambda: report.update(error='Existing SMM instance lock; close normally before retry')
-    report['exit'] = main.main(['--read-only'])
+    report['exit'] = main.main(['--host', 'qt', '--read-only'])
     # A screenshot candidate is not an approved visual reference. Exit 2 keeps
     # this distinction actionable for release automation instead of implying PASS.
     report['result_exit'] = (1 if not report['automatic_pass'] else

@@ -7,8 +7,8 @@ import pytest
 from requests import ConnectionError as RequestConnectionError
 
 from services.cloud_backup.cloud_auth import CloudAuthRequired
-from services.cloud_backup.google_drive import CHUNK, Drive, DriveQuota, RetryUpload
-from services.cloud_backup.repository_v2 import GameRepository, TransferBlocked, TransferError
+from services.cloud_backup.google_drive import CHUNK, Drive, DriveQuota, FOLDER, RetryUpload
+from services.cloud_backup.repository_v2 import GameRepository, TransferBlocked, TransferError, safe_drive_label
 from services.mutation_context import activate_test_context, reset_mutation_context
 from tests.test_cloud_backup import FakeDrive, MemoryVault, Response
 
@@ -250,3 +250,165 @@ def test_real_drive_reports_send_failure_without_implicit_replay():
     with pytest.raises(RetryUpload) as error:
         Drive(Session()).request('PUT', 'https://www.googleapis.com/drive/v3/files', retry=False)
     assert error.value.code == 'NETWORK_UNAVAILABLE'
+
+
+def test_drive_rename_and_delete_file_http():
+    calls = []
+
+    class Session:
+        def request(self, method, url, **kwargs):
+            calls.append((method, url, kwargs.get('params'), kwargs.get('json')))
+            if method == 'PATCH':
+                return HttpResponse(200, payload={'id': 'f-1', 'name': kwargs['json']['name'], 'parents': ['p'], 'appProperties': {}})
+            if method == 'DELETE' and url.endswith('/f-missing'):
+                return HttpResponse(404)
+            return HttpResponse(204)
+
+    drive = Drive(Session())
+    renamed = drive.rename_file('f-1', 'Batches')
+    assert renamed['name'] == 'Batches'
+    drive.delete_file('f-1')
+    drive.delete_file('f-missing')
+    assert calls[0][0] == 'PATCH' and calls[0][2] == {'fields': 'id,name,parents,appProperties'} and calls[0][3] == {'name': 'Batches'}
+    assert calls[1][0] == 'DELETE' and calls[1][1].endswith('/f-1')
+    assert calls[2][0] == 'DELETE' and calls[2][1].endswith('/f-missing')
+
+
+def test_safe_drive_label_and_readable_naming(isolation):
+    assert safe_drive_label('  星际: 模组/测试*?"<>|  \x00\x1f  ') == '星际 模组 测试'
+    assert safe_drive_label('...hello   world...') == 'hello world'
+    assert len(safe_drive_label('a' * 100, max_len=36)) == 36
+    assert safe_drive_label('') == ''
+
+    drive = FaultDrive()
+    _, write = journal()
+    repo = GameRepository(drive, MemoryVault(), 'acct1234567890', write, isolation / 'd')
+    task, seal = example(isolation, game='steam:4348910')
+    published = repo.publish_mod(task, seal, game_name='Stellaris: 群星', mod_name='UI Overhaul / 4K')
+    manifest_id = repo.publish_manifest(
+        {'batch_id': 'batch99990000', 'game_key': 'steam:4348910', 'account_key': 'acct1234567890'},
+        [completed(task, seal, published)],
+        game_name='Stellaris: 群星',
+    )
+    folder_names = {r['name'] for r in drive.rows.values() if r.get('mimeType') == FOLDER}
+    assert 'Account--acct1234' in folder_names
+    assert 'steam-4348910--Stellaris 群星' in folder_names
+    assert 'Batches' in folder_names
+    assert f"UI Overhaul 4K--{task['mod_uuid'][:8]}" in folder_names
+
+    archive_row = drive.rows[published['archive_id']]
+    receipt_row = drive.rows[published['receipt_id']]
+    manifest_row = drive.rows[manifest_id]
+    assert archive_row['name'] == f"UI Overhaul 4K--{seal.archive_sha256[:12]}.zip"
+    assert receipt_row['name'].startswith('v-') and receipt_row['name'].endswith(f"--{task['source_revision'][:8]}.json")
+    assert manifest_row['name'].startswith('batch-') and manifest_row['name'].endswith('--batch999.json')
+
+    # Idempotent sidecars
+    g1 = repo.upsert_game_metadata('steam:4348910', game_name='Stellaris: 群星', app_id=4348910)
+    g2 = repo.upsert_game_metadata('steam:4348910', game_name='Stellaris: 群星', app_id=4348910)
+    assert g1['created'] is True and g2['created'] is False and g2['updated'] is False and g1['file_id'] == g2['file_id']
+    m1 = repo.upsert_mod_metadata('steam:4348910', task['mod_uuid'], mod_name='UI Overhaul / 4K', game_name='Stellaris: 群星', app_id=4348910)
+    m2 = repo.upsert_mod_metadata('steam:4348910', task['mod_uuid'], mod_name='UI Overhaul / 4K', game_name='Stellaris: 群星', app_id=4348910)
+    assert m1['created'] is True and m2['created'] is False and m1['file_id'] == m2['file_id']
+
+
+def test_legacy_layout_zero_reupload_migration_idempotency_and_rollback(isolation):
+    from services.cloud_backup.assets import stable_key
+
+    drive = FaultDrive()
+    _, write = journal()
+    account = 'acctlegacy999'
+    game_key = 'steam:4348910'
+    task, seal = example(isolation, game=game_key)
+    uid = task['mod_uuid']
+
+    # Pre-seed legacy folder names using identical appProperties.folder markers
+    root_id = drive.folder('root', 'root', 'SMM')
+    v2_id = drive.folder(root_id, 'v2', 'Game Backups')
+    acct_id = drive.folder(v2_id, 'a:' + stable_key(account), 'Account')
+    game_id = drive.folder(acct_id, 'g:' + stable_key(game_key), game_key)
+    manifests_id = drive.folder(game_id, 'manifests', 'Manifests')
+    mods_id = drive.folder(game_id, 'mods', 'Mods')
+    mod_id = drive.folder(mods_id, 'm:' + stable_key(uid), uid)
+    drive.folder(mod_id, 'archive', 'Archives')
+    drive.folder(mod_id, 'receipt', 'Versions')
+
+    repo = GameRepository(drive, MemoryVault(), account, write, isolation / 'd')
+    first = repo.publish_mod(task, seal, game_name='Stellaris', mod_name='Legacy Mod')
+    uploads_after_first = drive.uploads
+    # Zero re-upload on repeated publish
+    second = repo.publish_mod(task, seal, game_name='Stellaris', mod_name='Legacy Mod')
+    assert second['archive_id'] == first['archive_id']
+    assert drive.uploads == uploads_after_first
+
+    # Dry-run migration changes nothing
+    dry = repo.migrate_game_layout(game_key, app_id=4348910, game_name='Stellaris', mod_names={uid: 'Legacy Mod'}, dry_run=True)
+    assert dry['dry_run'] is True and dry['renamed_count'] == 4 and dry['created_sidecars'] == []
+    assert drive.rows[acct_id]['name'] == 'Account'
+    assert drive.rows[game_id]['name'] == game_key
+    assert drive.rows[manifests_id]['name'] == 'Manifests'
+    assert drive.rows[mod_id]['name'] == uid
+
+    # Real in-place migration
+    migrated = repo.migrate_game_layout(game_key, app_id=4348910, game_name='Stellaris', mod_names={uid: 'Legacy Mod'}, dry_run=False)
+    assert migrated['dry_run'] is False and migrated['renamed_count'] == 4 and len(migrated['created_sidecars']) == 2
+    assert drive.rows[acct_id]['name'] == 'Account--acctlega'
+    assert drive.rows[game_id]['name'] == 'steam-4348910--Stellaris'
+    assert drive.rows[manifests_id]['name'] == 'Batches'
+    assert drive.rows[mod_id]['name'] == f'Legacy Mod--{uid[:8]}'
+
+    # Strictly idempotent on second run
+    again = repo.migrate_game_layout(game_key, app_id=4348910, game_name='Stellaris', mod_names={uid: 'Legacy Mod'}, dry_run=False)
+    assert again['renamed_count'] == 0 and again['skipped_count'] == 4 and again['created_sidecars'] == []
+
+    # Rollback restores legacy names and removes created sidecars
+    rolled = repo.rollback_layout(migrated['rollback_plan'])
+    assert rolled['restored_count'] == 4 and rolled['deleted_sidecars'] == 2
+    assert drive.rows[acct_id]['name'] == 'Account'
+    assert drive.rows[game_id]['name'] == game_key
+    assert drive.rows[manifests_id]['name'] == 'Manifests'
+    assert drive.rows[mod_id]['name'] == uid
+    for sid in migrated['created_sidecars']:
+        assert sid not in drive.rows
+
+    # Existing archive remains 100% downloadable after migration + rollback
+    out = isolation / 'after_rollback.zip'
+    repo.download_version(game_key, uid, first['receipt_id'], out)
+    assert out.read_bytes() == seal.path.read_bytes()
+
+
+def test_delete_version_if_unreferenced_and_shared_zip_safety(isolation):
+    drive = FaultDrive()
+    _, write = journal()
+    repo = GameRepository(drive, MemoryVault(), 'account', write, isolation / 'd')
+    task1, seal1 = example(isolation, game='steam:111')
+    pub1 = repo.publish_mod(task1, seal1)
+    manifest_id = repo.publish_manifest(
+        {'batch_id': 'batch-keep', 'game_key': 'steam:111', 'account_key': 'account'},
+        [completed(task1, seal1, pub1)],
+    )
+    assert repo.get_batch_manifest(manifest_id)['batch_id'] == 'batch-keep'
+
+    # Referenced by manifest -> must refuse without deleting
+    blocked = repo.delete_version_if_unreferenced('steam:111', task1['mod_uuid'], pub1['receipt_id'])
+    assert blocked['deleted'] is False and blocked['code'] == 'VERSION_REFERENCED'
+    assert 'batch-keep' in blocked['referenced_by']
+    assert pub1['receipt_id'] in drive.rows and pub1['archive_id'] in drive.rows
+
+    # Unreferenced shared ZIP across two receipts of another mod
+    task2, seal2 = example(isolation, game='steam:111')
+    pub2 = repo.publish_mod(task2, seal2)
+    task2b = dict(task2, source_revision=sha256(b'other revision').hexdigest())
+    seal2b = SimpleNamespace(**{**seal2.__dict__, 'source_revision': task2b['source_revision']})
+    pub2b = repo.publish_mod(task2b, seal2b)
+    assert pub2['archive_id'] == pub2b['archive_id'] and pub2['receipt_id'] != pub2b['receipt_id']
+
+    # Delete first unreferenced receipt -> archive MUST be kept because pub2b still references it
+    res1 = repo.delete_version_if_unreferenced('steam:111', task2['mod_uuid'], pub2['receipt_id'])
+    assert res1['deleted'] is True and res1['archive_deleted'] is False
+    assert pub2['receipt_id'] not in drive.rows and pub2['archive_id'] in drive.rows
+
+    # Delete second unreferenced receipt -> archive is now unreferenced and deleted
+    res2 = repo.delete_version_if_unreferenced('steam:111', task2['mod_uuid'], pub2b['receipt_id'])
+    assert res2['deleted'] is True and res2['archive_deleted'] is True
+    assert pub2b['receipt_id'] not in drive.rows and pub2['archive_id'] not in drive.rows

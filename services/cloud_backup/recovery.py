@@ -27,7 +27,8 @@ from .google_drive import CHUNK, check_cancel, hashes
 
 TABLES = {'games', 'mods', 'mod_tags', 'mod_relations', 'mod_relationships',
           'game_categories', 'deployment_records', 'deployment_record_items',
-          'collections', 'collection_mods', 'sqlite_sequence', 'schema_flags'}
+          'collections', 'collection_mods', 'sqlite_sequence', 'schema_flags',
+          'cloud_current_assets'}
 RESET_MOD = {
     'deploy_status': 'not_deployed', 'deploy_time': '', 'deploy_path': '', 'deploy_error': '',
     'custom_deploy_path': '', 'installed_version': '', 'offline_status': 'none',
@@ -100,10 +101,20 @@ def snapshot(resources, work, cancelled=lambda: False):
         original.backup(copy, pages=256, sleep=0.05, progress=lambda *_: check_cancel(cancelled))
         copy.execute('PRAGMA secure_delete=ON')
         tables = {row[0] for row in copy.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not tables.issubset(TABLES | {'identity_audit_log'}):
+        if not tables.issubset(TABLES | {'identity_audit_log', 'cloud_current_transfer'}):
             raise CloudError('当前数据库包含未审核的表，停止生成云端快照。')
         if 'identity_audit_log' in tables:
             copy.execute('DELETE FROM identity_audit_log')
+        if 'cloud_current_transfer' in tables:
+            copy.execute('DROP TABLE cloud_current_transfer')
+        if 'cloud_current_assets' in tables:
+            copy.execute('DROP TRIGGER IF EXISTS cloud_current_metadata_observed')
+            copy.execute('DELETE FROM cloud_current_assets WHERE current_json IS NULL')
+            copy.execute("""
+                UPDATE cloud_current_assets SET pending_json=NULL,cleanup_json=NULL,
+                    metadata_pending=0,metadata_revision=0,workshop_json=NULL,
+                    release_pending=0,status='CLOUD_SYNCED',error=''
+            """)
         sidecars = work / SIDECARS_NAME
         _snapshot_sidecars(copy, resources.path('mod'), sidecars, cancelled)
         for key in RESET_MOD:
