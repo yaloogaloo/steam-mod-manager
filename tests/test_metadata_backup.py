@@ -22,7 +22,7 @@ from services.metadata_backup import (
     reconcile_library_presence,
     sync_metadata_backup,
 )
-from tests.helpers.identity import bind_managed_path, create_steam_test_mod, write_info_sidecar
+from tests.helpers.identity import bind_managed_path, create_steam_test_mod, write_info_sidecar, backup_write_id
 from ui.library_view import ModLibraryView
 
 
@@ -90,7 +90,7 @@ def test_sync_creates_backup_when_mod_exists(
     backup = load_backup(pk)
     assert backup is not None
     assert backup.metadata.get("title") == "Title B"
-    assert (backup_root(pk) / METADATA_FILENAME).is_file()
+    assert (backup_root(backup_write_id(pk)) / METADATA_FILENAME).is_file()
     row = db.get_mod_backup_row(pk)
     assert row is not None
     assert int(row["folder_present"]) == 1
@@ -156,11 +156,11 @@ def test_restore_folder_syncs_info_priority(
     sync_metadata_backup(folder, mod_id=pk)
 
     backup_meta = json.loads(
-        (backup_root(pk) / METADATA_FILENAME).read_text(encoding="utf-8")
+        (backup_root(backup_write_id(pk)) / METADATA_FILENAME).read_text(encoding="utf-8")
     )
     backup_meta["title"] = "Backup A"
     backup_meta["display_name"] = "Backup A"
-    (backup_root(pk) / METADATA_FILENAME).write_text(
+    (backup_root(backup_write_id(pk)) / METADATA_FILENAME).write_text(
         json.dumps(backup_meta, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -231,11 +231,11 @@ def test_info_overrides_backup_on_display_conflict(
     sync_metadata_backup(folder, mod_id=pk)
 
     backup_meta = json.loads(
-        (backup_root(pk) / METADATA_FILENAME).read_text(encoding="utf-8")
+        (backup_root(backup_write_id(pk)) / METADATA_FILENAME).read_text(encoding="utf-8")
     )
     backup_meta["title"] = "A"
     backup_meta["display_name"] = "A"
-    (backup_root(pk) / METADATA_FILENAME).write_text(
+    (backup_root(backup_write_id(pk)) / METADATA_FILENAME).write_text(
         json.dumps(backup_meta, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -275,7 +275,7 @@ def test_materialize_import_triggers_backup(
     row = db.get_mod_backup_row("9000000000000100")
     assert row is not None
     assert int(row["folder_present"]) == 1
-    assert (backup_root("9000000000000100") / METADATA_FILENAME).is_file()
+    assert (backup_root(backup_write_id("9000000000000100")) / METADATA_FILENAME).is_file()
     assert dest.is_dir()
 
 

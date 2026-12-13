@@ -65,6 +65,7 @@ def _isolate_roots(
         return cache_ov
 
     monkeypatch.setattr("core.paths.data_dir", _data_dir)
+    monkeypatch.setattr("services.metadata_backup.data_dir", _data_dir)
     monkeypatch.setattr("core.paths.get_cache_dir", _cache_dir)
     monkeypatch.setattr("core.paths.offline_view_cache_dir", _ov)
     monkeypatch.setattr("core.paths.offline_view_dir", _ov)
@@ -95,19 +96,16 @@ def test_miss_repair_does_not_create_data_offline_view(
 ) -> None:
     data_root, _cache_ov, store_root = _isolate_roots(tmp_path, monkeypatch)
     legacy = data_root / "offline_view"
-    monkeypatch.setattr(
-        "services.backup_asset_migration.backup_root",
-        lambda mid: data_root / "mod_backup" / str(mid),
-    )
+    frozen = "66666666-7777-4888-8999-aaaaaaaaaaaa"
     mod = _steam_mod(tmp_path / "ModR", {"a.png": TINY})
     store = AssetStore(root=store_root)
     assert finalize_live_offline_to_cas(mod, store=store).ok
-    dest = data_root / "mod_backup" / "9" / "offline"
+    dest = data_root / "mod_backup" / frozen / "offline"
     assert snapshot_offline_closure(mod / ".info" / "index.html", dest)
     from services.asset_manifest import MANIFEST_FILENAME
 
     (mod / ".info" / MANIFEST_FILENAME).unlink()
-    repair = repair_live_from_cas(mod, mod_id="9", store=store)
+    repair = repair_live_from_cas(mod, mod_id=frozen, store=store)
     assert repair.ok
     assert not legacy.exists()
     assert not (mod / ".info" / "assets").exists()

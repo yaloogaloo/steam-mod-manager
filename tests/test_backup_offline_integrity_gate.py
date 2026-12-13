@@ -38,7 +38,7 @@ from services.offline.backup_closure import (
 )
 from services.offline.backup_offline_repair import repair_live_offline_backups
 from services.offline.paths import resolve_offline_page
-from tests.helpers.identity import bind_managed_path, write_info_sidecar
+from tests.helpers.identity import bind_managed_path, write_info_sidecar, backup_write_id
 
 APP_ID = 4242
 TINY_PNG = (
@@ -151,7 +151,7 @@ def _write_canonical_page(folder: Path) -> Path:
 
 
 def _backup_offline(pk: str) -> Path:
-    return backup_root(pk) / BACKUP_OFFLINE_DIR
+    return backup_root(backup_write_id(pk)) / BACKUP_OFFLINE_DIR
 
 
 def _manifest_asset_paths(dest: Path) -> set[str]:
@@ -218,7 +218,7 @@ def test_snapshot_copies_index_css_image_and_css_url(
         "assets/font.woff",
     )
     assert "assets/unused.gif" not in _manifest_asset_paths(dest)
-    assert not (backup_root(pk) / "payload.bin").exists()
+    assert not (backup_root(backup_write_id(pk)) / "payload.bin").exists()
     assert not validate_offline_snapshot(dest)
 
 
@@ -377,7 +377,7 @@ def test_startup_rebuild_repairs_missing_snapshot(
 ) -> None:
     folder, pk = _seed(db, tmp_path, workshop_id="981103", title="RebuildCss")
     _write_steam_page(folder)
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(folder / INFO_DIR_NAME / "metadata.json", dest / "metadata.json")
     assert not (_backup_offline(pk) / BACKUP_OFFLINE_INDEX).exists()
@@ -407,7 +407,7 @@ def test_batch_repair_missing_snapshot_and_skips_valid(
         db, tmp_path, workshop_id="981105", title="RepairBroken"
     )
     _write_steam_page(broken_folder)
-    dest = backup_root(broken_pk)
+    dest = backup_root(backup_write_id(broken_pk))
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(
         broken_folder / INFO_DIR_NAME / "metadata.json", dest / "metadata.json"
@@ -427,7 +427,7 @@ def test_batch_repair_missing_snapshot_and_skips_valid(
         for p in _backup_offline(good_pk).rglob("*")
         if p.is_file()
     }
-    meta_before = (backup_root(good_pk) / "metadata.json").read_text(encoding="utf-8")
+    meta_before = (backup_root(backup_write_id(good_pk)) / "metadata.json").read_text(encoding="utf-8")
 
     stats = repair_live_offline_backups(library_root=tmp_path / "mod", db=db)
     assert stats["source_exists_backup_invalid"] == 0
@@ -439,7 +439,7 @@ def test_batch_repair_missing_snapshot_and_skips_valid(
         if p.is_file()
     }
     assert after == before
-    assert (backup_root(good_pk) / "metadata.json").read_text(encoding="utf-8") == meta_before
+    assert (backup_root(backup_write_id(good_pk)) / "metadata.json").read_text(encoding="utf-8") == meta_before
 
 
 def test_case_a_live_index_missing_backup_repaired(
@@ -447,7 +447,7 @@ def test_case_a_live_index_missing_backup_repaired(
 ) -> None:
     folder, pk = _seed(db, tmp_path, workshop_id="3748388534", title="SparkLeader")
     _write_steam_page(folder)
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(folder / INFO_DIR_NAME / "metadata.json", dest / "metadata.json")
     assert resolve_offline_page(folder) is not None
@@ -455,7 +455,8 @@ def test_case_a_live_index_missing_backup_repaired(
     stats = repair_live_offline_backups(library_root=tmp_path / "mod", db=db)
     assert stats["backup_repaired"] >= 1
     assert backup_offline_snapshot_valid(_backup_offline(pk))
-    assert backup_root(pk).name == pk
+    assert backup_root(backup_write_id(pk)).name == backup_write_id(pk)
+    assert backup_write_id(pk) != pk
 
 
 def test_case_b_index_without_assets_becomes_usable(
@@ -468,7 +469,7 @@ def test_case_b_index_without_assets_becomes_usable(
     dest = _backup_offline(pk)
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(folder / INFO_DIR_NAME / "index.html", dest / BACKUP_OFFLINE_INDEX)
-    (backup_root(pk) / "metadata.json").write_text(
+    (backup_root(backup_write_id(pk)) / "metadata.json").write_text(
         (folder / INFO_DIR_NAME / "metadata.json").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
@@ -492,7 +493,7 @@ def test_source_exists_invalid_backup_is_repair_candidate(
         (folder / INFO_DIR_NAME / "index.html").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    (backup_root(pk) / "metadata.json").write_text(
+    (backup_root(backup_write_id(pk)) / "metadata.json").write_text(
         (folder / INFO_DIR_NAME / "metadata.json").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
@@ -516,7 +517,7 @@ def test_miss_takeover_requires_valid_snapshot(
         (folder / INFO_DIR_NAME / "index.html").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    (backup_root(pk) / "metadata.json").write_text(
+    (backup_root(backup_write_id(pk)) / "metadata.json").write_text(
         (folder / INFO_DIR_NAME / "metadata.json").read_text(encoding="utf-8"),
         encoding="utf-8",
     )

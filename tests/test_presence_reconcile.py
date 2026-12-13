@@ -23,7 +23,7 @@ from services.presence_reconcile import (
     reconcile_presence,
     schedule_presence_reconcile,
 )
-from tests.helpers.identity import bind_managed_path, write_info_sidecar
+from tests.helpers.identity import bind_managed_path, write_info_sidecar, backup_write_id
 
 APP_ID = 4242
 GAME = "小丑牌"
@@ -196,7 +196,7 @@ def test_miss_keeps_backup_takeover(db: DatabaseManager, tmp_path: Path) -> None
         db, library=library, folder="Bak", workshop_id="88031", title="Bak",
         with_backup=True,
     )
-    assert (backup_root(pk) / "metadata.json").is_file()
+    assert (backup_root(backup_write_id(pk)) / "metadata.json").is_file()
     shutil.rmtree(folder)
     reconcile_presence(library, game_folder=GAME, notify=False)
     assert entity_state(pk, db=db) == ENTITY_MISS

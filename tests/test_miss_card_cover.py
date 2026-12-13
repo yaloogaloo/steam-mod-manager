@@ -18,7 +18,7 @@ from services.mod_library_cache import (
     mod_list_item_from_row,
 )
 from services.mod_metadata_resolver import resolve_cover_path
-from tests.helpers.identity import bind_managed_path, write_info_sidecar
+from tests.helpers.identity import bind_managed_path, write_info_sidecar, backup_write_id
 
 APP_ID = 2379780
 GAME = "小丑牌"
@@ -89,7 +89,7 @@ def _seed(
         db.update_mod_cover_path(pk, ".info/cover.png")
         db.set_mod_folder_present(pk, present=False)
     if with_backup_cover:
-        dest = backup_root(pk)
+        dest = backup_root(backup_write_id(pk))
         dest.mkdir(parents=True, exist_ok=True)
         cover = dest / "cover.png"
         cover.write_bytes(b"\x89PNGbackupcover")

@@ -29,7 +29,7 @@ from services.metadata_backup import (
 )
 from services.metadata_backup_sync import rebuild_missing_metadata_backup, sync_after_metadata_change
 from services.mod_presence import attempt_recovery
-from tests.helpers.identity import bind_managed_path, write_info_sidecar
+from tests.helpers.identity import bind_managed_path, write_info_sidecar, backup_write_id
 
 APP_ID = 4242
 WORKSHOP = "3691316854"
@@ -58,8 +58,15 @@ def _valid_payload(*, frozen: str, workshop: str, title: str) -> dict:
     }
 
 
+def _named_backup_dir(name: str) -> Path:
+    """Directory slot without treating a non-UUID token as a write key."""
+    from services.metadata_backup import data_dir
+
+    return data_dir() / BACKUP_DIR_NAME / str(name)
+
+
 def _write_current_backup(pk: str, payload: dict, *, cover: bytes = b"LIVECOVER") -> Path:
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "metadata.json").write_text(
         json.dumps(payload, ensure_ascii=False), encoding="utf-8"
@@ -153,10 +160,11 @@ def test_snapshot_workshop_hint_writes_mod_id_not_workspace(
     folder, pk, frozen = _seed_reminted(db, tmp_path)
     snap = snapshot_from_mod_folder(folder, owner_mod_id=WORKSHOP)
     assert snap is not None
-    assert snap.mod_id == pk
-    assert (backup_root(pk) / "metadata.json").is_file()
-    assert not (backup_root(WORKSHOP)).exists()
-    assert backup_root(pk).name == pk
+    assert snap.metadata.get("internal_id") == frozen
+    assert (backup_root(backup_write_id(pk)) / "metadata.json").is_file()
+    assert not (_named_backup_dir(WORKSHOP)).exists()
+    assert backup_root(backup_write_id(pk)).name == backup_write_id(pk)
+    assert backup_write_id(pk) != pk
     assert pk != WORKSHOP
 
 
@@ -176,9 +184,9 @@ def test_unresolved_entity_does_not_write_backup(
     )
     snap = snapshot_from_mod_folder(folder, owner_mod_id=WORKSHOP)
     assert snap is None
-    assert not backup_root(WORKSHOP).exists()
+    assert not _named_backup_dir(WORKSHOP).exists()
     sync_after_metadata_change(WORKSHOP, folder, "edit", wait=True)
-    assert not backup_root(WORKSHOP).exists()
+    assert not _named_backup_dir(WORKSHOP).exists()
 
 
 def test_sync_empty_dto_internal_id_uses_frozen_not_workshop(
@@ -195,8 +203,8 @@ def test_sync_empty_dto_internal_id_uses_frozen_not_workshop(
         sync_reason="edit",
     )
     sync_after_metadata_change("", folder, "edit", wait=True)
-    assert (backup_root(pk) / "metadata.json").is_file()
-    assert not backup_root(WORKSHOP).exists()
+    assert (backup_root(backup_write_id(pk)) / "metadata.json").is_file()
+    assert not _named_backup_dir(WORKSHOP).exists()
 
 
 def test_workspace_equals_mod_id_is_not_legacy(db: DatabaseManager, tmp_path: Path) -> None:
@@ -249,7 +257,7 @@ def test_safe_legacy_workspace_bucket_is_deleted(
     result = delete_safe_legacy_workspace_buckets(classified, dry_run=False)
     assert result["deleted"] == 1
     assert not legacy.exists()
-    assert (backup_root(pk) / "metadata.json").is_file()
+    assert (backup_root(backup_write_id(pk)) / "metadata.json").is_file()
     assert db.get_mod(pk) is not None
     assert str(db.get_mod_backup_row(pk).get("internal_id") or "") == frozen
 
@@ -335,15 +343,15 @@ def test_lifecycle_never_creates_workspace_id_bucket(
     sync_after_metadata_change(pk, folder, "offline_change", wait=True)
     sync_after_metadata_change(pk, folder, "sync", wait=True)
     rebuild_missing_metadata_backup(library_root=tmp_path / "mod")
-    assert (backup_root(pk) / "metadata.json").is_file()
-    assert list(backup_root(pk).glob("cover.*"))
-    assert (backup_root(pk) / "offline" / "index.html").is_file()
-    assert not backup_root(WORKSHOP).exists()
+    assert (backup_root(backup_write_id(pk)) / "metadata.json").is_file()
+    assert list(backup_root(backup_write_id(pk)).glob("cover.*"))
+    assert (backup_root(backup_write_id(pk)) / "offline" / "index.html").is_file()
+    assert not _named_backup_dir(WORKSHOP).exists()
 
     mark_missing(pk)
     attempt_recovery(pk, library_root=tmp_path / "mod")
     sync_after_metadata_change(pk, folder, "restore", wait=True)
-    assert not backup_root(WORKSHOP).exists()
+    assert not _named_backup_dir(WORKSHOP).exists()
     assert str(db.get_mod_backup_row(pk).get("internal_id") or "") == frozen
     assert db.get_mod(pk) is not None
 
@@ -374,7 +382,7 @@ def test_repair_invalid_current_cover_from_legacy(
     _folder, pk, frozen = _seed_reminted(db, tmp_path)
     payload = _valid_payload(frozen=frozen, workshop=WORKSHOP, title="Reminted")
     payload["cover_path"] = "cover.jpg"
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "metadata.json").write_text(
         json.dumps(payload, ensure_ascii=False), encoding="utf-8"
@@ -408,7 +416,7 @@ def test_other_and_nexus_backup_may_omit_source_url(
         "workspace_id": "17863417826512025",
         "url": "",
     }
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "metadata.json").write_text(json.dumps(payload), encoding="utf-8")
     (dest / "cover.jpg").write_bytes(b"LOCALCOVER")
@@ -428,7 +436,7 @@ def test_steam_backup_still_requires_source_url(
     payload = _valid_payload(frozen=frozen, workshop=WORKSHOP, title="Steam")
     payload.pop("source_url", None)
     payload.pop("url", None)
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "metadata.json").write_text(json.dumps(payload), encoding="utf-8")
     result = validate_backup(pk)
@@ -481,7 +489,7 @@ def test_unique_legacy_cover_migrates_then_deletes(
 
     _folder, pk, frozen = _seed_reminted(db, tmp_path)
     payload = _valid_payload(frozen=frozen, workshop=WORKSHOP, title="Reminted")
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "metadata.json").write_text(json.dumps(payload), encoding="utf-8")
     root = data_dir() / BACKUP_DIR_NAME

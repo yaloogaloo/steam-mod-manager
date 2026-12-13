@@ -89,14 +89,14 @@ def test_steam_lifecycle_finalize_open_miss_repair(
     assert (opened.parent / "assets" / "style.css").is_file()
 
     # MISS / Repair: wipe LIVE manifest, restore from Backup CAS snapshot
-    monkeypatch.setattr(
-        "services.backup_asset_migration.backup_root",
-        lambda mid: tmp_path / "backup" / str(mid),
-    )
-    dest = tmp_path / "backup" / "101" / "offline"
+    frozen = "55555555-6666-4777-8888-999999999999"
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr("services.metadata_backup.data_dir", lambda: data)
+    dest = data / "mod_backup" / frozen / "offline"
     assert snapshot_offline_closure(info / "index.html", dest)
     (info / MANIFEST_FILENAME).unlink()
-    repair = repair_live_from_cas(mod, mod_id="101", store=store)
+    repair = repair_live_from_cas(mod, mod_id=frozen, store=store)
     assert repair.ok
     assert not (info / "assets").exists()
     assert (info / MANIFEST_FILENAME).is_file()

@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from tests.helpers.identity import create_steam_test_mod, prove_managed_folder, write_info_sidecar
+from tests.helpers.identity import create_steam_test_mod, prove_managed_folder, write_info_sidecar, backup_write_id
 
 pytest.importorskip("PySide6")
 
@@ -60,7 +60,7 @@ def _write_backup(
     cover: bool = False,
     offline: bool = False,
 ) -> Path:
-    dest = backup_root(mod_id)
+    dest = backup_root(backup_write_id(mod_id))
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "metadata.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),

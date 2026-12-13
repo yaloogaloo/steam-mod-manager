@@ -22,6 +22,7 @@ from services.mod_metadata_resolver import (
     resolve_offline_page,
 )
 from tests.helpers.identity import (
+    backup_write_id,
     bind_managed_path,
     create_steam_test_mod,
     write_info_sidecar,
@@ -261,7 +262,7 @@ def test_6_restore_game_info_overwrites_backup(
     reconcile_folder_presence(library)
 
     # Pollute backup while missing.
-    backup_meta = backup_root(pk) / "metadata.json"
+    backup_meta = backup_root(backup_write_id(pk)) / "metadata.json"
     data = json.loads(backup_meta.read_text(encoding="utf-8"))
     data["title"] = "Old Title"
     data["display_name"] = "Old Title"
@@ -333,7 +334,7 @@ def test_8_backup_never_writes_info(
     )
     info_path = folder / INFO_DIR_NAME / METADATA_FILENAME
     before = info_path.read_text(encoding="utf-8")
-    backup_meta = backup_root(pk) / "metadata.json"
+    backup_meta = backup_root(backup_write_id(pk)) / "metadata.json"
     polluted = json.loads(backup_meta.read_text(encoding="utf-8"))
     polluted["title"] = "FROM_BACKUP"
     polluted["display_name"] = "FROM_BACKUP"

@@ -70,18 +70,18 @@ def test_repair_does_not_recreate_info_assets(
 ) -> None:
     store_root = tmp_path / "store"
     monkeypatch.setattr("core.paths.asset_store_dir", lambda: store_root)
-    monkeypatch.setattr(
-        "services.backup_asset_migration.backup_root",
-        lambda mid: tmp_path / "backup" / str(mid),
-    )
+    frozen = "11111111-2222-4333-8444-555555555555"
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr("services.metadata_backup.data_dir", lambda: data)
     mod = _steam_mod(tmp_path / "M", {"a.png": TINY_A})
     store = AssetStore(root=store_root)
     assert finalize_live_offline_to_cas(mod, store=store).ok
-    dest = tmp_path / "backup" / "9" / "offline"
+    dest = data / "mod_backup" / frozen / "offline"
     assert snapshot_offline_closure(mod / ".info" / "index.html", dest)
     # wipe LIVE manifest temporarily then repair from Backup
     (mod / ".info" / MANIFEST_FILENAME).unlink()
-    repair = repair_live_from_cas(mod, mod_id="9", store=store)
+    repair = repair_live_from_cas(mod, mod_id=frozen, store=store)
     assert repair.ok
     assert repair.reason == "cas_verified_no_durable_info_assets"
     assert not (mod / ".info" / "assets").exists()
@@ -100,18 +100,18 @@ def test_miss_recovery_via_backup_cas(
     view_root = tmp_path / "offline_view"
     monkeypatch.setattr("core.paths.asset_store_dir", lambda: store_root)
     monkeypatch.setattr("core.paths.offline_view_cache_dir", lambda: view_root)
-    monkeypatch.setattr(
-        "services.backup_asset_migration.backup_root",
-        lambda mid: tmp_path / "backup" / str(mid),
-    )
+    frozen = "22222222-3333-4444-8555-666666666666"
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr("services.metadata_backup.data_dir", lambda: data)
     mod = _steam_mod(tmp_path / "M", {"a.png": TINY_A})
     store = AssetStore(root=store_root)
     finalize_live_offline_to_cas(mod, store=store)
-    dest = tmp_path / "backup" / "10" / "offline"
+    dest = data / "mod_backup" / frozen / "offline"
     snapshot_offline_closure(mod / ".info" / "index.html", dest)
     # MISS: wipe LIVE assets (already gone) + keep index+manifest, then wipe assets if any
     clear_info_assets_dir(mod / ".info")
-    repair = repair_live_from_cas(mod, mod_id="10", store=store)
+    repair = repair_live_from_cas(mod, mod_id=frozen, store=store)
     assert repair.ok
     assert not (mod / ".info" / "assets").exists()
     opened = ensure_backup_offline_openable(dest)
@@ -124,18 +124,18 @@ def test_missing_cas_repair_fails(
 ) -> None:
     store_root = tmp_path / "store"
     monkeypatch.setattr("core.paths.asset_store_dir", lambda: store_root)
-    monkeypatch.setattr(
-        "services.backup_asset_migration.backup_root",
-        lambda mid: tmp_path / "backup" / str(mid),
-    )
+    frozen = "33333333-4444-4555-8666-777777777777"
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr("services.metadata_backup.data_dir", lambda: data)
     mod = _steam_mod(tmp_path / "M", {"a.png": TINY_A})
     store = AssetStore(root=store_root)
     finalize_live_offline_to_cas(mod, store=store)
-    dest = tmp_path / "backup" / "11" / "offline"
+    dest = data / "mod_backup" / frozen / "offline"
     snapshot_offline_closure(mod / ".info" / "index.html", dest)
     digest = sha256_bytes(TINY_A)
     store.delete(digest)
-    repair = repair_live_from_cas(mod, mod_id="11", store=store)
+    repair = repair_live_from_cas(mod, mod_id=frozen, store=store)
     assert not repair.ok
     assert "CAS" in repair.reason or any(
         "missing" in i.lower() for i in repair.issues

@@ -18,7 +18,7 @@ from services.backup_storage_cleanup import (
 )
 from services.file_ops import INFO_DIR_NAME, METADATA_FILENAME
 from services.metadata_backup import BACKUP_METADATA_NAME, backup_root, snapshot_from_mod_folder
-from tests.helpers.identity import create_steam_test_mod, prove_managed_folder
+from tests.helpers.identity import create_steam_test_mod, prove_managed_folder, backup_write_id
 
 
 @pytest.fixture()
@@ -82,7 +82,7 @@ def test_snapshot_keeps_index_and_excludes_assets(
 
     snap = snapshot_from_mod_folder(folder, owner_mod_id=pk)
     assert snap is not None
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     assert (dest / BACKUP_METADATA_NAME).is_file()
     assert list(dest.glob("cover.*"))
     assert (dest / "offline" / "index.html").is_file()
@@ -96,7 +96,7 @@ def test_second_snapshot_strips_leftover_assets(
 ) -> None:
     library = tmp_path / "mod"
     folder, pk = _seed_asset_mod(db, library)
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     leftover = dest / "offline" / "assets"
     leftover.mkdir(parents=True)
     (leftover / "old.css").write_text("stale", encoding="utf-8")

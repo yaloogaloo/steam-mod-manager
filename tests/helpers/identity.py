@@ -483,3 +483,22 @@ def frozen_from_pk(db: Any, mod_pk: str | int) -> str:
             f"no Frozen internal_id for mod_pk={mod_pk!r} (got {token!r})"
         )
     return token
+
+
+def backup_write_id(handle: str | int, db: Any | None = None) -> str:
+    """Frozen UUID for ``backup_root`` and cloud backup write paths.
+
+    A digit SQLite ``mod_id`` is resolved through the test database. It is
+    never forwarded as a directory name.
+    """
+    from services.backup_identity import is_frozen_backup_uuid
+
+    token = str(handle or "").strip()
+    if is_frozen_backup_uuid(token):
+        return token
+    database = db
+    if database is None:
+        from core.db_manager import get_db
+
+        database = get_db()
+    return frozen_from_pk(database, token)

@@ -24,7 +24,7 @@ from services.mod_presence import (
     last_rediscovery_stats,
     rediscover_entity_path,
 )
-from tests.helpers.identity import bind_managed_path, write_info_sidecar
+from tests.helpers.identity import bind_managed_path, write_info_sidecar, backup_write_id
 
 APP_ID = 4242
 
@@ -106,7 +106,7 @@ def test_rename_does_not_enter_miss_and_updates_path(
         db, library=library, folder="Religion Expanded", workshop_id="1178185727",
         title="Religion Expanded",
     )
-    backup_before = (backup_root(pk) / "metadata.json").read_text(encoding="utf-8")
+    backup_before = (backup_root(backup_write_id(pk)) / "metadata.json").read_text(encoding="utf-8")
     ws_before = str(db.get_mod_backup_row(pk).get("workspace_id") or "")
     renamed = folder.parent / "Religion Expanded v2"
     folder.rename(renamed)
@@ -118,7 +118,7 @@ def test_rename_does_not_enter_miss_and_updates_path(
     assert str(row.get("internal_id") or "") == frozen
     assert str(row.get("workspace_id") or "") == ws_before
     assert int(row.get("folder_present") or 0) == 1
-    backup_after = (backup_root(pk) / "metadata.json").read_text(encoding="utf-8")
+    backup_after = (backup_root(backup_write_id(pk)) / "metadata.json").read_text(encoding="utf-8")
     from services.mod_identity import read_entity_key
 
     bak_before = json.loads(backup_before)
@@ -257,13 +257,13 @@ def test_true_delete_becomes_miss_and_backup_takeover_works(
     folder, pk, frozen = _create(
         db, library=library, folder="Gone", workshop_id="991007", title="Gone"
     )
-    assert (backup_root(pk) / "metadata.json").is_file()
+    assert (backup_root(backup_write_id(pk)) / "metadata.json").is_file()
     shutil.rmtree(folder)
     mark_missing(pk)
     reconcile_folder_presence(library)
     assert entity_state(pk, db=db) == ENTITY_MISS
     assert not folder.exists()
-    bak = json.loads((backup_root(pk) / "metadata.json").read_text(encoding="utf-8"))
+    bak = json.loads((backup_root(backup_write_id(pk)) / "metadata.json").read_text(encoding="utf-8"))
     from services.mod_identity import read_entity_key
 
     assert read_entity_key(bak) == frozen

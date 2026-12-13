@@ -217,21 +217,19 @@ def test_repair_info_from_backup_manifest_when_live_manifest_gone(
     mod = _steam_mod(tmp_path / "M", {"a.png": TINY_A})
     store = AssetStore(root=tmp_path / "store")
     migrate_info_assets(mod, store=store)
-    dest = tmp_path / "data" / "mod_backup" / "42" / "offline"
+    frozen = "44444444-5555-4666-8777-888888888888"
+    data = tmp_path / "data"
+    monkeypatch.setattr("services.metadata_backup.data_dir", lambda: data)
+    dest = data / "mod_backup" / frozen / "offline"
     dest.mkdir(parents=True)
     snapshot_offline_closure(mod / ".info" / "index.html", dest)
     sync_backup_offline_manifest(
-        dest, source_index=mod / ".info" / "index.html", store=store, mod_id="42"
+        dest, source_index=mod / ".info" / "index.html", store=store, mod_id=frozen
     )
     shutil.rmtree(mod / ".info" / "assets")
     (mod / ".info" / MANIFEST_FILENAME).unlink(missing_ok=True)
 
-    import services.backup_asset_migration as bam
-
-    monkeypatch.setattr(
-        bam, "backup_root", lambda mid: tmp_path / "data" / "mod_backup" / str(mid)
-    )
-    repair = repair_live_from_cas(mod, mod_id="42", store=store)
+    repair = repair_live_from_cas(mod, mod_id=frozen, store=store)
     assert repair.ok
     assert not (mod / ".info" / "assets").exists()
     assert (mod / ".info" / MANIFEST_FILENAME).is_file()

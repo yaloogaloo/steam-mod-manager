@@ -11,7 +11,7 @@ import pytest
 from core.db_manager import DatabaseManager
 from services.file_ops import INFO_DIR_NAME, METADATA_FILENAME, persist_unified_metadata_dict
 from services.metadata_backup import backup_root, reconcile_folder_presence, sync_metadata_backup
-from tests.helpers.identity import create_steam_test_mod, prove_managed_folder, write_info_sidecar
+from tests.helpers.identity import create_steam_test_mod, prove_managed_folder, write_info_sidecar, backup_write_id
 from services.mod_metadata_resolver import (
     ModMetadataResolver,
     resolve_cover_path,
@@ -43,7 +43,7 @@ def _write_backup_files(
     cover: bool = False,
     offline: bool = False,
 ) -> Path:
-    dest = backup_root(mod_id)
+    dest = backup_root(backup_write_id(mod_id))
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "metadata.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
@@ -171,7 +171,7 @@ def test_restored_folder_info_wins_without_resolver_write(
     assert resolved is not None
     assert resolved.display_name == "A"
     saved = json.loads(
-        (backup_root(pk) / "metadata.json").read_text(encoding="utf-8")
+        (backup_root(backup_write_id(pk)) / "metadata.json").read_text(encoding="utf-8")
     )
     # Pure-read: polluted backup remains until an explicit write-path sync.
     assert saved.get("title") == "B" or saved.get("display_name") == "B"
@@ -180,7 +180,7 @@ def test_restored_folder_info_wins_without_resolver_write(
 
     sync_after_metadata_change(pk, folder, "repair")
     saved2 = json.loads(
-        (backup_root(pk) / "metadata.json").read_text(encoding="utf-8")
+        (backup_root(backup_write_id(pk)) / "metadata.json").read_text(encoding="utf-8")
     )
     assert saved2.get("title") == "A" or saved2.get("display_name") == "A"
 
@@ -284,8 +284,8 @@ def test_resolver_does_not_read_missing_info_path(
                 "display_name": "B",
             }
         ),
-        backup_cover_path=str(backup_root(pk) / "cover.jpg"),
-        backup_offline_path=str(backup_root(pk) / "offline" / "index.html"),
+        backup_cover_path=str(backup_root(backup_write_id(pk)) / "cover.jpg"),
+        backup_offline_path=str(backup_root(backup_write_id(pk)) / "offline" / "index.html"),
     )
     assert not folder.exists()
     resolved = ModMetadataResolver().resolve_missing_folder(pk, folder)

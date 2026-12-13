@@ -194,7 +194,7 @@ def test_backup_does_not_create_entity(
     folder = library / "Stardew" / "HasBackupOnly"
     folder.mkdir(parents=True)
     (folder / "x.bin").write_bytes(b"1")
-    orphan_mid = "9000000000999999"
+    orphan_mid = "ffffffff-ffff-ffff-ffff-ffffffffffff"
     bak = backup_root(orphan_mid)
     bak.mkdir(parents=True, exist_ok=True)
     (bak / "metadata.json").write_text(

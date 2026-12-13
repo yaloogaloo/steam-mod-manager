@@ -163,7 +163,7 @@ def test_6_backup_cannot_create_entity(
     data.mkdir()
     monkeypatch.setattr("core.paths.data_dir", lambda: data)
     monkeypatch.setattr("services.metadata_backup.data_dir", lambda: data)
-    orphan = "9000000000999991"
+    orphan = "ffffffff-ffff-ffff-ffff-ffffffffffff"
     bak = backup_root(orphan)
     bak.mkdir(parents=True)
     (bak / "metadata.json").write_text(

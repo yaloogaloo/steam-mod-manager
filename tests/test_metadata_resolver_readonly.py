@@ -14,7 +14,7 @@ from services.file_ops import INFO_DIR_NAME, METADATA_FILENAME, persist_unified_
 from services.metadata_backup import backup_root, load_backup, readable_backup_root
 from services.metadata_backup_sync import drain_backup_queue, sync_after_metadata_change
 from services.mod_metadata_resolver import resolve_mod_metadata
-from tests.helpers.identity import create_steam_test_mod, prove_managed_folder
+from tests.helpers.identity import create_steam_test_mod, prove_managed_folder, backup_write_id
 
 
 @pytest.fixture()
@@ -84,7 +84,7 @@ def _write_mod(
 
 
 def _snapshot_backup_state(mod_id: str) -> dict[str, object]:
-    root = backup_root(mod_id)
+    root = backup_root(backup_write_id(mod_id))
     meta = root / "metadata.json"
     covers = sorted(p.name for p in root.glob("cover.*") if p.is_file())
     offline = root / "offline" / "index.html"
@@ -193,7 +193,7 @@ def test_case4_repeated_sync_is_idempotent(
     sync_after_metadata_change(pk, folder, "edit")
     sync_after_metadata_change(pk, folder, "edit")
     drain_backup_queue(timeout=5.0)
-    root = backup_root(pk)
+    root = backup_root(backup_write_id(pk))
     covers = list(root.glob("cover.*"))
     assert len(covers) == 1
     assert (root / "offline" / "index.html").is_file()
@@ -209,7 +209,7 @@ def test_case5_deleting_info_cover_preserves_and_restores_backup_cover(
         db, library, game="G", title="M5", workshop="940005", meta_title="Cover", with_cover=True
     )
 
-    dest = readable_backup_root(pk)
+    dest = readable_backup_root(backup_write_id(pk))
     assert dest is not None
     backup_covers = list(dest.glob("cover.*"))
     assert backup_covers
@@ -222,7 +222,7 @@ def test_case5_deleting_info_cover_preserves_and_restores_backup_cover(
     data.pop("cover_path", None)
     persist_unified_metadata_dict(folder, data, sync_backup=False)
     sync_after_metadata_change(pk, folder, "cover_change", wait=True)
-    dest = readable_backup_root(pk)
+    dest = readable_backup_root(backup_write_id(pk))
     assert dest is not None
     kept = list(dest.glob("cover.*"))
     assert kept
@@ -240,10 +240,10 @@ def test_case6_deleting_mod_folder_keeps_backup(
         db, library, game="G", title="M6", workshop="940006", meta_title="Keep"
     )
 
-    assert (backup_root(pk) / "metadata.json").is_file()
+    assert (backup_root(backup_write_id(pk)) / "metadata.json").is_file()
     shutil.rmtree(folder)
     assert not folder.exists()
-    assert (backup_root(pk) / "metadata.json").is_file()
+    assert (backup_root(backup_write_id(pk)) / "metadata.json").is_file()
     resolved = resolve_mod_metadata(pk, folder)
     assert resolved is not None
     assert resolved.folder_present is False
@@ -258,7 +258,7 @@ def test_case7_backup_never_writes_info(
         db, library, game="G", title="M7", workshop="940007", meta_title="INFO"
     )
 
-    backup_meta = backup_root(pk) / "metadata.json"
+    backup_meta = backup_root(backup_write_id(pk)) / "metadata.json"
     polluted = json.loads(backup_meta.read_text(encoding="utf-8"))
     polluted["title"] = "BACKUP"
     polluted["display_name"] = "BACKUP"

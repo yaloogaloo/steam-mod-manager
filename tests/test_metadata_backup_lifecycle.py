@@ -19,6 +19,7 @@ from services.metadata_backup_sync import (
 )
 from services.mod_metadata_resolver import resolve_mod_metadata
 from tests.helpers.identity import (
+    backup_write_id,
     bind_managed_path,
     create_steam_test_mod,
     write_info_sidecar,
@@ -179,7 +180,7 @@ def test_case3_rebuild_creates_missing_backup(
     )
     (folder / "content.txt").write_text("x", encoding="utf-8")
 
-    backup_meta = backup_root(pk) / "metadata.json"
+    backup_meta = backup_root(backup_write_id(pk)) / "metadata.json"
     assert not backup_meta.is_file()
 
     monkeypatch.setattr(
@@ -210,7 +211,7 @@ def test_case4_backup_never_writes_back_to_info(
         meta_title="FromInfo",
     )
 
-    backup_meta = backup_root(pk) / "metadata.json"
+    backup_meta = backup_root(backup_write_id(pk)) / "metadata.json"
     assert backup_meta.is_file()
     polluted = json.loads(backup_meta.read_text(encoding="utf-8"))
     polluted["title"] = "FromBackup"
@@ -260,10 +261,10 @@ def test_case5_offline_sync_copies_index(
     persist_unified_metadata_dict(folder, data)
     sync_after_metadata_change(pk, folder, "offline_change", wait=True)
 
-    backup_index = backup_root(pk) / "offline" / "index.html"
+    backup_index = backup_root(backup_write_id(pk)) / "offline" / "index.html"
     assert backup_index.is_file()
     assert "offline" in backup_index.read_text(encoding="utf-8")
-    assert not (backup_root(pk) / "offline" / "assets").exists()
+    assert not (backup_root(backup_write_id(pk)) / "offline" / "assets").exists()
     assert (assets / "all.css").is_file()
 
 
@@ -280,7 +281,7 @@ def test_sync_forbids_backup_write_when_folder_missing(
     )
     pk = str(created.mod_id)
     # Seed an existing backup so we can detect mutation
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     dest.mkdir(parents=True)
     original = {"title": "Seed", "published_file_id": "930006"}
     meta = dest / "metadata.json"

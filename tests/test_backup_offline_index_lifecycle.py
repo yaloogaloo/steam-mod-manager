@@ -29,7 +29,7 @@ from services.metadata_backup_sync import (
 )
 from services.mod_metadata_resolver import resolve_offline_page
 from services.mod_presence import backup_offline_index, entity_state, ENTITY_MISS
-from tests.helpers.identity import bind_managed_path, write_info_sidecar
+from tests.helpers.identity import bind_managed_path, write_info_sidecar, backup_write_id
 
 APP_ID = 4242
 TINY_PNG = (
@@ -124,7 +124,7 @@ def _write_steam_legacy_offline(folder: Path, html: str = "<html>steam-legacy</h
 
 
 def _backup_index(pk: str) -> Path:
-    dest = readable_backup_root(pk)
+    dest = readable_backup_root(backup_write_id(pk))
     assert dest is not None
     return dest / BACKUP_OFFLINE_DIR / BACKUP_OFFLINE_INDEX
 
@@ -138,7 +138,7 @@ def test_canonical_offline_first_backup_writes_index(
     dest = _backup_index(pk)
     assert dest.is_file()
     assert "canonical" in dest.read_text(encoding="utf-8")
-    assert not (backup_root(pk) / BACKUP_OFFLINE_DIR / "assets").exists()
+    assert not (backup_root(backup_write_id(pk)) / BACKUP_OFFLINE_DIR / "assets").exists()
 
 
 def test_second_backup_keeps_offline_index(
@@ -176,7 +176,7 @@ def test_cover_update_does_not_drop_offline(
     (folder / INFO_DIR_NAME / "cover.png").write_bytes(TINY_PNG)
     sync_after_metadata_change(pk, folder, "cover_change", wait=True)
     assert _backup_index(pk).is_file()
-    assert list(backup_root(pk).glob("cover.*"))
+    assert list(backup_root(backup_write_id(pk)).glob("cover.*"))
 
 
 def test_cleanup_does_not_delete_offline_index(
@@ -185,7 +185,7 @@ def test_cleanup_does_not_delete_offline_index(
     folder, pk = _seed(db, tmp_path, workshop_id="981005", title="CleanupKeep")
     _write_canonical_offline(folder)
     sync_after_metadata_change(pk, folder, "import", wait=True)
-    leftover = backup_root(pk) / BACKUP_OFFLINE_DIR / "assets"
+    leftover = backup_root(backup_write_id(pk)) / BACKUP_OFFLINE_DIR / "assets"
     leftover.mkdir(parents=True, exist_ok=True)
     (leftover / "old.css").write_text("stale", encoding="utf-8")
     stats = strip_live_backup_offline_assets(data_root / "mod_backup", [pk])
@@ -201,7 +201,7 @@ def test_full_offline_assets_never_enter_backup(
     _write_canonical_offline(folder)
     snap = snapshot_from_mod_folder(folder, owner_mod_id=pk)
     assert snap is not None
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     assert (dest / BACKUP_OFFLINE_DIR / BACKUP_OFFLINE_INDEX).is_file()
     assert not (dest / BACKUP_OFFLINE_DIR / "assets").exists()
     assert not (dest / "assets").exists()
@@ -253,7 +253,7 @@ def test_live_offline_missing_preserves_existing_backup_page(
 ) -> None:
     folder, pk = _seed(db, tmp_path, workshop_id="981018", title="KeepStale")
     sync_after_metadata_change(pk, folder, "import", wait=True)
-    dest = readable_backup_root(pk)
+    dest = readable_backup_root(backup_write_id(pk))
     assert dest is not None
     leftover = dest / BACKUP_OFFLINE_DIR
     leftover.mkdir(parents=True, exist_ok=True)
@@ -278,8 +278,8 @@ def test_steam_legacy_info_index_is_copied_to_backup_offline(
     dest = _backup_index(pk)
     assert dest.is_file()
     assert "steam-legacy" in dest.read_text(encoding="utf-8")
-    assert not (backup_root(pk) / BACKUP_OFFLINE_DIR / "assets").exists()
-    assert not (backup_root(pk) / "assets").exists()
+    assert not (backup_root(backup_write_id(pk)) / BACKUP_OFFLINE_DIR / "assets").exists()
+    assert not (backup_root(backup_write_id(pk)) / "assets").exists()
     row = db.get_mod_backup_row(pk)
     assert row is not None
     assert str(row.get("backup_offline_path") or "").endswith(
@@ -308,7 +308,7 @@ def test_rebuild_backfills_missing_steam_legacy_offline(
 ) -> None:
     folder, pk = _seed(db, tmp_path, workshop_id="981010", title="RebuildLegacy")
     _write_steam_legacy_offline(folder)
-    dest = backup_root(pk)
+    dest = backup_root(backup_write_id(pk))
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(folder / INFO_DIR_NAME / "metadata.json", dest / "metadata.json")
     (dest / "cover.png").write_bytes(TINY_PNG)

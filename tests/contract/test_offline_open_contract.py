@@ -82,10 +82,6 @@ def test_open_never_uses_backup_assets(
     view_root = tmp_path / "offline_view"
     monkeypatch.setattr("core.paths.asset_store_dir", lambda: store_root)
     monkeypatch.setattr("core.paths.offline_view_cache_dir", lambda: view_root)
-    monkeypatch.setattr(
-        "services.backup_asset_migration.backup_root",
-        lambda mid: tmp_path / "backup" / str(mid),
-    )
     dest = tmp_path / "bak" / "offline"
     dest.mkdir(parents=True)
     (dest / "assets").mkdir()

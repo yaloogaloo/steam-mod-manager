@@ -107,20 +107,20 @@ def test_repair_and_miss_from_cas(
     from core.cas_runtime import reset_cas_runtime_cache
 
     reset_cas_runtime_cache()
-    monkeypatch.setattr(
-        "services.backup_asset_migration.backup_root",
-        lambda mid: tmp_path / "backup" / str(mid),
-    )
+    frozen = "11111111-2222-4333-8444-555555555555"
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr("services.metadata_backup.data_dir", lambda: data)
     mod = _steam_mod(tmp_path / "M", {"a.png": TINY_A})
     store = AssetStore(root=store_root)
     migrate_info_assets(mod, store=store)
-    dest = tmp_path / "backup" / "5" / "offline"
+    dest = data / "mod_backup" / frozen / "offline"
     snapshot_offline_closure(mod / ".info" / "index.html", dest)
     # MISS-like: wipe LIVE assets
     for p in (mod / ".info" / "assets").iterdir():
         p.unlink()
     (mod / ".info" / "assets").rmdir()
-    repair = repair_live_from_cas(mod, mod_id="5", store=store)
+    repair = repair_live_from_cas(mod, mod_id=frozen, store=store)
     assert repair.ok
     # Phase 6: Repair does not recreate durable .info/assets
     assert not (mod / ".info" / "assets").exists()
@@ -140,20 +140,20 @@ def test_missing_cas_repair_fails(
 ) -> None:
     store_root = tmp_path / "store"
     monkeypatch.setattr("core.paths.asset_store_dir", lambda: store_root)
-    monkeypatch.setattr(
-        "services.backup_asset_migration.backup_root",
-        lambda mid: tmp_path / "backup" / str(mid),
-    )
+    frozen = "22222222-3333-4444-8555-666666666666"
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr("services.metadata_backup.data_dir", lambda: data)
     mod = _steam_mod(tmp_path / "M", {"a.png": TINY_A})
     store = AssetStore(root=store_root)
     migrate_info_assets(mod, store=store)
-    dest = tmp_path / "backup" / "6" / "offline"
+    dest = data / "mod_backup" / frozen / "offline"
     snapshot_offline_closure(mod / ".info" / "index.html", dest)
     digest = sha256_bytes(TINY_A)
     store.delete(digest)
     for p in (mod / ".info" / "assets").iterdir():
         p.unlink()
-    repair = repair_live_from_cas(mod, mod_id="6", store=store)
+    repair = repair_live_from_cas(mod, mod_id=frozen, store=store)
     assert not repair.ok
     assert any("missing" in i.lower() or "missing" in repair.reason.lower() for i in (repair.issues or [repair.reason]))
 

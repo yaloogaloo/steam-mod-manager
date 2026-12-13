@@ -25,6 +25,7 @@ from services.mod_metadata_resolver import resolve_mod_metadata
 from tools.metadata_ownership_audit import run_audit
 from tools.metadata_ownership_common import CODE_METADATA_FOREIGN_OWNER, DECISION_APPROVE
 from tools.metadata_ownership_repair import apply_plan, build_preview
+from tests.helpers.identity import backup_write_id
 
 STARDEW = 413150
 BG3 = 1086940
@@ -79,8 +80,10 @@ def _seed_cross_game_1333(
     )
     bg3_mid = str(bg3.mod_id)
     sd_mid = str(sd.mod_id)
-    db.update_mod_identity_fields(bg3_mid, internal_id=bg3_mid, workspace_id=SHARED_WS)
-    db.update_mod_identity_fields(sd_mid, internal_id=sd_mid, workspace_id=SHARED_WS)
+    bg3_frozen = str(bg3.internal_id)
+    sd_frozen = str(sd.internal_id)
+    db.update_mod_identity_fields(bg3_mid, workspace_id=SHARED_WS)
+    db.update_mod_identity_fields(sd_mid, workspace_id=SHARED_WS)
 
     bg3_folder = library / "Baldurs Gate 3" / "Community Library"
     bg3_folder.mkdir(parents=True)
@@ -88,7 +91,7 @@ def _seed_cross_game_1333(
     _write_info(
         bg3_folder,
         {
-            "internal_id": bg3_mid,
+            "internal_id": bg3_frozen,
             "workspace_id": SHARED_WS,
             "external_id": SHARED_WS,
             "platform": PLATFORM_NEXUS,
@@ -110,7 +113,7 @@ def _seed_cross_game_1333(
     _write_info(
         sd_folder,
         {
-            "internal_id": sd_mid,
+            "internal_id": sd_frozen,
             "workspace_id": SHARED_WS,
             "external_id": SHARED_WS,
             "platform": PLATFORM_NEXUS,
@@ -141,7 +144,7 @@ def test_1_bg3_metadata_cannot_show_on_stardew(
     )
 
     # Inject foreign BG3 app_id into Stardew backup — resolver must refuse it.
-    bak = backup_root(sd_mid) / "metadata.json"
+    bak = backup_root(backup_write_id(sd_mid)) / "metadata.json"
     payload = json.loads(bak.read_text(encoding="utf-8"))
     payload["app_id"] = BG3
     payload["url"] = "https://www.nexusmods.com/baldursgate3/mods/1333"
@@ -151,7 +154,7 @@ def test_1_bg3_metadata_cannot_show_on_stardew(
     _write_info(
         sd_folder,
         {
-            "internal_id": sd_mid,
+            "internal_id": backup_write_id(sd_mid),
             "app_id": BG3,
             "url": "https://www.nexusmods.com/baldursgate3/mods/1333",
             "description": BG3_DESC,
@@ -184,7 +187,7 @@ def test_2_stardew_metadata_cannot_overwrite_bg3(
         db, library, data, monkeypatch
     )
     # Poison BG3 backup with Stardew URL/app
-    bak = backup_root(bg3_mid) / "metadata.json"
+    bak = backup_root(backup_write_id(bg3_mid)) / "metadata.json"
     payload = json.loads(bak.read_text(encoding="utf-8"))
     payload["app_id"] = STARDEW
     payload["url"] = "https://www.nexusmods.com/stardewvalley/mods/1333"
@@ -255,8 +258,8 @@ def test_4_cache_regen_does_not_pollute(
 
     sync_metadata_backup(sd_folder)
     sync_metadata_backup(bg3_folder)
-    sd_bak = json.loads((backup_root(sd_mid) / "metadata.json").read_text(encoding="utf-8"))
-    bg3_bak = json.loads((backup_root(bg3_mid) / "metadata.json").read_text(encoding="utf-8"))
+    sd_bak = json.loads((backup_root(backup_write_id(sd_mid)) / "metadata.json").read_text(encoding="utf-8"))
+    bg3_bak = json.loads((backup_root(backup_write_id(bg3_mid)) / "metadata.json").read_text(encoding="utf-8"))
     assert not (sd_bak.get("description") or "").strip() or sd_bak.get("description") != BG3_DESC
     assert BG3_DESC in (bg3_bak.get("description") or "")
 
@@ -280,18 +283,19 @@ def test_5_backup_restore_refuses_cross_game(
         operation="import",
     )
     mid = str(created.mod_id)
-    db.update_mod_identity_fields(mid, internal_id=mid, workspace_id="9991", app_id=STARDEW)
+    frozen = str(created.internal_id)
+    db.update_mod_identity_fields(mid, workspace_id="9991", app_id=STARDEW)
 
     folder = tmp_path / "mod" / "Stardew Valley" / "Local"
     folder.mkdir(parents=True)
     db.update_mod_identity_fields(mid, last_known_path=str(folder), folder_present=True)
 
-    bak = backup_root(mid)
+    bak = backup_root(frozen)
     bak.mkdir(parents=True)
     (bak / "metadata.json").write_text(
         json.dumps(
             {
-                "internal_id": mid,
+                "internal_id": frozen,
                 "workspace_id": "9991",
                 "app_id": BG3,
                 "url": "https://www.nexusmods.com/baldursgate3/mods/9991",
@@ -346,7 +350,7 @@ def test_7_folder_rename_does_not_change_ownership(
     assert resolved.app_id == STARDEW
     # Folder digit name must not be used as backup owner
     sync_metadata_backup(renamed)
-    assert (backup_root(sd_mid) / "metadata.json").is_file()
+    assert (backup_root(backup_write_id(sd_mid)) / "metadata.json").is_file()
     assert not (data / "mod_backup" / "1333" / "metadata.json").is_file()
 
 
