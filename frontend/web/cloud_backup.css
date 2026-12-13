@@ -113,7 +113,7 @@
 }
 #cloud-space .cloud-game-icon {
     grid-column: 1; grid-row: 1 / span 2;
-    width: 64px; height: 36px; border-radius: 6px; flex: 0 0 64px;
+    width: 64px; height: 36px; border-radius: var(--radius-control); flex: 0 0 64px;
     display: grid; place-items: center; overflow: hidden;
     background: transparent; border: 0; padding: 0;
     color: var(--cb-mint);
@@ -198,7 +198,7 @@
 }
 #cloud-space .cloud-connection-menu button {
     width: 100%; justify-content: flex-start; text-align: left; padding: 6px 10px;
-    border-radius: 6px; border: 1px solid var(--cb-divider); background: var(--cb-btn-bg);
+    border-radius: var(--radius-control); border: 1px solid var(--cb-divider); background: var(--cb-btn-bg);
     color: var(--cb-text); font-size: 12.5px; cursor: pointer;
 }
 #cloud-space .cloud-connection-menu button:hover:not(:disabled) { border-color: var(--cb-mint); }
@@ -263,7 +263,7 @@
 #cloud-space .cloud-btn-outline,
 #cloud-space .cloud-btn-danger {
     display: inline-flex; align-items: center; justify-content: center; gap: 7px;
-    height: 36px; padding: 0 16px; border-radius: 8px; font-size: 13px; font-weight: 600;
+    height: 36px; padding: 0 16px; border-radius: var(--radius-card); font-size: 13px; font-weight: 600;
     cursor: pointer; white-space: nowrap; transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
 }
 #cloud-space .cloud-btn-sm { height: 32px; padding: 0 11px; font-size: 12.5px; border-radius: 7px; font-weight: 500; }
@@ -295,7 +295,7 @@
 /* Banners & Status Lines */
 #cloud-space .cloud-banner {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 8px 14px; border-radius: 8px; font-size: 12.5px; border: 1px solid var(--cb-bar-border);
+    padding: 8px 14px; border-radius: var(--radius-card); font-size: 12.5px; border: 1px solid var(--cb-bar-border);
 }
 #cloud-space .cloud-banner[hidden] { display: none; }
 #cloud-space .cloud-banner-info { background: var(--cb-blue-bg); border-color: var(--cb-blue-border); color: var(--cb-text); }
@@ -392,7 +392,7 @@
 #cloud-space .cloud-search-box input::placeholder { color: var(--cb-muted); }
 #cloud-space .cloud-search-box:focus-within { border-color: var(--cb-mint); }
 #cloud-space .cloud-row3-controls select {
-    height: 32px; padding: 0 28px 0 10px; border-radius: 6px; font-size: 12.5px;
+    height: 32px; padding: 0 28px 0 10px; border-radius: var(--radius-control); font-size: 12.5px;
     appearance: none; background-color: var(--cb-input-bg); border: 1px solid var(--cb-input-border);
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a8c4c0' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
     background-repeat: no-repeat; background-position: right 8px center;
@@ -470,7 +470,7 @@
     display: flex; justify-content: flex-end; gap: 6px;
 }
 #cloud-space .cloud-tasks-table .cloud-actions button {
-    height: 26px; padding: 0 10px; border-radius: 6px; flex: none;
+    height: 26px; padding: 0 10px; border-radius: var(--radius-control); flex: none;
 }
 #cloud-space .cloud-failed-table th:nth-child(1),
 #cloud-space .cloud-failed-table td:nth-child(1) { width: 38px; text-align: center; padding: 0; }
@@ -498,7 +498,7 @@
 #cloud-space .cloud-actions { display: inline-flex; align-items: center; gap: 6px; }
 #cloud-space .cloud-row-btn,
 #cloud-space .cloud-actions button:not(.cloud-row-more) {
-    height: 26px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: 500;
+    height: 26px; padding: 0 10px; border-radius: var(--radius-control); font-size: 12px; font-weight: 500;
     background: var(--cb-btn-bg); border: 1px solid var(--cb-btn-border);
     color: var(--cb-text); cursor: pointer; white-space: nowrap;
 }
@@ -529,7 +529,7 @@
     background: transparent; border-color: transparent; color: var(--cb-text);
 }
 #cloud-space .cloud-row-more {
-    height: 26px; width: 26px; padding: 0; border: 0; border-radius: 6px;
+    height: 26px; width: 26px; padding: 0; border: 0; border-radius: var(--radius-control);
     background: transparent; color: var(--cb-muted); font-size: 14px; font-weight: 700;
     letter-spacing: 1px; cursor: pointer; display: inline-grid; place-items: center;
 }
@@ -698,7 +698,7 @@
 }
 #cloud-space .cloud-pagination span { margin-right: auto; }
 #cloud-space .cloud-pagination button {
-    height: 28px; padding: 0 11px; border-radius: 6px; font-size: 12px;
+    height: 28px; padding: 0 11px; border-radius: var(--radius-control); font-size: 12px;
     background: var(--cb-btn-bg); border: 1px solid var(--cb-btn-border); color: var(--cb-text); cursor: pointer;
 }
 #cloud-space .cloud-pagination button:hover:not(:disabled) { border-color: var(--cb-mint); }
@@ -707,7 +707,7 @@
     position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 30;
     height: 44px; min-height: 44px; max-height: 44px; margin: 0;
     display: inline-flex; align-items: center; gap: 8px; padding: 0 12px;
-    border-radius: 8px; background: var(--surface-2, #142426); border: 1px solid var(--surface-line, var(--cb-bar-border));
+    border-radius: var(--radius-card); background: var(--surface-2, #142426); border: 1px solid var(--surface-line, var(--cb-bar-border));
     box-shadow: 0 10px 28px #0008; color: var(--cb-text);
 }
 #cloud-selection-bar[hidden] { display: none !important; }

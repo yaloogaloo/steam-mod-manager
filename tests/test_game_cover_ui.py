@@ -32,7 +32,7 @@ def test_failed_task_actions_keep_a_140px_slot():
     assert "gap: 6px" in block
     assert "height: 26px" in block
     assert "padding: 0 10px" in block
-    assert "border-radius: 6px" in block
+    assert "border-radius: var(--radius-control)" in block or "border-radius: 6px" in block
 
 
 def test_every_game_identity_reads_the_store_cover():

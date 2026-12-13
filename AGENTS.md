@@ -23,7 +23,7 @@ If you touch any of:
 run:
 
 ```
-python -m pytest tests/test_game_cover_service.py tests/test_game_cover_ui.py tests/test_metadata_ownership_contract.py
+python -m pytest tests/test_game_cover_service.py tests/test_game_cover_ui.py tests/test_metadata_save_and_workshop_title.py
 ```
 
 Do not treat the task as done if that gate fails.
