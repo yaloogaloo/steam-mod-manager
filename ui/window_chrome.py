@@ -22,7 +22,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ui.styles import ACCENT_ERROR, BACKGROUND_PRIMARY, BORDER_DEFAULT, TEXT_PRIMARY
+BACKGROUND_PRIMARY = "#121820"
+TEXT_PRIMARY = "#e8eef5"
+BORDER_DEFAULT = "#2c3a4d"
+ACCENT_ERROR = "#e06c75"
 
 # DWM attribute for immersive dark mode (Win10 1809+ / Win11).
 _DWMWA_USE_IMMERSIVE_DARK_MODE = 20

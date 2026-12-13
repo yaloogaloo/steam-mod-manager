@@ -57,24 +57,6 @@ def test_membership_predicates_do_not_probe_external_projection() -> None:
     assert violations == []
 
 
-def test_library_sort_mode_uses_canonical_membership() -> None:
-    path = ROOT / "ui" / "library_view.py"
-    source = path.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    target = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_apply_view_filter":
-            target = node
-            break
-    assert target is not None
-    body = ast.get_source_segment(source, target) or ""
-    assert "entry_is_deployed" in body
-    assert "map_to_launcher_id" not in body
-    assert "is_sortable_member" not in body
-    assert "modsettings" not in body
-    assert "ugc_" not in body
-
-
 def test_deployed_filter_uses_canonical_membership() -> None:
     source = (ROOT / "ui" / "library_query.py").read_text(encoding="utf-8")
     tree = ast.parse(source)

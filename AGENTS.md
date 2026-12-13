@@ -11,22 +11,19 @@ These invariants are enforced by tests, not by the editor you use.
 
 Do not create a second product authority. Per-task analysis belongs in the agent reply (goal, current path, invariants, conflicts, scope, acceptance). Do not add audit markdown for routine changes. Layout helpers: `tests/helpers/ui_layout_contract.py`.
 
-## UI SAFETY / COVER OWNERSHIP REGRESSION GATE
+## COVER OWNERSHIP REGRESSION GATE
 
 If you touch any of:
 
-- `ui/mod_detail_panel.py` (`show_mod`, success handlers)
-- `ui/dependency_item_widget.py` (`set_items`)
-- `ui/window_lifecycle.py` (`setParent`, `detach_owned_widget`)
-- `ui/library_view.py` (`notify_mod_changed` flush)
 - `services/file_ops.py` (`_build_unified_payload`, `cover_path`)
 - `services/info_sidecar.py` (`apply_sidecar_to_db`)
 - `services/metadata_refresh.py`
+- `services/game_cover.py`
 
 run:
 
 ```
-python -m pytest tests/test_success_path_ui_invariants.py tests/test_cover_ownership_invariants.py tests/test_widget_detach_lifecycle.py tests/test_ui_lifecycle_static_guard.py
+python -m pytest tests/test_game_cover_service.py tests/test_game_cover_ui.py tests/test_metadata_ownership_contract.py
 ```
 
 Do not treat the task as done if that gate fails.
@@ -73,14 +70,12 @@ If card cover markup/loading, `.cover` image sizing, or the Web cover preview
 changes, run:
 
 ```
-python -m pytest tests/test_web_cover_visual.py tests/test_card_scheme_c.py tests/test_web_library.py
+python -m pytest tests/test_web_cover_visual.py tests/test_web_library.py
 ```
 
-Also capture the canonical read-only Qt UI with `tools/cover_visual_probe.py`
+Also capture the canonical WebView2 UI with `tools/cover_visual_probe.py`
 at two desktop viewports and record the actual DPI (include DPR 1.0 and the
-normal desktop DPR when they differ). The probe checks frozen real image
-hashes, image bounds, visible source regions, native painted pixels, Inspector
-resource identity, placeholders, and return after scrolling.
+normal desktop DPR when they differ).
 
 Container height alone is not a cover-content acceptance criterion. Preserve
 the approved references in `tests/fixtures/cover_visual/manifest.json`; only
@@ -104,23 +99,18 @@ If you touch any of:
 - `services/paradox_activation.py`
 - `services/bg3_activation.py`
 - `services/wh3_activation.py`
-- `ui/library_view.py`
 - `ui/library_query.py`
 
 run:
 
 ```
-python -m pytest tests/test_canonical_membership_contract.py tests/test_canonical_membership_static_guard.py tests/test_canonical_identity_contract.py tests/test_canonical_identity_static_guard.py tests/test_ck3_sort_mode_ui.py tests/test_stellaris_activation.py tests/test_bg3_sort_mode_ui.py tests/test_wh3_activation.py
+python -m pytest tests/test_canonical_membership_contract.py tests/test_canonical_membership_static_guard.py tests/test_canonical_identity_contract.py tests/test_canonical_identity_static_guard.py tests/test_stellaris_activation.py tests/test_wh3_activation.py
 ```
 
 Do not treat the task as done if that gate fails. A non-empty sort list, a
 changed order file, or a successful drag is not this contract.
 
 ## Invariants
-
-VISIBLE CHILD LIFECYCLE: a visible child is `hide` → detach → `deleteLater`
-via `detach_owned_widget`. `setParent(None)` on a visible `QWidget` maps a
-top-level window.
 
 USER COVER OWNERSHIP: `user_override_fields.cover` means generic refresh,
 official sync, and sidecar rescan must not change `mods.cover_path` or the
@@ -129,9 +119,6 @@ live cover bytes. A foreign absolute path (another tree) must not be stored.
 SUCCESS PATH UI: cover upload, cover refresh, metadata refresh, and offline
 save must not open an unsolicited modal, top-level widget, or Explorer window.
 Open Folder and Open Offline are separate explicit actions.
-
-DETAIL SYNC: one logical mutation → one `show_mod` (`_canonical_detail_sync`).
-Projection flush updates cards and must not rebuild Detail again for that id.
 
 ## Production mutation boundary
 

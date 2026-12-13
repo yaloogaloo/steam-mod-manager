@@ -253,27 +253,12 @@ def _isolate_production_data(
         raising=False,
     )
     monkeypatch.setattr(
-        "tools.archive.legacy_workspace_backup.data_dir",
-        _data_dir,
-        raising=False,
-    )
-    monkeypatch.setattr(
         "services.metadata_backup_sync.default_mod_library",
         _default_mod_library,
         raising=False,
     )
     monkeypatch.setattr(
         "services.library_reconcile.default_mod_library",
-        _default_mod_library,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "services.library_maintenance.data_dir",
-        _data_dir,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "services.library_maintenance.default_mod_library",
         _default_mod_library,
         raising=False,
     )
