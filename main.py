@@ -292,16 +292,27 @@ def launch_webview2_gui(
     from desktop.webview2_dev_launch import launch_webview2_host
 
     daily_production = not isolated_root and not read_only
-    return launch_webview2_host(
-        isolated_root=isolated_root,
-        writable=writable,
-        allow_production=allow_production or daily_production,
-        read_only=read_only,
-        evidence=evidence,
-        user_data=user_data,
-        extra=extra,
-        python_daily_entry=daily_production,
-    )
+    allow_qt_fallback = not isolated_root and not evidence and "--probe" not in (extra or [])
+    try:
+        rc = launch_webview2_host(
+            isolated_root=isolated_root,
+            writable=writable,
+            allow_production=allow_production or daily_production,
+            read_only=read_only,
+            evidence=evidence,
+            user_data=user_data,
+            extra=extra,
+            python_daily_entry=daily_production,
+        )
+    except RuntimeError as exc:
+        if not allow_qt_fallback:
+            raise
+        logging.warning("WebView2 host unavailable (%s); falling back to Qt WebEngine host (--host qt).", exc)
+        return launch_gui(next_frontend=True, read_only=read_only)
+    if allow_qt_fallback and rc in (-2147450730, 0x80008096):
+        logging.warning("WebView2 host exited with missing .NET Desktop Runtime (%s); falling back to Qt WebEngine host (--host qt).", rc)
+        return launch_gui(next_frontend=True, read_only=read_only)
+    return rc
 
 
 def _run_gui(*, next_frontend: bool = True, read_only: bool = False) -> int:

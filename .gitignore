@@ -75,3 +75,5 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+desktop/webview2_host/publish/

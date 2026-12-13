@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HOST_PROJECT = REPO_ROOT / "desktop" / "webview2_host" / "SmmDesktop.csproj"
-DEV_HOST_DIR = REPO_ROOT / "_tmp" / "agent_runs" / "webview2_dev" / "host"
+PUBLISHED_HOST_DIR = REPO_ROOT / "desktop" / "webview2_host" / "publish"
+DEV_HOST_DIR = PUBLISHED_HOST_DIR
 DEV_HOST_EXE = DEV_HOST_DIR / "SmmDesktop.exe"
 
 
@@ -93,10 +94,14 @@ def ensure_host_executable(
     completed = subprocess.run(
         [
             dotnet,
-            "build",
+            "publish",
             str(HOST_PROJECT),
             "-c",
             "Release",
+            "-r",
+            "win-x64",
+            "--self-contained",
+            "true",
             "-o",
             str(host_dir),
             "--verbosity",
@@ -112,7 +117,7 @@ def ensure_host_executable(
     )
     if completed.returncode != 0 or not host_exe.is_file():
         raise RuntimeError(
-            "dotnet build failed for SmmDesktop:\n"
+            "dotnet publish failed for SmmDesktop:\n"
             + (completed.stdout or "")
             + (completed.stderr or "")
         )
