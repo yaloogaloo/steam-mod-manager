@@ -78,17 +78,51 @@ class OrderBackend(Protocol):
     ) -> tuple[list, dict[str, int]]: ...
 
 
-class ParadoxOrderBackend:
+class _BaseOrderBackend:
+    _tooltip: str = "进入已部署 Mod 的 Load Order 排序工作区"
+    _search_in_sort: bool = True
+    _visible_display_numbers: bool = True
+
+    def sort_mode_tooltip(self) -> str:
+        return self._tooltip
+
+    def search_in_sort_mode(self) -> bool:
+        return self._search_in_sort
+
+    def sort_token(self, obj: object) -> str:
+        raise NotImplementedError
+
+    def bind_token(self, obj: object) -> str:
+        return self.sort_token(obj)
+
+    def is_sortable_member(self, index: object, **kwargs: Any) -> bool:
+        """Canonical membership only. External files are projection, not membership."""
+        del kwargs
+        from services.canonical_membership import entry_is_deployed
+
+        return entry_is_deployed(index)
+
+    def persist_order(self, tokens: list[str] | None = None, **kwargs: Any) -> list[str]:
+        raise NotImplementedError
+
+    def sort_entries(self, entries: list, **kwargs: Any) -> tuple[list, dict[str, int]]:
+        order = self.persist_order(None, **kwargs)
+        rank = {mid: i for i, mid in enumerate(order)}
+        out = list(entries)
+        out.sort(key=lambda pair: rank.get(self.sort_token(pair[0]), 10**9))
+        if self._visible_display_numbers:
+            return out, display_numbers([self.sort_token(pair[0]) for pair in out])
+        return out, display_numbers(order)
+
+
+class ParadoxOrderBackend(_BaseOrderBackend):
     def __init__(self, app_id: int) -> None:
         self.app_id = int(app_id)
 
     def sort_mode_tooltip(self) -> str:
         if is_stellaris_activation_app(self.app_id):
             return "进入 Stellaris 已启用 Mod 的 Load Order 排序工作区"
-        return "进入已部署 Mod 的 Load Order 排序工作区"
-
-    def search_in_sort_mode(self) -> bool:
-        return True
+        return self._tooltip
 
     def sort_token(self, obj: object) -> str:
         """CK3/Stellaris order token is the Frozen ``internal_id``."""
@@ -96,16 +130,6 @@ class ParadoxOrderBackend:
 
         token = str(getattr(obj, "internal_id", "") or "").strip()
         return token if is_frozen_internal_uuid(token) else ""
-
-    def bind_token(self, obj: object) -> str:
-        return self.sort_token(obj)
-
-    def is_sortable_member(self, index: object, **kwargs: Any) -> bool:
-        """Canonical membership only. Launcher descriptor availability is projection."""
-        del kwargs
-        from services.canonical_membership import entry_is_deployed
-
-        return entry_is_deployed(index)
 
     def get_sortable_mods(self, **kwargs: Any) -> list[str]:
         from services.canonical_membership import canonical_deployed_internal_ids
@@ -143,37 +167,17 @@ class ParadoxOrderBackend:
 
         return sync_paradox_launcher(kwargs.get("db"), app_id=self.app_id)
 
-    def sort_entries(self, entries: list, **kwargs: Any) -> tuple[list, dict[str, int]]:
-        order = self.persist_order(None, **kwargs)
-        rank = {mid: i for i, mid in enumerate(order)}
-        out = list(entries)
-        out.sort(key=lambda pair: rank.get(self.sort_token(pair[0]), 10**9))
-        visible = [self.sort_token(pair[0]) for pair in out]
-        return out, display_numbers(visible)
 
-
-class Wh3OrderBackend:
-    def sort_mode_tooltip(self) -> str:
-        return "进入 WH3 已部署 Mod 的 Load Order 排序工作区"
-
-    def search_in_sort_mode(self) -> bool:
-        return False
+class Wh3OrderBackend(_BaseOrderBackend):
+    _tooltip = "进入 WH3 已部署 Mod 的 Load Order 排序工作区"
+    _search_in_sort = False
+    _visible_display_numbers = False
 
     def sort_token(self, obj: object) -> str:
         from services.deploy_identity import is_frozen_internal_uuid
 
         token = str(_attr(obj, "internal_id", "id") or "").strip()
         return token if is_frozen_internal_uuid(token) else ""
-
-    def bind_token(self, obj: object) -> str:
-        return self.sort_token(obj)
-
-    def is_sortable_member(self, index: object, **kwargs: Any) -> bool:
-        """Canonical membership only. Pack lines are WH3 projection, not membership."""
-        del kwargs
-        from services.canonical_membership import entry_is_deployed
-
-        return entry_is_deployed(index)
 
     def get_sortable_mods(self, **kwargs: Any) -> list[str]:
         from services.wh3_activation import list_deployed_wh3_mods
@@ -227,29 +231,12 @@ class Wh3OrderBackend:
             kwargs.get("db"), library_root=kwargs.get("library_root")
         )
 
-    def sort_entries(self, entries: list, **kwargs: Any) -> tuple[list, dict[str, int]]:
-        order = self.persist_order(None, **kwargs)
-        numbers = display_numbers(order)
-        rank = {mid: i for i, mid in enumerate(order)}
-        out = list(entries)
-        out.sort(key=lambda pair: rank.get(self.sort_token(pair[0]), 10**9))
-        return out, numbers
 
-
-class Bg3OrderBackend:
-    def sort_mode_tooltip(self) -> str:
-        return "进入已部署 Mod 的 Load Order 排序工作区"
-
-    def search_in_sort_mode(self) -> bool:
-        return True
-
+class Bg3OrderBackend(_BaseOrderBackend):
     def sort_token(self, obj: object) -> str:
         from services.bg3_activation import sort_token as bg3_sort_token
 
         return bg3_sort_token(obj)
-
-    def bind_token(self, obj: object) -> str:
-        return self.sort_token(obj)
 
     def get_sortable_mods(self, **kwargs: Any) -> list[str]:
         from services.bg3_activation import deployed_order_ids
@@ -257,13 +244,6 @@ class Bg3OrderBackend:
         return deployed_order_ids(
             kwargs.get("db"), library_root=kwargs.get("library_root")
         )
-
-    def is_sortable_member(self, index: object, **kwargs: Any) -> bool:
-        """Canonical membership only. Pak UUID resolution is BG3 projection."""
-        del kwargs
-        from services.canonical_membership import entry_is_deployed
-
-        return entry_is_deployed(index)
 
     def get_current_order(self, **kwargs: Any) -> list[str]:
         from services.bg3_activation import resolved_load_order
@@ -300,14 +280,6 @@ class Bg3OrderBackend:
         from services.bg3_activation import sync_projection
 
         sync_projection(kwargs.get("db"), library_root=kwargs.get("library_root"))
-
-    def sort_entries(self, entries: list, **kwargs: Any) -> tuple[list, dict[str, int]]:
-        order = self.persist_order(None, **kwargs)
-        rank = {mid: i for i, mid in enumerate(order)}
-        out = list(entries)
-        out.sort(key=lambda pair: rank.get(self.sort_token(pair[0]), 10**9))
-        visible = [self.sort_token(pair[0]) for pair in out]
-        return out, display_numbers(visible)
 
 
 def get_order_backend(

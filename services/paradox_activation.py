@@ -38,6 +38,7 @@ must look up that table — they must not branch on ``if app_id == 281990``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -964,6 +965,23 @@ merge_stellaris_enabled_mods = merge_paradox_enabled_mods
 merge_enabled_mods = merge_paradox_enabled_mods
 
 
+@contextmanager
+def _open_launcher_db(path: Path, *, immediate: bool = False):
+    con = sqlite3.connect(str(path))
+    try:
+        if immediate:
+            con.execute("BEGIN IMMEDIATE")
+        yield con
+        if immediate:
+            con.commit()
+    except Exception:
+        if immediate:
+            con.rollback()
+        raise
+    finally:
+        con.close()
+
+
 def _connect_launcher_db(path: Path, *, readonly: bool) -> sqlite3.Connection:
     if readonly:
         uri = path.resolve().as_uri() + "?mode=ro"
@@ -1317,9 +1335,7 @@ def restore_launcher_checkpoint(
         return
     inserted_members = set(inserted_member_ids or [])
     inserted_mods = set(inserted_mod_ids or [])
-    con = sqlite3.connect(str(path))
-    try:
-        con.execute("BEGIN IMMEDIATE")
+    with _open_launcher_db(path, immediate=True) as con:
         for mod_id in inserted_members:
             con.execute(
                 "DELETE FROM playsets_mods WHERE playsetId=? AND modId=?",
@@ -1343,12 +1359,6 @@ def restore_launcher_checkpoint(
             ).fetchone()
             if still is None:
                 con.execute("DELETE FROM mods WHERE id=?", (mod_id,))
-        con.commit()
-    except Exception:
-        con.rollback()
-        raise
-    finally:
-        con.close()
 
 
 def playset_registry_ids(sqlite_path: str | Path, playset_id: str) -> set[str]:
@@ -1356,8 +1366,7 @@ def playset_registry_ids(sqlite_path: str | Path, playset_id: str) -> set[str]:
     path = Path(sqlite_path)
     if not playset_id or not path.is_file():
         return set()
-    con = sqlite3.connect(str(path))
-    try:
+    with _open_launcher_db(path) as con:
         rows = con.execute(
             """
             SELECT m.gameRegistryId
@@ -1367,8 +1376,6 @@ def playset_registry_ids(sqlite_path: str | Path, playset_id: str) -> set[str]:
             """,
             (playset_id,),
         ).fetchall()
-    finally:
-        con.close()
     return {normalize_launcher_id(row[0]) for row in rows if normalize_launcher_id(row[0])}
 
 

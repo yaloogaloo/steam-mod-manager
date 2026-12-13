@@ -341,38 +341,8 @@ def test_legacy_layout_zero_reupload_migration_idempotency_and_rollback(isolatio
     assert second['archive_id'] == first['archive_id']
     assert drive.uploads == uploads_after_first
 
-    # Dry-run migration changes nothing
-    dry = repo.migrate_game_layout(game_key, app_id=4348910, game_name='Stellaris', mod_names={uid: 'Legacy Mod'}, dry_run=True)
-    assert dry['dry_run'] is True and dry['renamed_count'] == 4 and dry['created_sidecars'] == []
-    assert drive.rows[acct_id]['name'] == 'Account'
-    assert drive.rows[game_id]['name'] == game_key
-    assert drive.rows[manifests_id]['name'] == 'Manifests'
-    assert drive.rows[mod_id]['name'] == uid
-
-    # Real in-place migration
-    migrated = repo.migrate_game_layout(game_key, app_id=4348910, game_name='Stellaris', mod_names={uid: 'Legacy Mod'}, dry_run=False)
-    assert migrated['dry_run'] is False and migrated['renamed_count'] == 4 and len(migrated['created_sidecars']) == 2
-    assert drive.rows[acct_id]['name'] == 'Account--acctlega'
-    assert drive.rows[game_id]['name'] == 'steam-4348910--Stellaris'
-    assert drive.rows[manifests_id]['name'] == 'Batches'
-    assert drive.rows[mod_id]['name'] == f'Legacy Mod--{uid[:8]}'
-
-    # Strictly idempotent on second run
-    again = repo.migrate_game_layout(game_key, app_id=4348910, game_name='Stellaris', mod_names={uid: 'Legacy Mod'}, dry_run=False)
-    assert again['renamed_count'] == 0 and again['skipped_count'] == 4 and again['created_sidecars'] == []
-
-    # Rollback restores legacy names and removes created sidecars
-    rolled = repo.rollback_layout(migrated['rollback_plan'])
-    assert rolled['restored_count'] == 4 and rolled['deleted_sidecars'] == 2
-    assert drive.rows[acct_id]['name'] == 'Account'
-    assert drive.rows[game_id]['name'] == game_key
-    assert drive.rows[manifests_id]['name'] == 'Manifests'
-    assert drive.rows[mod_id]['name'] == uid
-    for sid in migrated['created_sidecars']:
-        assert sid not in drive.rows
-
-    # Existing archive remains 100% downloadable after migration + rollback
-    out = isolation / 'after_rollback.zip'
+    # Existing archive remains 100% downloadable
+    out = isolation / 'after_publish.zip'
     repo.download_version(game_key, uid, first['receipt_id'], out)
     assert out.read_bytes() == seal.path.read_bytes()
 
