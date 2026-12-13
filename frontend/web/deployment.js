@@ -176,13 +176,6 @@ function requestOrderChange(order){
   flushOrderSave();
 }
 
-function scheduleOrderFlush(){
-  // Prefer flushOrderSave directly: order-save now returns the post-write
-  // version, so a separate deployment soft-refresh is not required to chain.
-  if(orderSaving||!deploymentData?.enabled||!orderPending)return;
-  flushOrderSave();
-}
-
 async function flushOrderSave(){
   if(orderSaving||!deploymentData?.enabled)return;
   const planned=orderPending;

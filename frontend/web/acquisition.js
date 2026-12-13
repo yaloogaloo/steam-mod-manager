@@ -658,9 +658,6 @@ function formatBytes(size){
   if(mb<1024) return `${mb.toFixed(1)} MB`;
   return `${(mb/1024).toFixed(2)} GB`;
 }
-function formatSizeKB(kilobytes){
-  return formatBytes((Number(kilobytes)||0)*1024);
-}
 function queueRowsSorted(rows){
   return rows.slice().sort((a,b)=>{
     const rank=row=>String(row.state||'')==='writing'||String(row.state||'')==='running'?0:1;

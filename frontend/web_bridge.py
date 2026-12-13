@@ -1197,35 +1197,23 @@ class LibraryBridge(QObject):
         if operation == 'cloud-state':
             from frontend.cloud_backup import cloud_state
             return cloud_state(self, args)
-        if operation=='deregister-preview':
-            with self._lock,self.adapter.db._lock:return removal_state(self,args)
-        if operation=='conflict-report':
-            with self._lock,self.adapter.db._lock:
-                return conflict_report(self,args)
-        if operation=='game-path-check':
-            with self._lock,self.adapter.db._lock:
-                return check_game_paths(self,args)
-        if operation=='batch-management':
-            with self._lock,self.adapter.db._lock:
-                return batch_state(self,args)
-        if operation=='asset-management':
-            with self._lock,self.adapter.db._lock:
-                return asset_state(self,args)
-        if operation=='mod-types':
-            with self._lock,self.adapter.db._lock:
-                return type_state(self,args)
-        if operation=='offline-preview':
-            with self._lock,self.adapter.db._lock:
-                return preview_offline(self,args)
-        if operation=='batch-share-preview':
-            with self._lock,self.adapter.db._lock:
-                return preview_batch_share(self,args)
-        if operation=='workshop-scan':
-            with self._lock,self.adapter.db._lock:
-                return scan_workshop(self,args)
-        if operation=='registration-preview':
-            with self._lock,self.adapter.db._lock:
-                return registration_preview(self,args)
+        locked_handlers = {
+            'deregister-preview': removal_state,
+            'conflict-report': conflict_report,
+            'game-path-check': check_game_paths,
+            'batch-management': batch_state,
+            'asset-management': asset_state,
+            'mod-types': type_state,
+            'offline-preview': preview_offline,
+            'batch-share-preview': preview_batch_share,
+            'workshop-scan': scan_workshop,
+            'registration-preview': registration_preview,
+            'game-config': game_config_state,
+        }
+        handler = locked_handlers.get(operation)
+        if handler is not None:
+            with self._lock, self.adapter.db._lock:
+                return handler(self, args)
         if operation=='deployment-snapshots':
             with self._lock,self.adapter.db._lock:
                 # Native readonly connections intentionally deny transaction commands.
@@ -1247,9 +1235,6 @@ class LibraryBridge(QObject):
         if operation == 'metadata-sync':
             from services.cloud_metadata_sync import metadata_status
             return metadata_status()
-        if operation == 'game-config':
-            with self._lock,self.adapter.db._lock:
-                return game_config_state(self,args)
         if operation == 'acquisition':
             from core.other_game_group import is_other_group_key
             with self._lock, self.adapter.db._lock:
