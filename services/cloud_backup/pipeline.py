@@ -332,16 +332,29 @@ class GameBackupEngine:
     def retry_failed(self, account, batch_id, *, task_ids=None):
         """Queue failed tasks on the same path as a single-row retry.
 
-        ``ARCHIVE_INVALID`` and any other row that cannot reuse a sealed archive
-        drop their local cache first, then pack and upload again. A batch that
-        is already queued or running keeps that state and gains PENDING rows.
+        ``ARCHIVE_INVALID``, ``ERROR`` and any other row that cannot reuse a
+        sealed archive drop their local cache first, then pack and upload again.
+        A batch that is already queued or running keeps that state and gains
+        PENDING rows.
         """
         targets = self.store.failed_retry_targets(account, batch_id, task_ids)
         batch = self.store.batch(batch_id)
         for task in targets:
-            if task_needs_rearchive(task, archives_enabled=True):
+            if (
+                task_needs_rearchive(task, archives_enabled=True)
+                or task.get("task_state") in ("ERROR", "ARCHIVE_INVALID")
+                or task.get("error_code") == "ARCHIVE_INVALID"
+            ):
                 self._remove_staging(self._local_archive_id(batch, task))
         self.store.resume(account, batch_id, retry_failed=True, task_ids=task_ids)
+
+    def cancel_task(self, account, batch_id, task_id):
+        """Cancel a single queued or active task and clean up its local staging."""
+        batch = self.store.batch(batch_id)
+        task = self.store.cancel_task(account, batch_id, int(task_id))
+        if batch and task:
+            self._remove_staging(self._local_archive_id(batch, task))
+        return task
 
     def _remove_staging(self, archive_id):
         removed = True

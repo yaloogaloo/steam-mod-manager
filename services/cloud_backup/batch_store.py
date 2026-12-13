@@ -1177,8 +1177,32 @@ class BatchStore:
             """)
         return recovered
 
+    def _reset_failed_task_for_retry(self, conn, batch, task, *, archives_enabled):
+        """Unified failed-task reset used by both single-item retry and batch retry."""
+        needs_rearchive = (
+            task_needs_rearchive(task, archives_enabled=archives_enabled)
+            or task["task_state"] in ("ERROR", "ARCHIVE_INVALID")
+            or task["error_code"] == "ARCHIVE_INVALID"
+        )
+        if needs_rearchive:
+            conn.execute(
+                "UPDATE backup_tasks SET checkpoint='' WHERE task_id=?",
+                (task["task_id"],),
+            )
+            if archives_enabled:
+                conn.execute(
+                    "UPDATE backup_tasks SET confirmed_bytes=0 WHERE task_id=?",
+                    (task["task_id"],),
+                )
+                conn.execute(
+                    "UPDATE backup_archives SET archive_state='INVALID' "
+                    "WHERE task_id=? AND archive_state != 'INVALID'",
+                    (task["task_id"],),
+                )
+        self._set_task(conn, batch, task, "PENDING")
+
     def failed_retry_targets(self, account, batch_id, task_ids=None):
-        """Failed rows a batch retry would accept, including ARCHIVE_INVALID."""
+        """Failed rows a batch or single-row retry would accept, including ARCHIVE_INVALID/ERROR."""
         with self.transaction() as conn:
             batch = self._batch(conn, batch_id, _token(account))
             rows, _version = self._load_failed_retry(conn, batch, task_ids)
@@ -1186,22 +1210,31 @@ class BatchStore:
 
     def _load_failed_retry(self, conn, batch, task_ids):
         # QUEUED / RUNNING / PAUSING already have a worker or a queue slot.
-        # Extra failed rows join that queue; they are not a second batch.
-        if batch["state"] not in ("PARTIAL", "FAILED", "QUEUED", "RUNNING", "PAUSING"):
+        # PARTIAL / FAILED / PAUSED / BLOCKED / CANCELLED may still carry failed rows
+        # surfaced in Failed Management; retrying re-queues them through the same path.
+        if batch["state"] not in (
+            "PARTIAL", "FAILED", "QUEUED", "RUNNING", "PAUSING",
+            "PAUSED", "BLOCKED", "CANCELLED",
+        ):
             raise BatchError("INVALID_STATE")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        where_clause = (
+            "WHERE t.batch_id=? AND t.task_state NOT IN ('COMPLETED', 'SKIPPED') "
+            "AND (t.task_state IN ('FAILED', 'ERROR', 'ARCHIVE_INVALID') "
+            "OR t.error_code = 'ARCHIVE_INVALID')"
+        )
         if version >= 2:
-            sql = """
+            sql = f"""
                 SELECT t.*, COALESCE(a.archive_state, '') AS archive_state
                 FROM backup_tasks t
                 LEFT JOIN backup_archives a ON a.task_id = t.task_id
-                WHERE t.batch_id=? AND t.task_state='FAILED'
+                {where_clause}
             """
         else:
-            sql = """
+            sql = f"""
                 SELECT t.*, '' AS archive_state
                 FROM backup_tasks t
-                WHERE t.batch_id=? AND t.task_state='FAILED'
+                {where_clause}
             """
         rows = list(conn.execute(sql, (batch["batch_id"],)).fetchall())
         if task_ids is not None:
@@ -1209,14 +1242,8 @@ class BatchStore:
             if not selected or selected - {row["task_id"] for row in rows}:
                 raise BatchError("INVALID_REQUEST")
             rows = [row for row in rows if row["task_id"] in selected]
-        else:
-            selected = None
-        rows = [row for row in rows if conn.execute("""
-            SELECT COUNT(*) FROM backup_task_events
-            WHERE batch_id=? AND task_id=? AND old_state='FAILED' AND new_state='PENDING'
-        """, (batch["batch_id"], row["task_id"])).fetchone()[0] < 2]
-        if not rows or (selected is not None and len(rows) != len(selected)):
-            raise BatchError("RETRY_EXHAUSTED")
+        if not rows:
+            raise BatchError("INVALID_REQUEST")
         return rows, version
 
     def resume(self, account, batch_id, *, retry_failed=False, task_ids=None):
@@ -1234,26 +1261,70 @@ class BatchStore:
                     raise BatchError("INVALID_REQUEST")
                 version = 0
             for task in rows:
-                if retry_failed and task_needs_rearchive(task, archives_enabled=version >= 2):
-                    conn.execute(
-                        "UPDATE backup_tasks SET checkpoint='' WHERE task_id=?",
-                        (task["task_id"],),
+                if retry_failed:
+                    self._reset_failed_task_for_retry(
+                        conn, batch, task, archives_enabled=version >= 2
                     )
-                    if version >= 2:
-                        conn.execute(
-                            "UPDATE backup_tasks SET confirmed_bytes=0 WHERE task_id=?",
-                            (task["task_id"],),
-                        )
-                        conn.execute(
-                            "UPDATE backup_archives SET archive_state='INVALID' "
-                            "WHERE task_id=? AND archive_state != 'INVALID'",
-                            (task["task_id"],),
-                        )
-                self._set_task(conn, batch, task, "PENDING")
+                else:
+                    self._set_task(conn, batch, task, "PENDING")
             # A running worker is the owner of this batch. Flipping it back to
             # QUEUED would drop its epoch and surface as "任务当前状态不允许此操作".
-            if not retry_failed or batch["state"] in ("PARTIAL", "FAILED"):
+            if not retry_failed or batch["state"] in (
+                "PARTIAL", "FAILED", "PAUSED", "BLOCKED", "CANCELLED"
+            ):
                 self._set_batch(conn, batch, "QUEUED")
+
+    def cancel_task(self, account, batch_id, task_id):
+        """Cancel a single queued or in-progress task without cancelling the whole batch."""
+        with self.transaction() as conn:
+            batch = self._batch(conn, batch_id, _token(account))
+            task = conn.execute(
+                "SELECT * FROM backup_tasks WHERE batch_id=? AND task_id=?",
+                (batch["batch_id"], int(task_id)),
+            ).fetchone()
+            if not task:
+                raise BatchError("INVALID_REQUEST")
+            state = task["task_state"]
+            if state == "CANCELLED":
+                return dict(task)
+            if state in ("COMPLETED", "SKIPPED", "FAILED"):
+                raise BatchError("INVALID_STATE")
+            self._set_task(conn, batch, task, "CANCELLED")
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= 2:
+                conn.execute(
+                    "UPDATE backup_archives SET archive_state='INVALID' "
+                    "WHERE task_id=? AND archive_state != 'INVALID'",
+                    (task["task_id"],),
+                )
+            remaining = conn.execute("""
+                SELECT COUNT(*) FROM backup_tasks WHERE batch_id=?
+                AND task_state NOT IN ('COMPLETED', 'SKIPPED', 'FAILED', 'CANCELLED')
+            """, (batch["batch_id"],)).fetchone()[0]
+            if remaining == 0 and batch["state"] not in BATCH_FINAL:
+                counts = {
+                    row["task_state"]: row["c"]
+                    for row in conn.execute(
+                        "SELECT task_state, COUNT(*) AS c FROM backup_tasks "
+                        "WHERE batch_id=? GROUP BY task_state",
+                        (batch["batch_id"],),
+                    ).fetchall()
+                }
+                done_n = counts.get("COMPLETED", 0) + counts.get("SKIPPED", 0)
+                failed_n = counts.get("FAILED", 0)
+                if done_n > 0 and (failed_n > 0 or counts.get("CANCELLED", 0) > 0):
+                    final_state = "PARTIAL"
+                elif failed_n > 0:
+                    final_state = "FAILED"
+                elif done_n > 0:
+                    final_state = "COMPLETED"
+                else:
+                    final_state = "CANCELLED"
+                self._set_batch(conn, batch, final_state)
+                conn.execute("""
+                    UPDATE backup_execution_slot SET batch_id=NULL,run_epoch=NULL,heartbeat_at=NULL,lease_until=NULL
+                    WHERE slot_id=1 AND batch_id=? AND run_epoch=?
+                """, (batch["batch_id"], batch["run_epoch"]))
+            return dict(task)
 
     @staticmethod
     def _active_task(conn, batch):

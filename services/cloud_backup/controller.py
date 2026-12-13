@@ -486,6 +486,13 @@ class Controller:
                 engine.store.request_stop(acct, str(args['batch_id']), cancel=True)
                 self._v2_wake.set()
                 return
+            if operation == 'v2-cancel-task':
+                tid = args.get('task_id')
+                if tid is None:
+                    raise BatchError('INVALID_REQUEST')
+                engine.cancel_task(acct, str(args['batch_id']), int(tid))
+                self._v2_wake.set()
+                return
             if operation == 'v2-resume':
                 engine.store.resume(acct, str(args['batch_id']))
                 self._v2_start_worker()

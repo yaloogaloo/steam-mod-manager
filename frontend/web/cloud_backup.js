@@ -483,7 +483,8 @@ function formatCloudDuration(sec) {
 
 function formatCloudSpeed(bps, live) {
   if (!live) return '—';
-  return bps > 0 ? `${size(Math.round(bps))}/s` : '统计中';
+  const mbps = Number(bps || 0) / (1024 * 1024);
+  return `${mbps.toFixed(2)} MB/s`;
 }
 
 function switchCloudTab(name) {
@@ -891,12 +892,17 @@ function renderCloudTasks(v2, connected) {
     const failedView = (t.error_code || t.error_reason || t.task_state === 'FAILED')
       ? cloudFailureDetailHtml(t.error_code, t.error_reason, errStageRaw) : '';
     const sha = t.archive_sha256 || t.content_sha256 || '';
+    const canCancelTask = Boolean(sel) && [
+      'PENDING', 'SCANNING', 'PACKAGING', 'VERIFYING',
+      'UPLOADING', 'REMOTE_VERIFYING', 'COMMITTING', 'PAUSED'
+    ].includes(t.task_state);
     return `<tr>
       <td><button type="button" class="cloud-name-btn" data-v2-task-expand="${tid}" aria-expanded="${expanded}">${cloudEllipsis(t.mod_name || t.mod_uuid)}</button></td>
       <td>${renderV2TaskStatusCell(t)}</td>
       <td><div class="cloud-progress-cell"><progress max="${totalB || 1}" value="${totalB > 0 ? Math.min(doneB, totalB) : (isDoneState ? 1 : 0)}"></progress><span class="cloud-progress-text">${escape(progressText)}</span></div></td>
       <td><div class="cloud-actions">
         ${t.task_state === 'FAILED' && sel ? `<button type="button" class="cloud-btn-retry" data-v2-retry-task="${tid}" data-smm-task-guard data-v2-batch="${escape(sel.batch_id)}" ${connected && !SMM.TaskGuard.isLocked(v2) ? '' : 'disabled'} title="${SMM.TaskGuard.isLocked(v2) ? SMM.TaskGuard.reason : ''}">重试</button>` : ''}
+        ${canCancelTask ? `<button type="button" class="cloud-btn-cancel-task" data-v2-cancel-task="${tid}" data-v2-batch="${escape(sel.batch_id)}">取消</button>` : ''}
         <button type="button" data-v2-task-expand="${tid}">${expanded ? '收起' : '详情'}</button>
       </div></td>
     </tr>${expanded ? `<tr class="cloud-detail"><td colspan="4"><div class="cloud-detail-grid">
@@ -1208,9 +1214,13 @@ async function startV2Backup(mode, modIds = null) {
       confirmText: '备份所选'
     };
   } else if (mode === 'update') {
+    const pendingCount = Number(game?.pending_count || 0);
+    const failedCount = Number(game?.failed_count || 0);
+    const outdatedCount = Number(game?.outdated_count || 0);
+    const totalDue = pendingCount + failedCount + outdatedCount;
     confirmSpec = {
       title: '更新',
-      message: '上传当前游戏中尚未备份、备份失败，以及本地内容已变化的 Mod。已与云端一致的项不会重复上传。本地文件会保留。',
+      message: `本次扫描命中 ${totalDue} 项：新增未备份 ${pendingCount} 项 · 失败重传 ${failedCount} 项 · 内容已变更 ${outdatedCount} 项。已与云端一致的项不会重复上传，本地文件会保留。`,
       confirmText: '更新'
     };
   } else if (mode === 'upload') {
@@ -1292,7 +1302,7 @@ $('cloud-space').addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) return;
   const {
-    v2ModExpand, v2ModBackup, v2TaskExpand, v2RetryTask, v2Batch, restoreCurrent,
+    v2ModExpand, v2ModBackup, v2TaskExpand, v2RetryTask, v2CancelTask, v2Batch, restoreCurrent,
     v2Restore, v2Version, v2Game, v2RestoreBatch, v2Overwrite, v2TargetDir, v2HistoryItemExpand,
     v2FailedExpand
   } = button.dataset;
@@ -1322,6 +1332,7 @@ $('cloud-space').addEventListener('click', event => {
     renderCloudHistory(cloudView.state.v2, cloudView.state.connection === 'connected');
   }
   if (v2RetryTask && v2Batch) cloudCommand('v2-retry-task', {batch_id: v2Batch, task_id: Number(v2RetryTask)});
+  if (v2CancelTask && v2Batch) cloudCommand('v2-cancel-task', {batch_id: v2Batch, task_id: Number(v2CancelTask)});
   if (v2Restore && v2Version && v2Game) {
     cloudView.restorePendingUntil = Date.now() + 10000;
     cloudCommand('v2-restore', {game_key: v2Game, mod_uuid: v2Restore, version_ref: v2Version});

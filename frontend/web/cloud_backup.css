@@ -472,10 +472,24 @@
 #cloud-space .cloud-tasks-table .cloud-actions button {
     height: 26px; padding: 0 10px; border-radius: var(--radius-control); flex: none;
 }
+#cloud-space .cloud-tasks-table td:nth-child(4) .cloud-actions .cloud-btn-cancel-task:hover:not(:disabled) {
+    border-color: var(--cb-err-border); color: var(--cb-err); background: rgba(239, 68, 68, 0.08);
+}
+#cloud-space #v2-failed-sheet {
+    padding-right: 16px; box-sizing: border-box;
+}
 #cloud-space .cloud-failed-table th:nth-child(1),
 #cloud-space .cloud-failed-table td:nth-child(1) { width: 38px; text-align: center; padding: 0; }
+#cloud-space .cloud-failed-table th:nth-child(2),
+#cloud-space .cloud-failed-table td:nth-child(2) { width: 22%; }
+#cloud-space .cloud-failed-table th:nth-child(3),
+#cloud-space .cloud-failed-table td:nth-child(3) { width: 104px; }
 #cloud-space .cloud-failed-table th:nth-child(4),
-#cloud-space .cloud-failed-table td:nth-child(4) { width: 220px; }
+#cloud-space .cloud-failed-table td:nth-child(4) { width: auto; }
+#cloud-space .cloud-failed-table th:nth-child(5),
+#cloud-space .cloud-failed-table td:nth-child(5) { width: 132px; }
+#cloud-space .cloud-failed-table th:nth-child(6),
+#cloud-space .cloud-failed-table td:nth-child(6) { width: 124px; }
 #cloud-space .cloud-failed-table th:nth-child(7),
 #cloud-space .cloud-failed-table td:nth-child(7) { width: 140px; max-width: 140px; padding-left: 8px; padding-right: 8px; overflow: visible; }
 #cloud-space .cloud-failed-table td:nth-child(7) .cloud-actions {
@@ -483,7 +497,8 @@
     display: flex; justify-content: flex-end; gap: 6px;
 }
 #cloud-space .cloud-failed-table td.cloud-task-error {
-    overflow: hidden; text-overflow: ellipsis;
+    white-space: normal; word-break: break-word; line-height: 1.4;
+    padding-top: 8px; padding-bottom: 8px;
 }
 
 /* Mod Name Ellipsis & Row Actions */
@@ -535,11 +550,11 @@
 }
 #cloud-space .cloud-row-more:hover { background: var(--cb-btn-bg); color: var(--cb-text); }
 
-/* Compact Capsule Status Badges */
+/* Read-Only Status Badges (4px radius, low-saturation translucent, borderless) */
 #cloud-space .cloud-badge {
     display: inline-flex; align-items: center; justify-content: flex-start; gap: 6px;
-    padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; line-height: 1.45;
-    background: rgba(168, 196, 192, 0.12); color: var(--cb-secondary); border: 0;
+    padding: 2px 8px; border-radius: var(--radius-badge); font-size: 11.5px; font-weight: 500; line-height: 1.45;
+    background: rgba(168, 196, 192, 0.10); color: var(--cb-secondary); border: none; box-shadow: none;
 }
 #cloud-space .cloud-badge::before {
     content: ""; width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px; background: currentColor;
@@ -548,14 +563,14 @@
 #cloud-space .cloud-badge[data-cloud-state="COMPLETED"],
 #cloud-space .cloud-badge[data-cloud-state="SKIPPED"],
 #cloud-space .cloud-badge[data-cloud-state="success"] {
-    background: rgba(16, 185, 129, 0.14); color: var(--cb-mint);
+    background: rgba(16, 185, 129, 0.12); color: var(--cb-mint);
 }
 #cloud-space .cloud-badge[data-cloud-state="pending"] {
-    background: rgba(168, 196, 192, 0.14); color: var(--cb-secondary);
+    background: rgba(168, 196, 192, 0.10); color: var(--cb-secondary);
 }
 #cloud-space .cloud-badge[data-cloud-state="outdated"] {
-    background: var(--cb-amber-bg); color: var(--cb-amber);
-    box-shadow: inset 0 0 0 1px var(--cb-mint);
+    background: rgba(217, 119, 6, 0.12); color: var(--cb-amber);
+    border: none; box-shadow: none;
 }
 #cloud-space #v2-btn-incremental.is-due:not(:disabled) {
     border-color: var(--cb-amber-border); color: var(--cb-amber);
@@ -563,20 +578,20 @@
 #cloud-space .cloud-badge[data-cloud-state="RUNNING"],
 #cloud-space .cloud-badge[data-cloud-state="UPLOADING"],
 #cloud-space .cloud-badge[data-cloud-state="ARCHIVING"] {
-    background: rgba(29, 78, 216, 0.12); color: var(--cb-blue);
+    background: rgba(59, 130, 246, 0.12); color: var(--cb-blue);
 }
 #cloud-space .cloud-badge[data-cloud-state="PAUSED"],
 #cloud-space .cloud-badge[data-cloud-state="PAUSING"],
 #cloud-space .cloud-badge[data-cloud-state="PARTIAL"],
 #cloud-space .cloud-badge[data-cloud-state="BLOCKED"] {
-    background: rgba(180, 83, 9, 0.12); color: var(--cb-amber);
+    background: rgba(217, 119, 6, 0.12); color: var(--cb-amber);
 }
 #cloud-space .cloud-badge[data-cloud-state="backed_up_update_failed"] {
-    background: rgba(180, 83, 9, 0.12); color: var(--cb-amber);
+    background: rgba(217, 119, 6, 0.12); color: var(--cb-amber);
 }
 #cloud-space .cloud-badge[data-cloud-state="failed"],
 #cloud-space .cloud-badge[data-cloud-state="FAILED"] {
-    background: rgba(180, 35, 24, 0.12); color: var(--cb-err);
+    background: rgba(239, 68, 68, 0.12); color: var(--cb-err);
 }
 #cloud-space .cloud-shutdown-hint {
     color: var(--cb-amber); font-weight: 500;
