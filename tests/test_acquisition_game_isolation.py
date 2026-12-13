@@ -48,8 +48,7 @@ def test_game_without_workshop_switches_the_primary_action():
     idle = workshop_surface("")
     assert idle["workshop_enabled"] is False
     assert idle["primary_action"] == "local-add"
-    assert "未启用 Steam 创意工坊" in idle["notice"]
-    assert "Nexus" in idle["notice"]
+    assert idle["notice"] == "未配置创意工坊目录（可使用手动注册或配置来源目录）"
     ready = workshop_surface(r"D:\Steam\steamapps\workshop\content\1158310")
     assert ready["workshop_enabled"] is True
     assert ready["primary_action"] == "sync"
@@ -65,7 +64,7 @@ def test_game_without_workshop_switches_the_primary_action():
 
 
 def test_header_falls_through_to_the_second_cdn_then_hits_cache(tmp_path, monkeypatch):
-    monkeypatch.setattr("core.paths.headers_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr("services.game_cover.game_covers_dir", lambda: tmp_path)
     jpeg = b"\xff\xd8" + b"\x00" * 40
     calls = []
 
@@ -88,7 +87,7 @@ def test_header_falls_through_to_the_second_cdn_then_hits_cache(tmp_path, monkey
 
 
 def test_hashed_store_header_is_saved_when_legacy_paths_miss(tmp_path, monkeypatch):
-    monkeypatch.setattr("core.paths.headers_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr("services.game_cover.game_covers_dir", lambda: tmp_path)
     jpeg = b"\xff\xd8" + b"\x11" * 48
     hashed = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4348910/hash/header.jpg"
 
@@ -182,7 +181,7 @@ def test_header_request_sends_a_browser_user_agent(monkeypatch):
 
 
 def test_saved_header_notifies_the_page_immediately(tmp_path, monkeypatch):
-    monkeypatch.setattr("core.paths.headers_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr("services.game_cover.game_covers_dir", lambda: tmp_path)
     jpeg = b"\xff\xd8" + b"\x00" * 40
     noticed = []
     ensure_header_async(

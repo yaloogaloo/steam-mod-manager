@@ -7,7 +7,8 @@ cache/
 ├── offline_view/   # ephemeral file:// OPEN trees (Asset Store + manifest)
 ├── asset_cache/    # URL-keyed Steam static download cache
 ├── import_cache/   # temporary extract staging (import + deploy unpack)
-├── headers/        # Steam Store header images
+├── headers/        # legacy leftovers; drained into data/game_covers
+├── cloud_meta/     # Drive catalog fingerprint and remote blob index
 └── temp/           # short-lived task files, including capture offline_staging
 ```
 
@@ -22,6 +23,8 @@ All of these paths are created through `core.paths`. Production code must not ha
 | `data/mod_backup` | BUSINESS | Backup protocol | No |
 | `data/deploy_backup` | BUSINESS | Deployment backup | No |
 | `data/collection_covers` | BUSINESS | Collection covers | No |
+| `data/game_covers` | BUSINESS | One landscape banner per AppID, synced as `blobs/game_covers` | No |
+| `cache/cloud_meta` | CACHE | Drive catalog fingerprint and blob-name index | Yes |
 | `cache/**` | CACHE | Never | Yes — wipe the whole tree |
 
 Asset Store is the only durable asset source. OPEN rematerializes `cache/offline_view` from LIVE/Backup `manifest.json` + Asset Store.
@@ -36,7 +39,8 @@ Capture stages bytes under `cache/temp/offline_staging`, then finalize writes As
 | `offline_view_cache_dir()` | `cache/offline_view` |
 | `asset_cache_dir()` | `cache/asset_cache` |
 | `import_cache_dir()` | `cache/import_cache` |
-| `headers_cache_dir()` | `cache/headers` |
+| `headers_cache_dir()` | `cache/headers` (legacy; durable copy is `data/game_covers`) |
+| `cloud_meta_cache_dir()` | `cache/cloud_meta` |
 | `cache_temp_dir()` | `cache/temp` |
 | `asset_store_dir()` | `data/asset_store` |
 | `database_path()` | `data/mod_manager.db` |

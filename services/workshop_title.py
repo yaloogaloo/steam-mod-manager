@@ -84,6 +84,9 @@ def recover_local_title(folder, workshop_id: str = "", *, acf_text: str = "") ->
         found = _title_in_file(page)
         if found:
             return found
+    found = title_from_acf(_acf_text_for_folder(root), wid)
+    if found:
+        return found
     for name in ("manifest.json", "mod.json", "info.json"):
         found = _json_title(root / name, wid)
         if found:
@@ -151,6 +154,21 @@ def schedule_workshop_title_fill(db, mod_pk, workshop_id: str) -> None:
             log.debug("workshop title fill skipped for %s", wid, exc_info=True)
 
     threading.Thread(target=work, name="workshop-title", daemon=True).start()
+
+
+def _acf_text_for_folder(root: Path) -> str:
+    app_name = root.parent.name
+    if not app_name.isdigit():
+        return ""
+    from services.workshop_acf import acf_path_for
+
+    path = acf_path_for(root.parent.parent, int(app_name))
+    if path is None:
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
 
 
 def _clean_title(raw: str) -> str:

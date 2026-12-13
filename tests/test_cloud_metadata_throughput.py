@@ -136,7 +136,7 @@ def test_full_migration_writes_catalog_once_and_beats_serial(tmp_path):
     assert result.committed == count
     assert backend.catalog_writes <= 2
     assert drive.catalog_writes <= 2
-    assert drive.list_calls == 2
+    assert drive.list_calls == 3
     assert drive.find_calls < 10
     assert engine._active_workers == BLOB_WORKERS
     assert elapsed < serial / 3, f"elapsed {elapsed:.1f}s, serial estimate {serial:.1f}s"

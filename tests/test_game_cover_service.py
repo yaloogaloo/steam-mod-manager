@@ -68,3 +68,4 @@ def _catalog_roundtrip(tmp_path, monkeypatch):
     assert service.cached(APP_ID) is None
     device._restore_game_cover(card)
     assert service.cached(APP_ID).read_bytes() == PAYLOAD
+    return device

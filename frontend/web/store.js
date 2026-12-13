@@ -62,13 +62,27 @@ const AppStore = {
     this._emit('cover');
     return true;
   },
-  adopt(appId) {
+  savedAppId() {
+    try {
+      return localStorage.getItem('smm.currentAppId') || '';
+    } catch (error) {
+      return '';
+    }
+  },
+  setCurrentAppId(appId) {
     const next = String(appId ?? '');
+    if (!next) return false;
+    try {
+      localStorage.setItem('smm.currentAppId', next);
+    } catch (error) {}
     if (next === this.currentAppId) return false;
     this.currentAppId = next;
     for (const space of ['library', 'deployment', 'acquire', 'cloud']) this.stale.add(space);
     this._emit('game');
     return true;
+  },
+  adopt(appId) {
+    return this.setCurrentAppId(appId);
   },
   noteWrite(kind, options = {}) {
     const spaces = this._writes[kind] || this._writes.library;

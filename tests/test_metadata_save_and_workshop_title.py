@@ -28,6 +28,8 @@ def test_workshop_item_title_replaces_mod_placeholder(tmp_path):
     page.write_text(HTML, encoding="utf-8")
     assert apply_recovered_title("Mod_3837132319", "3837132319", folder=folder) == "三国真实标题"
     assert apply_recovered_title("玩家改过的名字", "3837132319", html=HTML) == "玩家改过的名字"
+    acf = '"3824875707"\n{\n"title" "工坊清单标题"\n"timeupdated" "1"\n}\n'
+    assert apply_recovered_title("Mod_3824875707", "3824875707", acf_text=acf) == "工坊清单标题"
 
 
 def test_library_list_backfills_placeholder_from_saved_workshop_page(tmp_path):

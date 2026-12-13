@@ -23,6 +23,7 @@ ASSET_STORE_DIR_NAME = "asset_store"
 COLLECTION_COVERS_DIR_NAME = "collection_covers"
 IMPORT_CACHE_DIR_NAME = "import_cache"
 HEADERS_CACHE_DIR_NAME = "headers"
+CLOUD_META_DIR_NAME = "cloud_meta"
 TEMP_CACHE_DIR_NAME = "temp"
 ASSET_CACHE_PRUNE_STAMP_NAME = ".asset_cache_prune_stamp"
 
@@ -32,6 +33,7 @@ CACHE_SUBDIR_NAMES = (
     ASSET_CACHE_DIR_NAME,
     IMPORT_CACHE_DIR_NAME,
     HEADERS_CACHE_DIR_NAME,
+    CLOUD_META_DIR_NAME,
     TEMP_CACHE_DIR_NAME,
 )
 
@@ -194,11 +196,22 @@ def import_cache_dir() -> Path:
 
 
 def headers_cache_dir() -> Path:
-    """Steam Store header images: ``<project_root>/cache/headers``.
+    """Legacy Steam header folder: ``<project_root>/cache/headers``.
 
-    Regenerable from the network. Not durable metadata.
+    Durable banners live in ``data/game_covers``. This directory is only a
+    leftover that :func:`services.game_cover.migrate_header_cache` drains.
     """
     path = get_cache_dir() / HEADERS_CACHE_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def cloud_meta_cache_dir() -> Path:
+    """Regenerable Drive catalog and blob-index cache: ``cache/cloud_meta``.
+
+    Safe to delete. The vault and ``data/`` remain the authority.
+    """
+    path = get_cache_dir() / CLOUD_META_DIR_NAME
     path.mkdir(parents=True, exist_ok=True)
     return path
 

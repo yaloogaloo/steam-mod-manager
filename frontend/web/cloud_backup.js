@@ -632,14 +632,14 @@ function renderCloudHeaderAndKpis(state, v2, connected) {
   const fullLabel = $('v2-btn-full-label');
   if (fullLabel) fullLabel.textContent = '上传';
   fullBtn.disabled = !canWrite || gameBusy;
-  fullBtn.title = '全量打包并覆盖上传当前游戏仍有本地源目录的 Mod';
+  fullBtn.title = '全量覆盖上传';
   const incrementalBtn = $('v2-btn-incremental');
   const incrementalLabel = $('v2-btn-incremental-label');
   if (incrementalLabel) incrementalLabel.textContent = '更新';
   incrementalBtn.disabled = !canWrite || gameBusy;
   incrementalBtn.title = due > 0
-    ? `未备份、失败或内容已变化 ${due}`
-    : '上传尚未备份、备份失败，以及本地内容已变化的 Mod';
+    ? `增量变更、尚未备份与失败重传（${due}）`
+    : '增量变更、尚未备份与失败重传';
   incrementalBtn.classList.toggle('is-due', due > 0 && !incrementalBtn.disabled);
 
   const tasksTabBadge = $('v2-tasks-tab-badge');
@@ -1345,10 +1345,8 @@ $('v2-mods-body').addEventListener('change', event => {
   renderCloudMods(cloudView.state.v2, cloudView.state.connection === 'connected');
 });
 
-const prevCloudGameChange = $('game').onchange;
-$('game').onchange = (...args) => {
-  if (typeof prevCloudGameChange === 'function') prevCloudGameChange.apply($('game'), args);
-  const val = window.AppStore && AppStore.currentAppId ? AppStore.currentAppId : $('game').value;
+function resetCloudForGame(appId) {
+  const val = String(appId || (window.AppStore && AppStore.currentAppId) || $('game').value || '');
   cloudView.appId = (val && val !== '__other__' && /^-?\d+$/.test(val)) ? val : '';
   cloudView.selected.clear();
   cloudView.expandedMods.clear();
@@ -1360,8 +1358,17 @@ $('game').onchange = (...args) => {
   cloudView.v2Batch = '';
   cloudView.v2Page = 0;
   cloudView.signature = '';
-  if (S.space === 'cloud') refreshCloud(true);
-};
+  cloudView.clientRevision++;
+  const title = $('v2-game-title');
+  if (title) title.textContent = '正在读取当前游戏…';
+  const pill = $('v2-game-appid');
+  if (pill) {
+    pill.textContent = '';
+    pill.hidden = true;
+  }
+  const mods = $('v2-mods-body');
+  if (mods) mods.replaceChildren();
+}
 
 AppStore.subscribe(event => {
   if (!event || event.kind !== 'write' || S.bootstrapping || S.busy || S._storeRefresh) return;

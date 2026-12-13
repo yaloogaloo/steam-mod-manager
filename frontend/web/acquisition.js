@@ -25,7 +25,6 @@ function showSpace(space) {
   const eyebrow=document.querySelector('.eyebrow');
   if(eyebrow) eyebrow.textContent='';
   $('library-add').hidden=space!=='library';
-  if($('workspace-refresh')) $('workspace-refresh').hidden=space==='library';
   document.querySelector('.rail-note').textContent=({acquire:'从本地 Workshop 同步内容，或从已有资源登记 Mod。',deployment:'查看当前部署、调整顺序并比较成员快照。',library:'按游戏整理 Mod，查看资源与部署状态。'})[space]||'';
   $('library-nav').classList.toggle('active',space==='library');
   $('deployment-nav').classList.toggle('active',space==='deployment');
@@ -40,7 +39,7 @@ $('acquisition-nav').onclick=()=>showSpace('acquire');
 $('library-nav').onclick=()=>{const fromCloud=S.space==='cloud';showSpace('library');$('search').focus();if(fromCloud) refreshCloudLibrary();};
 function refreshActiveSpace(){if(S.space==='cloud'){openCloud();return;}load().then(()=>{if(S.space==='deployment')refreshDeployment();else if(S.space==='acquire')refreshAcquisition();});}
 $('refresh').onclick=refreshActiveSpace;
-if($('workspace-refresh')) $('workspace-refresh').onclick=refreshActiveSpace;
+const WORKSHOP_UNCONFIGURED='未配置创意工坊目录（可使用手动注册或配置来源目录）';
 function parseSyncSummary(message){
   const text=String(message||'');
   const pick=pattern=>{const match=text.match(pattern);return match?match[1]:'';};
@@ -239,8 +238,7 @@ function clearAcquisitionSurface(){
   if(form) delete form.dataset.workshop;
   const pipe=document.querySelector('#sync-form .acq-pipeline');
   if(pipe){pipe.classList.remove('is-running');pipe.dataset.step='';}
-  const source=$('workshop-source');
-  if(source)source.textContent='正在读取 Workshop 目录…';
+  paintWorkshopSource(null);
   const cover=$('acq-game-cover');
   const fallback=$('acq-game-fallback');
   if(cover){cover.hidden=true;cover.removeAttribute('src');}
@@ -252,15 +250,28 @@ function paintBackground(list){
   const rows=(list||[]).filter(item=>String(item.game)!==String($('game').value));
   node.innerHTML=rows.map(item=>`<span>后台任务: ${escape(item.game_name||item.game)} ${item.paused?'已暂停':'正在同步'} (${item.done||0}/${item.total||0})</span> <button type="button" data-acq-game="${escape(item.game)}">点击切回</button>`).join('');
 }
+function paintWorkshopSource(data){
+  const source=$('workshop-source');
+  if(!source)return;
+  const path=String((data&&data.workshop_path)||'').trim();
+  source.textContent=path||(data&&data.workshop_notice)||WORKSHOP_UNCONFIGURED;
+}
 async function refreshAcquisition() {
   const appId=currentAppId();
   paintSyncStart(currentAcquisition());
   const context={game:appId,epoch:S.epoch};
   try {
-    const payload=await rpc('acquisition');
-    if(context.game!==currentAppId()||context.epoch!==S.epoch||String(payload.game)!==String(context.game))return;
+    const payload=await rpc('acquisition',{game:appId});
+    if(context.game!==currentAppId()||context.epoch!==S.epoch)return;
+    if(String(payload.game)!==String(context.game)){
+      paintWorkshopSource(null);
+      return;
+    }
     const data=ownAcquisition(payload);
-    if(!data)return;
+    if(!data){
+      paintWorkshopSource(payload);
+      return;
+    }
     acquisitionData=data;
     saveAcquisitionView(data);
     const archiveText=data.archive_root?'归档到 '+data.archive_root:'当前为只读，未配置可写资源环境';
@@ -268,7 +279,7 @@ async function refreshAcquisition() {
     const archiveNote=$('acq-archive-path');
     if(archiveNote)archiveNote.textContent=archiveText;
     if(S.space==='acquire')$('summary').textContent='';
-    $('workshop-source').textContent=data.workshop_path||'未配置 Workshop 目录';
+    paintWorkshopSource(data);
     const title=$('acq-game-title');
     if(title)title.textContent=data.game_name||'当前游戏';
     const appBadge=$('acq-app-id');
@@ -276,7 +287,10 @@ async function refreshAcquisition() {
     const cover=$('acq-game-cover');
     const fallback=$('acq-game-fallback');
     const note=$('acq-workshop-note');
-    if(note)note.textContent=data.workshop_enabled?'':(data.workshop_notice||'');
+    if(note){
+      const notice=data.workshop_enabled?'':String(data.workshop_notice||'');
+      note.textContent=notice && notice!==$('workshop-source').textContent ? notice : '';
+    }
     paintBackground(data.background);
     if(cover) applyGameHeader({app_id:data.game, header_url:data.header_url, game_name:data.game_name});
     if($('import-start'))$('import-start').disabled=!data.import_allowed||acquisitionSubmitting;
@@ -365,7 +379,10 @@ async function refreshAcquisition() {
     }
     const signature=JSON.stringify([data.tasks,data.live,data.checkpoint,data.background,acquisitionFilter,acquisitionChangeKind,acquisitionQuery]);
     if(signature!==acquisitionSignature) renderAcquisitionTasks(data, phase);
-  } catch(error){$('acquisition-message').textContent='读取任务失败：'+error.message;}
+  } catch(error){
+    paintWorkshopSource(null);
+    $('acquisition-message').textContent='读取任务失败：'+error.message;
+  }
 }
 setInterval(()=>{if(S.space==='acquire')refreshAcquisition();},400);
 function refreshRegisteredCount(){
@@ -489,8 +506,8 @@ $('acquisition-tasks').onclick=async event=>{
   const button=event.target.closest('[data-task-view]');
   const job=acquisitionData?.tasks.find(t=>t.id===button?.dataset.taskView);
   if(!job)return;
-  if($('game').value!==job.game)$('game').value=job.game;
-  await load();
+  if($('game').value!==job.game) await commitGameSelection(job.game);
+  else await load();
   showSpace('library');
   const asset=S.assets.find(a=>a.internal_id===job.internal_id);
   if(asset)inspect(asset);
@@ -518,15 +535,14 @@ if($('acq-local-link'))$('acq-local-link').onclick=()=>$('batch-share-open').cli
 if($('acq-background'))$('acq-background').onclick=event=>{
   const button=event.target.closest('[data-acq-game]');
   if(!button)return;
-  $('game').value=button.dataset.acqGame;
-  $('game').dispatchEvent(new Event('change'));
+  commitGameSelection(button.dataset.acqGame);
 };
-const previousAcquisitionGameChange=$('game').onchange;
-$('game').onchange=function(...args){
+function prepareGameSwitch(){
   if(acquisitionData) saveAcquisitionView(acquisitionData, true);
-  restoreAcquisitionView(currentAppId());
-  if(typeof previousAcquisitionGameChange==='function') return previousAcquisitionGameChange.apply(this,args);
-};
+}
+function applyGameSwitchView(appId){
+  restoreAcquisitionView(appId);
+}
 if($('acq-batch-dir'))$('acq-batch-dir').onclick=()=>{
   if(typeof openRegistration!=='function')return;
   openRegistration();

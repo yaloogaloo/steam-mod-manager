@@ -1,4 +1,5 @@
 """Metadata sync reuses the connected Google Drive account. No second database or bucket."""
+import hashlib
 import threading
 import time
 from uuid import uuid4
@@ -65,7 +66,7 @@ class MockDrive:
 
     def update_file(self, file_id: str, data: bytes) -> None:
         with self._io:
-            self.nodes[file_id]["data"] = bytes(data)
+            self._stamp(self.nodes[file_id], data)
 
     def download(self, file_id: str) -> bytes:
         with self._io:
@@ -92,9 +93,16 @@ class MockDrive:
         self._seq += 1
         file_id = f"id-{self._seq}"
         self.nodes[file_id] = {
-            "id": file_id, "parent": parent, "name": name, "folder": folder, "data": data,
+            "id": file_id, "parent": parent, "name": name, "folder": folder, "data": b"",
         }
+        self._stamp(self.nodes[file_id], data)
         return file_id
+
+    def _stamp(self, node: dict, data: bytes) -> None:
+        payload = bytes(data)
+        node["data"] = payload
+        node["md5Checksum"] = hashlib.md5(payload).hexdigest()
+        node["modifiedTime"] = f"2026-12-13T00:00:{self._seq:02d}.000Z"
 
 
 class SlowDrive(MockDrive):
@@ -467,9 +475,15 @@ def test_save_returns_while_drive_upload_is_delayed(tmp_path):
         assert row["user_notes"] == "即时保存"
         assert int(row["favorite"]) == 1
         import sqlite3
-        queued = sqlite3.connect(tmp_path / "metadata_sync.db").execute(
-            "SELECT document FROM local_sync_outbox"
-        ).fetchall()
+        deadline = time.perf_counter() + 5
+        queued = []
+        while time.perf_counter() < deadline:
+            queued = sqlite3.connect(tmp_path / "metadata_sync.db").execute(
+                "SELECT document FROM local_sync_outbox"
+            ).fetchall()
+            if any("即时保存" in item[0] for item in queued):
+                break
+            time.sleep(0.05)
         assert any("即时保存" in item[0] for item in queued)
     finally:
         drive.cancel.set()

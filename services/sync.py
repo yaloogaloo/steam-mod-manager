@@ -1623,7 +1623,7 @@ class ModSyncService:
         if manifest and not is_placeholder_workshop_title(manifest, wid):
             return manifest
         folder_name = _visible_text(folder.name)
-        if folder_name and not folder_name.isdigit():
+        if folder_name and not folder_name.isdigit() and not is_placeholder_workshop_title(folder_name, wid):
             return folder_name
         return f"Workshop {wid}" if wid else "Workshop"
 

@@ -342,15 +342,15 @@ async function load() {
   let userScrolled = false;
   const noteScroll = () => { userScrolled = true; };
   $('viewport').addEventListener('scroll', noteScroll);
-  for (const id of ['refresh', 'workspace-refresh']) { const node = $(id); if (node) node.disabled = true; }
+  const refreshButton = $('refresh');
+  if (refreshButton) refreshButton.disabled = true;
   $('results').hidden = false;
   $('results').textContent = '正在读取数据库快照…';
   for (const asset of S.coverQueue) S.coverPending.delete(asset.token);
   S.coverQueue = [];
   try {
-    const result = await rpc('library', {
-      game: $('game').value
-    });
+    S.libraryGame = $('game').value;
+    const result = await rpc('library', {game: S.libraryGame});
     if (epoch !== S.epoch) return false;
     S.snapshot = result.snapshot;
     S.assets = result.assets;
@@ -367,9 +367,7 @@ async function load() {
     $('fav-count').textContent = S.assets.filter(a => a.favorite).length;
     $('collection-count').textContent = S.collections.length;
     if (S.space === 'library' || S.space === 'deployment') $('summary').textContent = `${S.assets.length.toLocaleString()} 个 Mod · ${S.assets.filter(a=>a.deployed).length.toLocaleString()} 已部署 · ${S.assets.filter(a=>a.favorite).length} 已收藏`;
-    const gameOpt = $('game').selectedOptions[0];
-    if (gameOpt?.value === '__other__') $('game-caption').textContent = '其它 · 聚合小众游戏（非 Steam AppID）';
-    else $('game-caption').textContent = (gameOpt?.text || '') + ' · AppID ' + $('game').value;
+    paintGameCaption();
     S.selectionIds = new Set(previousAssets.filter(asset => S.selected.has(asset.token)).map(asset => asset.internal_id));
     filter();
     if (!holdScroll && !userScrolled && $('viewport').scrollTop === scrollTop) restoreIdentityAnchor(anchor);
@@ -388,7 +386,7 @@ async function load() {
     return false;
   } finally {
     $('viewport').removeEventListener('scroll', noteScroll);
-    if (epoch === S.epoch) for (const id of ['refresh', 'workspace-refresh']) { const node = $(id); if (node) node.disabled = false; }
+    if (epoch === S.epoch && $('refresh')) $('refresh').disabled = false;
     if (S.space==='acquire' && typeof refreshAcquisition==='function') refreshAcquisition();
     if (S.space==='deployment' && typeof refreshDeployment==='function') refreshDeployment();
   }
@@ -1261,11 +1259,8 @@ function openGameMenu() {
     if(event.target.closest('[data-manage-game]')){closeGameMenu();return $('game-settings').click();}
     const option = event.target.closest('[role="option"]');
     if (!option) return;
-    const changed = $('game').value !== option.dataset.game;
-    $('game').value = option.dataset.game;
-    syncGamePicker();
     closeGameMenu();
-    if (changed) $('game').dispatchEvent(new Event('change'));
+    commitGameSelection(option.dataset.game);
   };
   menu.showPopover();
   positionMenu(menu, $('game-picker'));
@@ -1576,11 +1571,58 @@ for (const id of ['standard', 'compact']) $(id).onclick = () => {
 };
 $('refresh').onclick = load;
 AppStore.subscribe(() => paintSharedGameCover());
+function paintGameCaption() {
+  const option = $('game')?.selectedOptions?.[0];
+  const caption = $('game-caption');
+  if (!option || !caption) return;
+  caption.textContent = option.value === '__other__'
+    ? '其它 · 聚合小众游戏（非 Steam AppID）'
+    : (option.text || '') + ' · AppID ' + option.value;
+}
+function clearLibrarySurface() {
+  S.assets = [];
+  S.rows = [];
+  S.current = null;
+  S.details = null;
+  S.selected.clear();
+  if ($('grid')) $('grid').replaceChildren();
+  if ($('deployment-list')) $('deployment-list').innerHTML = '';
+  if ($('deployment-caption')) $('deployment-caption').textContent = '';
+}
+function commitGameSelection(appId) {
+  const next = String(appId || '');
+  const select = $('game');
+  if (!next || !select || ![...select.options].some(option => option.value === next)) return;
+  const changed = next !== String(AppStore.currentAppId || '');
+  select.value = next;
+  AppStore.setCurrentAppId(next);
+  syncGamePicker();
+  paintGameCaption();
+  if (!changed) return;
+  if (typeof prepareGameSwitch === 'function') prepareGameSwitch();
+  if (typeof applyGameSwitchView === 'function') applyGameSwitchView(next);
+  if (typeof resetCloudForGame === 'function') resetCloudForGame(next);
+  if (bridge?.remember_session) bridge.remember_session(next, S.space || 'library');
+  $('editor').close();
+  $('organization').close();
+  $('collection').value = '';
+  $('search').value = '';
+  $('status').value = 'all';
+  $('type').value = '';
+  ++S.detailEpoch;
+  clearLibrarySurface();
+  const space = S.space;
+  const pending = load();
+  if (space === 'cloud' && typeof refreshCloud === 'function') refreshCloud(true);
+  return pending;
+}
 function resolveInitialGame(games, session) {
+  const stored = AppStore.savedAppId();
   const savedKey = String(session?.game_key || '');
   const savedUuid = String(session?.game_uuid || '');
   const savedName = String(session?.game_name || '');
   return (
+    (stored && games.find(g => String(g.key) === stored)) ||
     (savedKey && games.find(g => String(g.key) === savedKey)) ||
     (savedUuid && games.find(g => g.cloud_game_uuid && String(g.cloud_game_uuid) === savedUuid)) ||
     (savedName && games.find(g => g.name === savedName)) ||
@@ -1588,18 +1630,7 @@ function resolveInitialGame(games, session) {
     games[0]
   );
 }
-$('game').onchange = () => {
-  $('editor').close();
-  $('organization').close();
-  $('collection').value='';
-  $('search').value = '';
-  $('status').value = 'all';
-  $('type').value = '';
-  ++S.detailEpoch;
-  AppStore.adopt($('game').value);
-  if (bridge?.remember_session) bridge.remember_session($('game').value, S.space || 'library');
-  load();
-};
+$('game').onchange = () => commitGameSelection($('game').value);
 $('library-nav').onclick = () => {
   $('search').focus();
 };

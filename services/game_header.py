@@ -1,9 +1,9 @@
 """Steam store header banners.
 
-Regenerable files live in ``cache/headers/<appid>.jpg`` (see
-``core.paths.headers_cache_dir``). A missing file is filled from Steam's
-local ``librarycache`` by the acquisition page, or from the store CDN.
-Newer apps publish ``header.jpg`` under a content hash, not the legacy path.
+The durable file is ``data/game_covers/<appid>.jpg``. A missing file is
+filled from Steam's local ``librarycache``, from the metadata vault, or
+from the store CDN. Newer apps publish ``header.jpg`` under a content
+hash, not the legacy path.
 """
 from __future__ import annotations
 
@@ -22,9 +22,9 @@ _guard = threading.Lock()
 
 
 def header_cache_path(app_id: int) -> Path:
-    from core.paths import headers_cache_dir
+    from services.game_cover import game_covers_dir
 
-    return headers_cache_dir() / f"{int(app_id)}.jpg"
+    return game_covers_dir() / f"{int(app_id)}.jpg"
 
 
 def cached_header(app_id: int) -> Path | None:

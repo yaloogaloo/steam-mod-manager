@@ -83,7 +83,7 @@ def workshop_surface(workshop_path: str) -> dict:
         "notice": (
             ""
             if enabled
-            else "当前游戏未启用 Steam 创意工坊，支持从本地压缩包、文件夹或 Nexus 链接登记 Mod"
+            else "未配置创意工坊目录（可使用手动注册或配置来源目录）"
         ),
     }
 
@@ -1253,6 +1253,18 @@ class LibraryBridge(QObject):
         if operation == 'acquisition':
             from core.other_game_group import is_other_group_key
             with self._lock, self.adapter.db._lock:
+                requested = str(args.get('game') or '').strip()
+                if requested:
+                    apply_game = is_other_group_key(requested)
+                    if not apply_game:
+                        try:
+                            apply_game = self.adapter.db._conn.execute(
+                                'SELECT 1 FROM games WHERE app_id=?', (int(requested),)
+                            ).fetchone() is not None
+                        except (TypeError, ValueError):
+                            apply_game = False
+                    if apply_game:
+                        self._game = requested
                 other_group = is_other_group_key(self._game)
                 if other_group:
                     game_config = None

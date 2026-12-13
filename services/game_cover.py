@@ -30,7 +30,67 @@ def game_covers_dir() -> Path:
 
     path = data_dir() / "game_covers"
     path.mkdir(parents=True, exist_ok=True)
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        from core.paths import get_cache_dir
+
+        migrate_header_cache(path, get_cache_dir() / "headers")
     return path
+
+
+def migrate_header_cache(covers: Path, headers: Path) -> int:
+    """Move leftover ``cache/headers/<app_id>.jpg`` into ``data/game_covers``.
+
+    The larger file wins. Equal size keeps the newer mtime. Empty and
+    non-image files are discarded. The legacy directory is removed when
+    every file has been handled.
+    """
+    source = Path(headers)
+    target = Path(covers)
+    if not source.is_dir():
+        return 0
+    target.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    pending = False
+    for incoming in list(source.glob("*.jpg")):
+        app_name = incoming.stem
+        if not app_name.isdigit():
+            pending = True
+            continue
+        try:
+            payload = incoming.read_bytes()
+        except OSError:
+            pending = True
+            continue
+        if not _looks_like_image(payload):
+            incoming.unlink(missing_ok=True)
+            continue
+        dest = target / f"{int(app_name)}.jpg"
+        try:
+            if dest.is_file():
+                current = dest.read_bytes()
+                incoming_newer = incoming.stat().st_mtime > dest.stat().st_mtime
+                if current == payload or (len(current) > len(payload)) or (
+                    len(current) == len(payload) and not incoming_newer
+                ):
+                    incoming.unlink(missing_ok=True)
+                    continue
+            from services.mutation_context import assert_mutation_allowed
+
+            assert_mutation_allowed(dest)
+            temporary = dest.with_suffix(".jpg.part")
+            temporary.write_bytes(payload)
+            temporary.replace(dest)
+            incoming.unlink(missing_ok=True)
+            moved += 1
+        except (OSError, RuntimeError):
+            pending = True
+    if not pending:
+        try:
+            if not any(source.iterdir()):
+                source.rmdir()
+        except OSError:
+            pass
+    return moved
 
 
 def library_header_file(app_id: int, *roots: str | Path) -> Path | None:
@@ -149,6 +209,9 @@ class GameCoverService:
         adopted = self.adopt_local(app_id, *steam_roots)
         if adopted is not None:
             return adopted
+        restored = self.restore_from_cloud(app_id)
+        if restored is not None:
+            return restored
         from services.game_header import download_header
 
         downloaded = download_header(int(app_id))
@@ -206,9 +269,35 @@ class GameCoverService:
         return self.store_bytes(app_id, data)
 
     def ensure(self, app_id: int, network: bool = True, *steam_roots: str | Path) -> Path | None:
+        adopted = self.adopt_local(app_id, *steam_roots)
+        if adopted is not None:
+            return adopted
+        restored = self.restore_from_cloud(app_id)
+        if restored is not None:
+            return restored
         if network and not os.environ.get("PYTEST_CURRENT_TEST"):
             return self.fetch(app_id, *steam_roots)
-        return self.adopt_local(app_id, *steam_roots)
+        return None
+
+    def restore_from_cloud(self, app_id: int) -> Path | None:
+        """Fill a missing banner from the vault when the catalog recorded its hash."""
+        if int(app_id) <= 0 or self.cached(app_id) is not None:
+            return self.cached(app_id)
+        try:
+            from services.cloud_metadata_sync import current_engine
+
+            engine = current_engine()
+            getter = getattr(getattr(engine, "local", None), "get_mod", None)
+            if not callable(getter):
+                return None
+            card = getter(f"game:{int(app_id)}")
+            if not isinstance(card, dict) or not str(card.get("game_cover_sha256") or "").strip():
+                return None
+            engine._restore_game_cover(card)
+        except Exception:
+            logger.debug("game cover cloud restore skipped for %s", app_id, exc_info=True)
+            return None
+        return self.cached(app_id)
 
     def ensure_async(self, app_id: int) -> None:
         self.ensure_all_async([app_id])

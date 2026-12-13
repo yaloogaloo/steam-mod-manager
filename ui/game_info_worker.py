@@ -7,7 +7,6 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from core.game_info import GameInfo
-from core.paths import headers_cache_dir
 from core.steam_api import SteamWorkshopClient
 
 
@@ -28,8 +27,9 @@ class GameInfoWorker(QThread):
             with SteamWorkshopClient() as client:
                 info = client.get_game_info(self.app_id)
                 if info.header_image:
-                    headers_dir = headers_cache_dir()
-                    target = headers_dir / f"{info.app_id}.jpg"
+                    from services.game_cover import game_covers_dir
+
+                    target = game_covers_dir() / f"{info.app_id}.jpg"
                     saved = client.download_preview(
                         info.header_image,
                         target,

@@ -10,14 +10,14 @@ APP = (ROOT / "frontend" / "web" / "app.js").read_text(encoding="utf-8")
 ACQUIRE = (ROOT / "frontend" / "web" / "acquisition.js").read_text(encoding="utf-8")
 
 
-def test_library_actions_sit_on_the_tab_row_and_other_pages_share_one_refresh():
+def test_library_refresh_stays_on_the_tab_row():
     assert "header-actions" not in INDEX
     assert 'class="browse-tab-actions"' in INDEX
     assert 'id="library-add"' in INDEX
     assert 'id="refresh"' in INDEX
-    assert 'id="workspace-refresh"' in INDEX
+    assert 'id="workspace-refresh"' not in INDEX
     assert "refreshActiveSpace" in ACQUIRE
-    assert "workspace-refresh" in ACQUIRE
+    assert "workspace-refresh" not in ACQUIRE
     assert ".icon-button" in STYLE
     assert "width: 32px" in STYLE
     assert "height: 32px" in STYLE

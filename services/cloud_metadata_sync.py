@@ -35,6 +35,7 @@ from core.cas_blob_store import (
     sha256_hex,
     snapshot_object_key,
 )
+from services.cloud_meta_cache import CloudMetaCache, catalog_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -1856,6 +1857,7 @@ class MetadataSyncEngine:
         path = folder / ".info" / "cover.jpg"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+        _heal_managed_cover(db, asset, data)
         return path
 
     def serve_product_snapshot(self, db, asset) -> Path | None:
@@ -2058,6 +2060,18 @@ def _list_remote_children(client, parent: str) -> list[tuple[str, str]]:
     return []
 
 
+def _cloud_meta_cache(cache_dir: Path | None) -> CloudMetaCache:
+    if cache_dir is not None:
+        return CloudMetaCache(cache_dir)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        import tempfile
+
+        return CloudMetaCache(Path(tempfile.mkdtemp(prefix="smm-cloud-meta-")))
+    from core.paths import cloud_meta_cache_dir
+
+    return CloudMetaCache(cloud_meta_cache_dir())
+
+
 class GoogleDriveMetadataBackend:
     """Catalog and CAS blobs in the connected Google Drive SMM folder.
 
@@ -2067,7 +2081,7 @@ class GoogleDriveMetadataBackend:
     file id.
     """
 
-    def __init__(self, drive) -> None:
+    def __init__(self, drive, *, cache_dir: Path | None = None) -> None:
         self._drive = drive
         self._client = None
         self._layout: dict[str, str] | None = None
@@ -2077,8 +2091,10 @@ class GoogleDriveMetadataBackend:
         self._blob_ids: dict[str, str] = {}
         self._blob_index_ready = False
         self._catalog_file_id: str | None = None
+        self._catalog_row: dict | None = None
         self.catalog_writes = 0
         self.blobs = _DriveBlobView(self)
+        self._meta_cache = _cloud_meta_cache(cache_dir)
 
     def client(self):
         if self._client is None:
@@ -2099,17 +2115,25 @@ class GoogleDriveMetadataBackend:
         return self._layout
 
     def ensure_remote_blob_index(self) -> None:
-        """Page through covers and snapshots once and remember every SHA-256 name."""
+        """Remember blob hashes. A fresh ``cache/cloud_meta`` index skips Drive listing."""
         if self._blob_index_ready:
             return
         with self._index_lock:
             if self._blob_index_ready:
                 return
+            cached = self._meta_cache.read_blob_index()
+            if cached is not None:
+                with self._lock:
+                    for mapping in cached.values():
+                        self.known_remote_blobs.update(mapping)
+                        self._blob_ids.update(mapping)
+                    self._blob_index_ready = True
+                return
             with self._lock:
                 layout = dict(self.layout())
                 client = self.client()
-            found: dict[str, str] = {}
-            for kind in ("covers", "snapshots", "game_covers"):
+            grouped: dict[str, dict[str, str]] = {kind: {} for kind in ("covers", "snapshots", "game_covers")}
+            for kind in grouped:
                 parent = layout.get(kind)
                 if not parent:
                     continue
@@ -2117,11 +2141,16 @@ class GoogleDriveMetadataBackend:
                     digest = name[:-4] if name.endswith(".zst") else name
                     digest = digest.strip().lower()
                     if digest:
-                        found[digest] = file_id or digest
+                        grouped[kind][digest] = file_id or digest
             with self._lock:
-                self.known_remote_blobs.update(found)
-                self._blob_ids.update(found)
+                for mapping in grouped.values():
+                    self.known_remote_blobs.update(mapping)
+                    self._blob_ids.update(mapping)
                 self._blob_index_ready = True
+            try:
+                self._meta_cache.write_blob_index(grouped)
+            except OSError:
+                logger.debug("remote blob index cache skipped", exc_info=True)
 
     def put_blob(self, sha256: str, blob_type: str, data: bytes) -> str:
         digest = str(sha256 or "").strip().lower()
@@ -2142,9 +2171,7 @@ class GoogleDriveMetadataBackend:
             found = client.find_child(parent, digest)
             if found is not None:
                 file_id = str(found["id"])
-                with self._lock:
-                    self.known_remote_blobs.add(digest)
-                    self._blob_ids[digest] = file_id
+                self._remember_remote_blob(kind, digest, file_id)
                 return file_id
         try:
             file_id = str(client.upload_new(parent, digest, bytes(data)))
@@ -2157,10 +2184,17 @@ class GoogleDriveMetadataBackend:
             if isinstance(exc, OSError):
                 raise
             raise OSError(f"metadata blob upload failed: {digest}") from exc
+        self._remember_remote_blob(kind, digest, file_id)
+        return file_id
+
+    def _remember_remote_blob(self, kind: str, digest: str, file_id: str) -> None:
         with self._lock:
             self.known_remote_blobs.add(digest)
             self._blob_ids[digest] = file_id
-        return file_id
+        try:
+            self._meta_cache.append_blob(kind, digest, file_id)
+        except OSError:
+            logger.debug("remote blob index append skipped", exc_info=True)
 
     def get_blob(self, sha256: str, blob_type: str) -> bytes:
         digest = str(sha256 or "").strip().lower()
@@ -2178,9 +2212,7 @@ class GoogleDriveMetadataBackend:
             if found is None:
                 raise FileNotFoundError(digest)
             file_id = str(found["id"])
-            with self._lock:
-                self.known_remote_blobs.add(digest)
-                self._blob_ids[digest] = file_id
+            self._remember_remote_blob(kind, digest, file_id)
         return bytes(client.download(file_id))
 
     def blob_exists(self, sha256: str, blob_type: str) -> bool:
@@ -2254,14 +2286,20 @@ class GoogleDriveMetadataBackend:
 
     def _load_catalog(self) -> dict:
         client = self.client()
-        if not self._catalog_file_id:
-            found = client.find_child(self.layout()["vault"], CATALOG_NAME)
-            if found is None:
-                return {"revision": 0, "objects": {}}
-            self._catalog_file_id = str(found["id"])
-        payload = json.loads(
-            decompress_snapshot(bytes(client.download(self._catalog_file_id))).decode("utf-8")
-        )
+        found = client.find_child(self.layout()["vault"], CATALOG_NAME)
+        if found is None:
+            return {"revision": 0, "objects": {}}
+        self._catalog_file_id = str(found["id"])
+        self._catalog_row = found
+        fingerprint = catalog_fingerprint(found)
+        cached = self._meta_cache.read_catalog(fingerprint)
+        if cached is None:
+            cached = bytes(client.download(self._catalog_file_id))
+            try:
+                self._meta_cache.write_catalog(fingerprint, cached)
+            except OSError:
+                logger.debug("catalog fingerprint cache skipped", exc_info=True)
+        payload = json.loads(decompress_snapshot(cached).decode("utf-8"))
         if not isinstance(payload, dict):
             return {"revision": 0, "objects": {}}
         payload.setdefault("objects", {})
@@ -2276,6 +2314,14 @@ class GoogleDriveMetadataBackend:
         else:
             self._catalog_file_id = str(client.upload_new(vault, CATALOG_NAME, blob))
         self.catalog_writes += 1
+        found = client.find_child(vault, CATALOG_NAME) or {}
+        if not found.get("id"):
+            found = {"id": self._catalog_file_id}
+        self._catalog_row = found
+        try:
+            self._meta_cache.write_catalog(catalog_fingerprint(found), blob)
+        except OSError:
+            logger.debug("catalog fingerprint cache skipped", exc_info=True)
 
 
 def google_drive_metadata_backend(vault=None, opener=None):
@@ -3137,6 +3183,31 @@ def _product_document(db, mod_pk: int) -> tuple[dict | None, str]:
     return document, source
 
 
+def _heal_managed_cover(db, asset, data: bytes) -> None:
+    """Write a vault cover back into the Mod folder when the local file is gone."""
+    if not data:
+        return
+    try:
+        _document, source = _product_document(db, int(getattr(asset, "mod_pk", 0) or 0))
+    except Exception:
+        return
+    root = Path(source) if source else None
+    if root is None or not root.is_dir():
+        return
+    info = root / ".info"
+    try:
+        if any(info.glob("cover.*")) or any(info.glob("preview.*")):
+            return
+        from services.mutation_context import assert_mutation_allowed
+
+        dest = info / "cover.jpg"
+        assert_mutation_allowed(dest)
+        info.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    except (OSError, RuntimeError):
+        logger.debug("managed cover heal skipped", exc_info=True)
+
+
 def _canonical_for_asset(db, asset) -> str:
     pk = int(getattr(asset, "mod_pk", 0) or 0)
     document, _source = _product_document(db, pk)
@@ -3220,13 +3291,13 @@ def _project_card(db, card: dict, engine: MetadataSyncEngine) -> bool:
     if product_lock is not None:
         product_lock.acquire()
     try:
-        return _project_card_locked(db, card, folder, info, app_id, cover_bytes)
+        return _project_card_locked(db, card, folder, info, app_id, cover_bytes, entity)
     finally:
         if product_lock is not None:
             product_lock.release()
 
 
-def _project_card_locked(db, card: dict, folder: Path, info: Path, app_id: int, cover_bytes: bytes) -> bool:
+def _project_card_locked(db, card: dict, folder: Path, info: Path, app_id: int, cover_bytes: bytes, entity: str) -> bool:
     db._conn.execute(
         "INSERT OR IGNORE INTO games(app_id, name, updated_at) VALUES (?, ?, ?)",
         (app_id, str(card.get("game_name") or app_id), utc_now()),
