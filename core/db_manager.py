@@ -173,6 +173,7 @@ CREATE TABLE IF NOT EXISTS deployment_records (
     name        TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (app_id) REFERENCES games(app_id)
 );
 
@@ -312,6 +313,23 @@ _MODS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("local_size_status", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("local_size_observed_at", "TEXT NOT NULL DEFAULT ''"),
     ("local_size_root_mtime", "REAL"),
+    # Steam Workshop incremental sync baseline. 0 = unknown, never a real timestamp.
+    # Compared with appworkshop_*.acf timeupdated. Not mod_version and not identity.
+    ("workshop_time_updated", "INTEGER NOT NULL DEFAULT 0"),
+    ("workshop_source_mtime", "INTEGER NOT NULL DEFAULT 0"),
+    # Workshop archive sync for this row. Empty means untouched this round.
+    # Never bulk-write 'pending'. 'synced' is committed per finished item.
+    ("sync_status", "TEXT NOT NULL DEFAULT ''"),
+    # Inventory fingerprint captured when a cloud backup of this Mod completed.
+    # Empty means this row has no recorded cloud version to compare.
+    ("cloud_backed_up_hash", "TEXT NOT NULL DEFAULT ''"),
+    # Inventory fingerprint of the local archive after the latest sync update
+    # or successful cloud backup. Differs from cloud_backed_up_hash when the
+    # local archive is newer than the cloud copy.
+    ("local_archive_token", "TEXT NOT NULL DEFAULT ''"),
+    # Relative targets written by the last successful deploy. Undeploy uses
+    # this list when the on-disk manifest is gone, without downloading again.
+    ("deployed_files_json", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 DEPLOY_STATUS_NOT_DEPLOYED = "not_deployed"
@@ -674,6 +692,54 @@ class DatabaseShutdownError(RuntimeError):
     """Raised when ``get_db()`` would otherwise reopen a connection during shutdown."""
 
 
+def _notify_metadata_upsert(db, mod_pk) -> None:
+    try:
+        from services.cloud_metadata_sync import notify_product_upsert
+        notify_product_upsert(db, int(mod_pk))
+    except Exception:
+        return
+
+
+def _capture_metadata_document(db, mod_pk):
+    try:
+        from services.cloud_metadata_sync import capture_product_document
+        return capture_product_document(db, int(mod_pk))
+    except Exception:
+        return None
+
+
+def _notify_metadata_delete(snapshot) -> None:
+    try:
+        from services.cloud_metadata_sync import notify_product_delete
+        notify_product_delete(snapshot)
+    except Exception:
+        return
+
+
+def _notify_metadata_profile(db, record_id) -> None:
+    try:
+        from services.cloud_metadata_sync import notify_deployment_profile
+        notify_deployment_profile(db, int(record_id))
+    except Exception:
+        return
+
+
+def _notify_metadata_profile_delete(app_id, name) -> None:
+    try:
+        from services.cloud_metadata_sync import notify_deployment_profile_delete
+        notify_deployment_profile_delete(int(app_id), str(name or ""))
+    except Exception:
+        return
+
+
+def _notify_metadata_order(db, app_id) -> None:
+    try:
+        from services.cloud_metadata_sync import notify_deployment_order
+        notify_deployment_order(db, int(app_id))
+    except Exception:
+        return
+
+
 class DatabaseManager:
     """
     Thread-safe SQLite access for permanent AppID / ModID snapshots.
@@ -702,6 +768,7 @@ class DatabaseManager:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
         try:
             self._init_schema()
         except Exception:
@@ -737,6 +804,9 @@ class DatabaseManager:
         obj._conn.row_factory = sqlite3.Row
         try:
             obj._conn.execute("PRAGMA foreign_keys = ON")
+            obj._conn.execute("PRAGMA busy_timeout = 5000")
+            if not read_only:
+                obj._conn.execute("PRAGMA journal_mode = WAL")
             if read_only:
                 obj._conn.execute("PRAGMA query_only = ON")
                 def authorize(action, arg1, arg2, database, source):
@@ -855,6 +925,7 @@ class DatabaseManager:
             )
             self._ensure_unique_platform_external_index()
             self._ensure_deployment_record_name_unique()
+            self._migrate_deployment_record_note()
             # Allow mods.app_id = 0 (unknown) under FOREIGN KEY to games.
             self._conn.execute(
                 """
@@ -884,6 +955,25 @@ class DatabaseManager:
         for name, decl in _GAMES_MIGRATIONS:
             if name not in existing:
                 self._conn.execute(f"ALTER TABLE games ADD COLUMN {name} {decl}")
+
+    def _migrate_deployment_record_note(self) -> None:
+        """Keep a user note on deployment snapshots. Idempotent."""
+        tables = {
+            str(row[0])
+            for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "deployment_records" not in tables:
+            return
+        existing = {
+            str(row[1])
+            for row in self._conn.execute("PRAGMA table_info(deployment_records)").fetchall()
+        }
+        if "note" not in existing:
+            self._conn.execute(
+                "ALTER TABLE deployment_records ADD COLUMN note TEXT NOT NULL DEFAULT ''"
+            )
 
     def _migrate_mods_table(self) -> None:
         """Add user-metadata / deploy / platform columns (idempotent)."""
@@ -1507,6 +1597,14 @@ class DatabaseManager:
             ).fetchall()
         return [_game_from_row(r) for r in rows]
 
+    def list_game_cover_targets(self) -> list[tuple[int, str]]:
+        """Positive AppIDs that own a landscape header in the game cover graph."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT app_id, name FROM games WHERE app_id > 0 ORDER BY app_id"
+            ).fetchall()
+        return [(int(row["app_id"]), str(row["name"] or "")) for row in rows]
+
     def list_game_sidebar_aggregates(self) -> list[dict[str, Any]]:
         """
         Library sidebar source: ``games`` + ``mods`` counts (SQL only).
@@ -1525,6 +1623,12 @@ class DatabaseManager:
                                       THEN 1 ELSE 0 END), 0) AS absent_count
                 FROM games AS g
                 LEFT JOIN mods AS m ON m.app_id = g.app_id
+                    AND COALESCE(m.invalid_reason, '') != 'cloud_deleted'
+                    AND (
+                        TRIM(COALESCE(m.internal_id, '')) != ''
+                        OR TRIM(COALESCE(m.external_id, '')) != ''
+                        OR TRIM(COALESCE(m.workspace_id, '')) != ''
+                    )
                 WHERE g.app_id > 0
                 GROUP BY g.app_id, g.name
                 ORDER BY g.name COLLATE NOCASE
@@ -1543,6 +1647,12 @@ class DatabaseManager:
                 FROM mods AS m
                 LEFT JOIN games AS g ON g.app_id = m.app_id
                 WHERE m.app_id > 0 AND g.app_id IS NULL
+                  AND COALESCE(m.invalid_reason, '') != 'cloud_deleted'
+                  AND (
+                      TRIM(COALESCE(m.internal_id, '')) != ''
+                      OR TRIM(COALESCE(m.external_id, '')) != ''
+                      OR TRIM(COALESCE(m.workspace_id, '')) != ''
+                  )
                 GROUP BY m.app_id
                 """
             ).fetchall()
@@ -2681,6 +2791,7 @@ class DatabaseManager:
                 (mid,),
             ).fetchone()
         assert out is not None
+        _notify_metadata_upsert(self, mid)
         return _display_info_from_row(out)
 
     def batch_update_platform(
@@ -2783,6 +2894,33 @@ class DatabaseManager:
             self._conn.commit()
         return parsed
 
+    def set_cloud_backup_tokens(
+        self,
+        mod_id: int | str,
+        *,
+        cloud_backed_up_hash: str | None = None,
+        local_archive_token: str | None = None,
+    ) -> None:
+        """Record the cloud copy fingerprint and/or the current local archive fingerprint."""
+        mid = int(str(mod_id).strip())
+        assignments: list[str] = []
+        params: list[object] = []
+        if cloud_backed_up_hash is not None:
+            assignments.append("cloud_backed_up_hash = ?")
+            params.append(str(cloud_backed_up_hash))
+        if local_archive_token is not None:
+            assignments.append("local_archive_token = ?")
+            params.append(str(local_archive_token))
+        if not assignments:
+            return
+        params.append(mid)
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE mods SET {', '.join(assignments)} WHERE mod_id = ?",
+                params,
+            )
+            self._conn.commit()
+
     def update_mod_offline_status(
         self,
         mod_id: int | str,
@@ -2863,6 +3001,7 @@ class DatabaseManager:
                 (value, mid),
             )
             self._conn.commit()
+        _notify_metadata_upsert(self, mid)
 
     def update_mod_backup_snapshot(
         self,
@@ -3180,6 +3319,346 @@ class DatabaseManager:
             out[mid] = {str(k): row[k] for k in row.keys()}
         return out
 
+    def ensure_workshop_sync_columns(self) -> None:
+        """Add the Workshop sync columns on a writable library. Read-only connections are unchanged."""
+        if getattr(self, "_read_only", False):
+            return
+        with self._lock:
+            self._migrate_mods_table()
+
+    def steam_workshop_sync_baselines(self, app_id: int) -> dict[str, dict]:
+        """One query: Steam mods for this game, keyed by Workshop published file id.
+
+        Libraries opened without the incremental columns still answer. Missing
+        timestamps are unknown (0), which is not a request to rescan.
+        """
+        gid = int(app_id)
+        with self._lock:
+            cols = {
+                str(row[1])
+                for row in self._conn.execute("PRAGMA table_info(mods)")
+            }
+            time_sql = (
+                "workshop_time_updated"
+                if "workshop_time_updated" in cols
+                else "0"
+            )
+            mtime_sql = (
+                "workshop_source_mtime"
+                if "workshop_source_mtime" in cols
+                else "0"
+            )
+            cover_sql = "cover_path" if "cover_path" in cols else "''"
+            rows = self._conn.execute(
+                f"""
+                SELECT external_id, workspace_id, title, last_known_path,
+                       {time_sql} AS workshop_time_updated,
+                       {mtime_sql} AS workshop_source_mtime, internal_id,
+                       {cover_sql} AS cover_path
+                FROM mods
+                WHERE app_id = ? AND lower(COALESCE(platform, 'steam')) = 'steam'
+                """,
+                (gid,),
+            ).fetchall()
+        out: dict[str, dict] = {}
+        for row in rows:
+            candidates = (
+                str(row["external_id"] or "").strip(),
+                str(row["workspace_id"] or "").strip(),
+            )
+            wid = next((item for item in candidates if item.isdigit()), "")
+            if not wid:
+                continue
+            raw_time = row["workshop_time_updated"]
+            raw_mtime = row["workshop_source_mtime"]
+            out[wid] = {
+                "title": str(row["title"] or ""),
+                "path": str(row["last_known_path"] or ""),
+                # NULL and 0 both mean "no recorded cloud baseline".
+                "time_updated": None if raw_time is None else int(raw_time),
+                "source_mtime": None if raw_mtime is None else int(raw_mtime),
+                "internal_id": str(row["internal_id"] or ""),
+                "cover": str(row["cover_path"] or ""),
+            }
+        return out
+
+    def remember_workshop_sync_baselines(self, app_id: int, rows: list[tuple]) -> None:
+        """Persist Workshop timestamps in one transaction. ``rows`` are (id, time_updated, mtime, path)."""
+        gid = int(app_id)
+        pending = []
+        for wid, ts, mtime, path in rows:
+            workshop_id = str(wid or "").strip()
+            stamp = int(ts or 0)
+            if not workshop_id.isdigit() or stamp <= 0:
+                continue
+            folder = str(path or "")
+            seen = int(mtime or 0)
+            pending.append((stamp, seen, seen, folder, folder, gid, workshop_id, workshop_id))
+        if not pending:
+            return
+        with self._lock:
+            cols = {
+                str(row[1])
+                for row in self._conn.execute("PRAGMA table_info(mods)")
+            }
+            if "workshop_time_updated" not in cols or "workshop_source_mtime" not in cols:
+                if getattr(self, "_read_only", False):
+                    return
+                self._migrate_mods_table()
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.executemany(
+                """
+                UPDATE mods
+                SET workshop_time_updated = ?,
+                    workshop_source_mtime = CASE WHEN ? > 0 THEN ? ELSE workshop_source_mtime END,
+                    last_known_path = CASE WHEN ? != '' THEN ? ELSE last_known_path END
+                WHERE app_id = ? AND lower(COALESCE(platform, 'steam')) = 'steam'
+                  AND (external_id = ? OR workspace_id = ?)
+                """,
+                pending,
+            )
+            self._conn.commit()
+
+    def commit_workshop_sync_item(
+        self,
+        app_id: int,
+        workshop_id: str,
+        *,
+        time_updated: int,
+        source_mtime: int,
+        managed_path: str,
+        pending: list[str],
+        done: list[str],
+        changes: list,
+        skipped: int,
+        total: int,
+        message: str,
+        state: str = "running",
+    ) -> bool:
+        """Commit one finished Workshop item and its resume checkpoint together.
+
+        Other mods are not updated. ``sync_status`` becomes ``synced`` only for
+        this id. A missing row does not stamp the rest of the library.
+        """
+        import json as _json
+
+        gid = int(app_id)
+        wid = str(workshop_id or "").strip()
+        if gid <= 0 or not wid.isdigit():
+            return False
+        if not self._ensure_workshop_checkpoint_table():
+            return False
+        self.ensure_workshop_sync_columns()
+        stamp = int(time_updated or 0)
+        seen = int(source_mtime or 0)
+        folder = str(managed_path or "")
+        pending_ids = [str(item) for item in pending if str(item or "").strip()]
+        done_ids = [str(item) for item in done if str(item or "").strip()]
+        payload = (
+            stamp,
+            stamp,
+            seen,
+            seen,
+            folder,
+            folder,
+            gid,
+            wid,
+            wid,
+        )
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = self._conn.execute(
+                    """
+                    UPDATE mods
+                    SET sync_status = 'synced',
+                        workshop_time_updated = CASE WHEN ? > 0 THEN ? ELSE workshop_time_updated END,
+                        workshop_source_mtime = CASE WHEN ? > 0 THEN ? ELSE workshop_source_mtime END,
+                        last_known_path = CASE WHEN ? != '' THEN ? ELSE last_known_path END
+                    WHERE app_id = ? AND lower(COALESCE(platform, 'steam')) = 'steam'
+                      AND (external_id = ? OR workspace_id = ?)
+                    """,
+                    payload,
+                )
+                values = (
+                    gid,
+                    str(state or "running"),
+                    int(total or 0),
+                    int(skipped or 0),
+                    _json.dumps(pending_ids),
+                    _json.dumps(done_ids),
+                    str(message or ""),
+                    _utc_now(),
+                    _json.dumps(list(changes or []), ensure_ascii=False),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO workshop_sync_checkpoint(
+                        app_id, state, total, skipped, pending_json, done_json,
+                        message, updated_at, changes_json
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(app_id) DO UPDATE SET
+                        state = excluded.state,
+                        total = excluded.total,
+                        skipped = excluded.skipped,
+                        pending_json = excluded.pending_json,
+                        done_json = excluded.done_json,
+                        message = excluded.message,
+                        updated_at = excluded.updated_at,
+                        changes_json = excluded.changes_json
+                    """,
+                    values,
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        saved = int(cursor.rowcount or 0) > 0
+        if saved:
+            found = self._conn.execute(
+                """
+                SELECT mod_id FROM mods
+                WHERE app_id = ? AND (external_id = ? OR workspace_id = ?)
+                """,
+                (gid, wid, wid),
+            ).fetchone()
+            if found is not None:
+                _notify_metadata_upsert(self, int(found["mod_id"]))
+        return saved
+
+    def _ensure_workshop_checkpoint_table(self) -> bool:
+        if getattr(self, "_read_only", False):
+            return False
+        with self._lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workshop_sync_checkpoint (
+                    app_id INTEGER PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    total INTEGER NOT NULL DEFAULT 0,
+                    skipped INTEGER NOT NULL DEFAULT 0,
+                    pending_json TEXT NOT NULL DEFAULT '[]',
+                    done_json TEXT NOT NULL DEFAULT '[]',
+                    message TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            columns = {
+                str(row[1])
+                for row in self._conn.execute("PRAGMA table_info(workshop_sync_checkpoint)")
+            }
+            if "changes_json" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE workshop_sync_checkpoint "
+                    "ADD COLUMN changes_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            self._conn.commit()
+        return True
+
+    def save_workshop_sync_checkpoint(
+        self,
+        app_id: int,
+        *,
+        state: str,
+        total: int,
+        skipped: int,
+        pending: list[str],
+        done: list[str],
+        message: str,
+        changes: list | None = None,
+    ) -> None:
+        if not self._ensure_workshop_checkpoint_table():
+            return
+        import json as _json
+
+        with self._lock:
+            values = (
+                int(app_id),
+                str(state or "running"),
+                int(total or 0),
+                int(skipped or 0),
+                _json.dumps([str(item) for item in pending]),
+                _json.dumps([str(item) for item in done]),
+                str(message or ""),
+                _utc_now(),
+            )
+            if changes is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO workshop_sync_checkpoint(
+                        app_id, state, total, skipped, pending_json, done_json, message, updated_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(app_id) DO UPDATE SET
+                        state = excluded.state,
+                        total = excluded.total,
+                        skipped = excluded.skipped,
+                        pending_json = excluded.pending_json,
+                        done_json = excluded.done_json,
+                        message = excluded.message,
+                        updated_at = excluded.updated_at
+                    """,
+                    values,
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO workshop_sync_checkpoint(
+                        app_id, state, total, skipped, pending_json, done_json, message, updated_at, changes_json
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(app_id) DO UPDATE SET
+                        state = excluded.state,
+                        total = excluded.total,
+                        skipped = excluded.skipped,
+                        pending_json = excluded.pending_json,
+                        done_json = excluded.done_json,
+                        message = excluded.message,
+                        updated_at = excluded.updated_at,
+                        changes_json = excluded.changes_json
+                    """,
+                    (*values, _json.dumps(list(changes))),
+                )
+            self._conn.commit()
+
+    def workshop_sync_checkpoint(self, app_id: int) -> dict | None:
+        import json as _json
+
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workshop_sync_checkpoint'"
+            ).fetchone()
+            if not exists:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM workshop_sync_checkpoint WHERE app_id = ?",
+                (int(app_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            pending = _json.loads(row["pending_json"] or "[]")
+            done = _json.loads(row["done_json"] or "[]")
+        except ValueError:
+            pending, done = [], []
+        changes = []
+        if "changes_json" in row.keys():
+            try:
+                loaded = _json.loads(row["changes_json"] or "[]")
+                changes = loaded if isinstance(loaded, list) else []
+            except ValueError:
+                changes = []
+        return {
+            "app_id": int(row["app_id"]),
+            "state": str(row["state"] or ""),
+            "total": int(row["total"] or 0),
+            "skipped": int(row["skipped"] or 0),
+            "pending": [str(item) for item in pending],
+            "done": [str(item) for item in done],
+            "changes": changes,
+            "message": str(row["message"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
     def list_mod_list_items(
         self,
         *,
@@ -3232,6 +3711,19 @@ class DatabaseManager:
             clauses.append("m.app_id = ?")
             params.append(gid)
 
+        if not mid_filter:
+            # Same rows the sidebar count uses. A cloud tombstone and a row
+            # with no identity are not library Mods.
+            clauses.append(
+                "COALESCE(m.invalid_reason, '') != 'cloud_deleted'"
+            )
+            clauses.append(
+                "("
+                "TRIM(COALESCE(m.internal_id, '')) != ''"
+                " OR TRIM(COALESCE(m.external_id, '')) != ''"
+                " OR TRIM(COALESCE(m.workspace_id, '')) != ''"
+                ")"
+            )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             rows = self._conn.execute(
@@ -3249,6 +3741,7 @@ class DatabaseManager:
                     m.last_known_path,
                     m.folder_present,
                     m.deploy_status,
+                    m.sync_status,
                     m.platform,
                     m.content_status,
                     m.library_status,
@@ -3300,6 +3793,30 @@ class DatabaseManager:
             display = str(row["display_name"] or "").strip()
             steam = str(row["title"] or "").strip()
             name = display or steam or ( _Path(path).name if path else mid)
+            if not display and path:
+                from services.workshop_title import (
+                    is_placeholder_workshop_title,
+                    recover_local_title,
+                )
+
+                workshop_id = str(row["workspace_id"] or row["external_id"] or "").strip()
+                if is_placeholder_workshop_title(name, workshop_id):
+                    recovered = recover_local_title(path, workshop_id)
+                    if recovered:
+                        name = recovered
+                        try:
+                            with self._lock:
+                                self._conn.execute(
+                                    """
+                                    UPDATE mods SET title = ?
+                                    WHERE mod_id = ?
+                                      AND TRIM(COALESCE(display_name, '')) = ''
+                                    """,
+                                    (recovered, int(row["mod_id"])),
+                                )
+                                self._conn.commit()
+                        except Exception:  # noqa: BLE001
+                            pass
             deploy_status = str(row["deploy_status"] or "not_deployed")
             conflict_status = str(row["conflict_status"] or "none")
             offline_status = str(row["offline_status"] or "none")
@@ -3394,6 +3911,9 @@ class DatabaseManager:
                     "source_url": str(row["source_url"] or "").strip(),
                     "source_type": str(row["source_type"] or "").strip(),
                     "deploy_status": str(row["deploy_status"] or ""),
+                    "sync_status": str(row["sync_status"] or "").strip()
+                    if "sync_status" in row.keys()
+                    else "",
                     "offline_status": offline_status,
                     "library_status": str(row["library_status"] or "").strip(),
                     "steam_name": steam,
@@ -3705,6 +4225,7 @@ class DatabaseManager:
                 )
                 ensure_durable_internal_id(self, mid)
                 again = self.get_mod_display_info(mid)
+                _notify_metadata_upsert(self, mid)
                 return again if again is not None else refreshed
         from core.witcher3_game_version import ensure_witcher3_game_version_default
 
@@ -3715,6 +4236,7 @@ class DatabaseManager:
 
         ensure_durable_internal_id(self, mid)
         refreshed = self.get_mod_display_info(mid)
+        _notify_metadata_upsert(self, mid)
         return refreshed if refreshed is not None else info
 
     # ------------------------------------------------------------------
@@ -4015,6 +4537,14 @@ class DatabaseManager:
                 (1 if enabled else 0, stamp, mid),
             )
             self._conn.commit()
+            app_row = self._conn.execute(
+                "SELECT app_id FROM mods WHERE mod_id = ?",
+                (mid,),
+            ).fetchone()
+        app_id = int(app_row["app_id"] or 0) if app_row is not None else 0
+        _notify_metadata_upsert(self, mid)
+        if app_id > 0:
+            _notify_metadata_order(self, app_id)
         return self.is_mod_enabled(mid)
 
     # ------------------------------------------------------------------
@@ -4220,7 +4750,9 @@ class DatabaseManager:
             row = self._conn.execute(
                 f"SELECT {_MOD_SELECT_COLS} FROM mods WHERE mod_id = ?", (mid,)
             ).fetchone()
-        return _display_info_from_row(row)
+        info = _display_info_from_row(row)
+        _notify_metadata_upsert(self, mid)
+        return info
 
     def set_mod_game_version(
         self, mod_id: int | str, value: str | None
@@ -4449,6 +4981,7 @@ class DatabaseManager:
         deploy_time: str | None = None,
         deploy_error: str | None = None,
         app_id: int | None = None,
+        deployed_files: list[dict] | None = None,
     ) -> ModDeployInfo:
         """
         Record deploy outcome for a Mod.
@@ -4485,30 +5018,42 @@ class DatabaseManager:
 
                 refuse_unauthorized_mod_insert(mid)
                 raise RuntimeError(f"deploy status refused: no mods row for {mid}")
+            import json as _json
+
+            file_sql = ""
+            file_args: tuple = ()
+            if status == DEPLOY_STATUS_NOT_DEPLOYED:
+                file_sql = ", deployed_files_json = ?"
+                file_args = ("[]",)
+            elif deployed_files is not None:
+                file_sql = ", deployed_files_json = ?"
+                file_args = (_json.dumps(deployed_files, ensure_ascii=False),)
             if app_id is not None:
                 self._conn.execute(
-                    """
+                    f"""
                     UPDATE mods SET
                         app_id = ?,
                         deploy_status = ?,
                         deploy_time = ?,
                         deploy_path = ?,
                         deploy_error = ?
+                        {file_sql}
                     WHERE mod_id = ?
                     """,
-                    (int(app_id), status, when, path, err, mid),
+                    (int(app_id), status, when, path, err, *file_args, mid),
                 )
             else:
                 self._conn.execute(
-                    """
+                    f"""
                     UPDATE mods SET
                         deploy_status = ?,
                         deploy_time = ?,
                         deploy_path = ?,
                         deploy_error = ?
+                        {file_sql}
                     WHERE mod_id = ?
                     """,
-                    (status, when, path, err, mid),
+                    (status, when, path, err, *file_args, mid),
                 )
             self._conn.commit()
             row = self._conn.execute(
@@ -4520,7 +5065,27 @@ class DatabaseManager:
                 (mid,),
             ).fetchone()
         assert row is not None
+        _notify_metadata_upsert(self, mid)
+        if int(row["app_id"] or 0) > 0:
+            _notify_metadata_order(self, int(row["app_id"]))
         return _mod_deploy_from_row(row)
+
+    def deployed_files(self, mod_id: int | str) -> list[dict]:
+        """File list from the last successful deploy. Empty when none is stored."""
+        import json as _json
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT deployed_files_json FROM mods WHERE mod_id = ?",
+                (int(mod_id),),
+            ).fetchone()
+        if row is None:
+            return []
+        try:
+            data = _json.loads(row["deployed_files_json"] or "[]")
+        except (TypeError, ValueError):
+            return []
+        return [item for item in data if isinstance(item, dict)]
 
     # ------------------------------------------------------------------
     # Mods — user tags (mod_tags)
@@ -4611,6 +5176,7 @@ class DatabaseManager:
                 (row_id,),
             ).fetchone()
         assert row is not None
+        _notify_metadata_upsert(self, mid)
         return _mod_tag_from_row(row)
 
     def remove_mod_tag(
@@ -4651,7 +5217,9 @@ class DatabaseManager:
                     (stamp, mid),
                 )
             self._conn.commit()
-            return deleted
+        if deleted:
+            _notify_metadata_upsert(self, mid)
+        return deleted
 
     def get_mod_tags(self, mod_id: int | str) -> list[ModTag]:
         if not str(mod_id).strip().isdigit():
@@ -4909,6 +5477,8 @@ class DatabaseManager:
         app_id: int | str,
         name: str,
         mod_ids: Iterable[int | str],
+        *,
+        note: str = "",
     ) -> DeploymentRecord:
         """
         Insert a named Mod set for ``app_id``.
@@ -4947,6 +5517,12 @@ class DatabaseManager:
                     """,
                     [(record_id, mid) for mid in ids],
                 )
+            remark = str(note or "")
+            if remark:
+                self._conn.execute(
+                    "UPDATE deployment_records SET note = ? WHERE id = ?",
+                    (remark, record_id),
+                )
             self._conn.commit()
             row = self._conn.execute(
                 """
@@ -4956,6 +5532,7 @@ class DatabaseManager:
                 (record_id,),
             ).fetchone()
         assert row is not None
+        _notify_metadata_profile(self, record_id)
         return _deployment_record_from_row(row)
 
     def list_deployment_records(self, app_id: int | str) -> list[DeploymentRecord]:
@@ -5049,6 +5626,9 @@ class DatabaseManager:
         """
         rid = int(str(record_id).strip())
         now = _utc_now()
+        old_name = ""
+        new_name = ""
+        app_saved = 0
         with self._lock:
             existing = self._conn.execute(
                 """
@@ -5059,6 +5639,8 @@ class DatabaseManager:
             ).fetchone()
             if existing is None:
                 raise LookupError(f"deployment record not found: {rid}")
+            old_name = str(existing["name"] or "")
+            app_saved = int(existing["app_id"] or 0)
             new_name = (
                 str(existing["name"] or "")
                 if name is None
@@ -5110,6 +5692,9 @@ class DatabaseManager:
                 (rid,),
             ).fetchone()
         assert row is not None
+        if old_name and new_name and old_name.casefold() != new_name.casefold():
+            _notify_metadata_profile_delete(app_saved, old_name)
+        _notify_metadata_profile(self, rid)
         return _deployment_record_from_row(row)
 
     def delete_deployment_record(self, record_id: int | str) -> bool:
@@ -5119,7 +5704,12 @@ class DatabaseManager:
         Does not delete ``mods`` rows or change ``deploy_status``.
         """
         rid = int(str(record_id).strip())
+        captured = None
         with self._lock:
+            existing = self._conn.execute(
+                "SELECT app_id, name FROM deployment_records WHERE id = ?",
+                (rid,),
+            ).fetchone()
             self._conn.execute(
                 "DELETE FROM deployment_record_items WHERE record_id = ?",
                 (rid,),
@@ -5129,7 +5719,12 @@ class DatabaseManager:
                 (rid,),
             )
             self._conn.commit()
-            return int(cur.rowcount or 0) > 0
+            deleted = int(cur.rowcount or 0) > 0
+            if deleted and existing is not None:
+                captured = (int(existing["app_id"] or 0), str(existing["name"] or ""))
+        if captured and captured[0] > 0 and captured[1]:
+            _notify_metadata_profile_delete(captured[0], captured[1])
+        return deleted
 
     # ------------------------------------------------------------------
     # Collections (named Mod sets — browse/org only, no deploy / WH3)
@@ -5286,6 +5881,12 @@ class DatabaseManager:
             self._conn.commit()
         found = self.get_collection(cid)
         assert found is not None
+        members = self._conn.execute(
+            "SELECT mod_id FROM collection_mods WHERE collection_id = ?",
+            (cid,),
+        ).fetchall()
+        for member in members:
+            _notify_metadata_upsert(self, int(member["mod_id"]))
         return found
 
     def update_collection_cover_path(
@@ -5322,6 +5923,13 @@ class DatabaseManager:
         """
         cid = int(str(collection_id).strip())
         with self._lock, self._conn:
+            members = [
+                int(row["mod_id"])
+                for row in self._conn.execute(
+                    "SELECT mod_id FROM collection_mods WHERE collection_id = ?",
+                    (cid,),
+                ).fetchall()
+            ]
             self._conn.execute(
                 "DELETE FROM collection_mods WHERE collection_id = ?",
                 (cid,),
@@ -5331,7 +5939,11 @@ class DatabaseManager:
                 (cid,),
             )
             self._conn.commit()
-            return int(cur.rowcount or 0) > 0
+            removed = int(cur.rowcount or 0) > 0
+        if removed:
+            for mid in members:
+                _notify_metadata_upsert(self, mid)
+        return removed
 
     def reorder_collections(
         self,
@@ -5466,6 +6078,8 @@ class DatabaseManager:
                     (now, cid),
                 )
             self._conn.commit()
+        for mid in ids:
+            _notify_metadata_upsert(self, mid)
         return inserted
 
     def remove_mod_from_collection(
@@ -5503,6 +6117,8 @@ class DatabaseManager:
                     (_utc_now(), cid),
                 )
             self._conn.commit()
+        for mid in ids:
+            _notify_metadata_upsert(self, mid)
         return removed
 
     def list_collection_ids_for_mods(
@@ -5754,6 +6370,7 @@ class DatabaseManager:
                     (tid, mid),
                 )
             self._conn.commit()
+        _notify_metadata_upsert(self, mid)
 
     def list_mod_ids_with_type(self, app_id: int | str, type_id: int | str) -> list[str]:
         aid = int(app_id or 0)
@@ -5925,6 +6542,7 @@ class DatabaseManager:
         if not str(mod_id).strip().isdigit():
             return False
         mid = int(mod_id)
+        snapshot = _capture_metadata_document(self, mid)
         with self._lock:
             self._conn.execute("DELETE FROM collection_mods WHERE mod_id = ?", (mid,))
             self._conn.execute("DELETE FROM mod_tags WHERE mod_id = ?", (mid,))
@@ -5955,7 +6573,10 @@ class DatabaseManager:
                 pass
             cur = self._conn.execute("DELETE FROM mods WHERE mod_id = ?", (mid,))
             self._conn.commit()
-            return int(cur.rowcount or 0) > 0
+            removed = int(cur.rowcount or 0) > 0
+        if removed:
+            _notify_metadata_delete(snapshot)
+        return removed
 
     def get_mods_tag_flags(
         self,

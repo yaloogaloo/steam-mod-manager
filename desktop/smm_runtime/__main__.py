@@ -85,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
             writer_locked = True
             token = activate_test_context([root])
             db = DatabaseManager.open_existing(database, read_only=False)
+            db.ensure_workshop_sync_columns()
             resources = BusinessResources(root, db)
             writable = True
             logging.info("SMM_RUNTIME db=%s writable=True production=False", database)
@@ -120,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         library = Path(QSettings("SteamModManager", "WorkshopLibrary").value("paths/target_dir", "", str) or root / "mod")
         require_recovery_point(root, library)
         db = DatabaseManager.open_existing(database, read_only=False)
+        db.ensure_workshop_sync_columns()
         resources = ProductionResources(root, db, library)
         writable = True
         logging.info("SMM_RUNTIME db=%s writable=True production=True", database)
@@ -144,6 +146,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     bridge = LibraryBridge(LibraryAdapter(db, writable=writable), resources=resources)
+    if writable and db is not None:
+        try:
+            from services.cloud_metadata_sync import start_metadata_runtime
+            start_metadata_runtime(db)
+        except Exception:
+            logging.exception("cloud metadata sync did not start")
     # Probe-only: hold Bridge busy so host shutdown refusal can be verified without
     # interrupting a real filesystem transaction mid-write.
     hold_ms = int(os.environ.get("SMM_PROBE_HOLD_BUSY_MS") or "0")
@@ -216,6 +224,11 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         session.close()
         bridge.shutdown()
+        try:
+            from services.cloud_metadata_sync import stop_metadata_runtime
+            stop_metadata_runtime()
+        except Exception:
+            logging.exception("cloud metadata sync did not stop")
         if db is not None:
             db.close()
         if token is not None:

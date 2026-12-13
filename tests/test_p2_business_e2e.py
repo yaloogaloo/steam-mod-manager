@@ -4,8 +4,6 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import sys
-import time
 from pathlib import Path
 
 from core.db_manager import DatabaseManager
@@ -16,7 +14,6 @@ from tests.helpers.p2_scenes import desktop_exe, launch_wpf, seed_visual_library
 
 REPO = Path(__file__).resolve().parents[1]
 EVIDENCE = REPO / "_tmp" / "agent_runs" / "webview2_p2"
-BC = Path(r"D:\Software\Bandzip\bc.exe")
 PRODUCTION_DB = (REPO / "data" / "mod_manager.db").resolve()
 
 
@@ -33,22 +30,6 @@ def _command(backend: IsolatedBackend, action: str, args: dict, *, timeout: floa
 
 def _request(backend: IsolatedBackend, operation: str, args: dict, *, timeout: float = 30) -> dict:
     return backend.call("request", {"operation": operation, "arguments": json.dumps(args)}, timeout=timeout)
-
-
-def _wait_archive(backend: IsolatedBackend, game: str = "42", timeout: float = 90) -> dict:
-    deadline = time.time() + timeout
-    last = None
-    saw_progress = False
-    while time.time() < deadline:
-        last = _request(backend, "archive-state", {"game": game, "page": 0})
-        body = last["result"]
-        if body.get("progress"):
-            saw_progress = True
-        if not body.get("running"):
-            body["saw_progress"] = saw_progress
-            return body
-        time.sleep(0.15)
-    raise TimeoutError(last)
 
 
 def test_pipe_register_deploy_undeploy_archive(tmp_path):
@@ -151,74 +132,7 @@ def test_pipe_register_deploy_undeploy_archive(tmp_path):
         after_batch = _request(backend, "library", {"game": 42})
         assert len(after_batch["result"]["assets"]) >= 4
 
-        if not BC.is_file():
-            evidence["archive"] = {"status": "BLOCKED", "reason": "Bandizip bc.exe missing"}
-        else:
-            saved = _command(backend, "archive-save", {
-                "game": "42",
-                "source_dir": str(fixture["archive_source"]),
-                "output_dir": str(fixture["archive_out"]),
-                "tool_path": str(BC),
-                "format": "7z",
-                "level": 1,
-                "open_output": False,
-            })
-            assert saved["result"]["saved"] is True, saved
-            started = _command(backend, "archive-start", {
-                "game": "42",
-                "source_dir": str(fixture["archive_source"]),
-                "output_dir": str(fixture["archive_out"]),
-                "tool_path": str(BC),
-                "format": "7z",
-                "level": 1,
-                "open_output": False,
-            })
-            assert started["result"]["started"] is True, started
-            custom_nav_swap = _request(backend, "library", {"game": 42})
-            assert "error" not in custom_nav_swap
-            idle = _wait_archive(backend)
-            evidence["archive"] = idle
-            assert idle["stats"]["failed"] == 0, idle
-            archives = list(fixture["archive_out"].glob("*.7z"))
-            assert archives, "archive file missing"
-            stamp = archives[0].stat().st_mtime_ns
-            started = _command(backend, "archive-start", {
-                "game": "42",
-                "source_dir": str(fixture["archive_source"]),
-                "output_dir": str(fixture["archive_out"]),
-                "tool_path": str(BC),
-                "format": "7z",
-                "level": 1,
-                "open_output": False,
-            })
-            skipped = _wait_archive(backend)
-            assert skipped["stats"]["skipped"] >= 1 or "跳过" in str(skipped.get("progress") or ""), skipped
-            assert archives[0].stat().st_mtime_ns == stamp
-            (source / "payload.txt").write_text("MOD-v2", encoding="utf8")
-            _command(backend, "archive-start", {
-                "game": "42",
-                "source_dir": str(fixture["archive_source"]),
-                "output_dir": str(fixture["archive_out"]),
-                "tool_path": str(BC),
-                "format": "7z",
-                "level": 1,
-                "open_output": False,
-            })
-            changed = _wait_archive(backend)
-            assert changed["stats"]["compressed"] >= 1, changed
-            missing_tool = fixture["root"] / "incoming" / "missing-bc.exe"
-            failed_start = _command(backend, "archive-start", {
-                "game": "42",
-                "source_dir": str(fixture["archive_source"]),
-                "output_dir": str(fixture["archive_out"]),
-                "tool_path": str(missing_tool),
-                "format": "7z",
-                "level": 1,
-                "open_output": False,
-            })
-            evidence["archive_fail"] = failed_start
-            assert "error" in failed_start and "压缩工具" in str(failed_start.get("error")), failed_start
-
+        evidence["archive"] = {"status": "REMOVED", "reason": "自定义功能归档页已下线"}
         evidence["events"] = [item.get("name") for item in backend.events if item]
         assert any(name == "bridge.response" or True for name in evidence["events"])
     finally:
@@ -302,59 +216,3 @@ def test_native_host_owner_and_pending_live_dialogs():
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     (EVIDENCE / "native-status.json").write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
     assert "USER INTERACTION PENDING" in status["live_file"]
-
-
-def test_archive_mid_write_fault_keeps_old_archive(tmp_path):
-    if not BC.is_file():
-        evidence = {"status": "BLOCKED", "reason": "Bandizip bc.exe missing"}
-        EVIDENCE.mkdir(parents=True, exist_ok=True)
-        (EVIDENCE / "archive-fault.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
-        raise AssertionError("Bandizip missing; cannot run fault injection")
-    root = tmp_path / "arch-fault"
-    fixture = seed_writable_business(root)
-    wrapper = root / "incoming" / "bc-fault.cmd"
-    wrapper.write_text(
-        f'@echo off\r\n"{sys.executable}" "{REPO / "tests" / "helpers" / "archive_fault_tool.py"}" %*\r\nexit /b %ERRORLEVEL%\r\n',
-        encoding="utf-8",
-    )
-    backend = IsolatedBackend(root, writable=True)
-    try:
-        _request(backend, "bootstrap", {})
-        _request(backend, "library", {"game": 42})
-        settings = {
-            "game": "42",
-            "source_dir": str(fixture["archive_source"]),
-            "output_dir": str(fixture["archive_out"]),
-            "tool_path": str(BC),
-            "format": "7z",
-            "level": 1,
-            "open_output": False,
-        }
-        _command(backend, "archive-save", settings)
-        _command(backend, "archive-start", settings)
-        first = _wait_archive(backend)
-        archives = list(fixture["archive_out"].glob("*.7z"))
-        assert archives and first["stats"]["compressed"] >= 1, first
-        target = archives[0]
-        original = target.read_bytes()
-        stamp = target.stat().st_mtime_ns
-        (fixture["source"] / "payload.txt").write_text("MOD-FAULT", encoding="utf8")
-        fault_settings = {**settings, "tool_path": str(wrapper)}
-        _command(backend, "archive-save", fault_settings)
-        started = _command(backend, "archive-start", fault_settings)
-        assert "error" not in started or started.get("result", {}).get("started"), started
-        failed = _wait_archive(backend)
-        assert target.read_bytes() == original
-        assert target.stat().st_mtime_ns == stamp
-        assert not list(fixture["archive_out"].glob("*.partial.7z"))
-        assert failed["stats"]["failed"] >= 1 or "失败" in str(failed.get("progress") or "") or "退出码" in json.dumps(failed, ensure_ascii=False)
-        _command(backend, "archive-save", settings)
-        _command(backend, "archive-start", settings)
-        recovered = _wait_archive(backend)
-        assert recovered["stats"]["compressed"] >= 1, recovered
-        assert target.read_bytes() != original
-        evidence = {"first": first["stats"], "fault": failed.get("stats"), "recovered": recovered["stats"],
-                    "oldArchivePreserved": True, "injection": "archive_fault_tool.py exit 2 after writing .partial.7z"}
-        (EVIDENCE / "archive-fault.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
-    finally:
-        backend.close()

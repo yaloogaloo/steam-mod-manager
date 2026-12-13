@@ -878,9 +878,9 @@ def test_static_force_overwrite_protect_before_rmtree() -> None:
     copy_mod = inspect.getsource(ModFileManager.copy_mod)
     exists_at = copy_mod.index("if dest.exists():")
     reuse_at = copy_mod.index("if not overwrite_existing:")
-    rmtree_at = copy_mod.index("shutil.rmtree(dest)")
+    rmtree_at = copy_mod.index("remove_directory_tree(dest)")
     assert exists_at < reuse_at < rmtree_at
-    assert "if not overwrite_existing:" in copy_mod.split("shutil.rmtree(dest)")[0]
+    assert "if not overwrite_existing:" in copy_mod.split("remove_directory_tree(dest)")[0]
 
 
 def test_static_backup_delete_only_explicit_apis() -> None:

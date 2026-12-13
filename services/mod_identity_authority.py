@@ -354,6 +354,12 @@ def create_mod_identity(
             source="identity_authority",
             reason="create_steam",
         )
+        try:
+            from services.cloud_metadata_sync import notify_product_upsert
+            if str(created_mid).strip().isdigit():
+                notify_product_upsert(db, int(created_mid))
+        except Exception:
+            logger.debug("metadata enqueue after steam create skipped", exc_info=True)
         return ResolvedIdentity(
             mod_id=created_mid,
             platform=PLATFORM_STEAM,

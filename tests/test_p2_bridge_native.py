@@ -45,7 +45,6 @@ def test_inventory_reads_match_librarybridge_and_js_calls_them():
 
 
 def test_js_writable_rpcs_are_command_or_archive_actions():
-    from frontend.custom_archive import ARCHIVE_ACTIONS
     from frontend.mod_operations import ACTIONS as MOD_ACTIONS
     from frontend.asset_management import ACTIONS as ASSET_ACTIONS
     from frontend.batch_management import ACTIONS as BATCH_ACTIONS
@@ -64,8 +63,8 @@ def test_js_writable_rpcs_are_command_or_archive_actions():
         MOD_ACTIONS | ASSET_ACTIONS | BATCH_ACTIONS | TYPE_ACTIONS | GAME_ACTIONS
         | OTHER_GAME_ACTIONS
         | ORGANIZE_ACTIONS | ACQUISITION_ACTIONS | ORDER_ACTIONS | SNAPSHOT_ACTIONS
-        | REGISTRATION_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | ARCHIVE_ACTIONS
-        | {"settings-save", "favorite-set", "metadata-save", "deploy", "redeploy", "undeploy", "mod-deregister"}
+        | REGISTRATION_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS
+        | {"settings-save", "favorite-set", "metadata-save", "deploy", "redeploy", "undeploy", "mod-deregister", "cloud-command"}
     )
     reads = _request_ops()
     writable = set()
@@ -114,8 +113,10 @@ def test_writable_dialog_command_goes_through_host_call_stub(tmp_path):
     backend = IsolatedBackend(root, writable=True)
     try:
         backend.call("request", {"operation": "bootstrap", "arguments": "{}"})
-        backend.call("request", {"operation": "library", "arguments": json.dumps({"game": 42})})
-        pick = backend.call("command", {"action": "archive-pick-source", "arguments": json.dumps({"game": "42"})})
+        library = backend.call("request", {"operation": "library", "arguments": json.dumps({"game": 42})})
+        pick = backend.call("command", {"action": "game-directory-pick", "arguments": json.dumps({
+            "game": "42", "field": "install_path", "snapshot": library["result"]["snapshot"],
+        })})
         assert pick["result"]["cancelled"] is True
     finally:
         backend.close()
@@ -159,15 +160,15 @@ def test_wpf_native_folder_dialog_cancel_or_pending(tmp_path):
     scenario = probe.get("scenario") or {}
     status_path = REPO / "_tmp" / "agent_runs" / "webview2_p2" / "native-live.json"
     if scenario.get("cancelled") is True:
-        payload = {"status": "NATIVE INTERACTION PASS", "path": "archive-pick-source cancelled", "scenario": scenario}
+        payload = {"status": "NATIVE INTERACTION PASS", "path": "game-directory-pick cancelled", "scenario": scenario}
     else:
         payload = {
             "status": "USER INTERACTION PENDING",
             "scenario": scenario,
             "checklist": [
                 "打开隔离 WPF 宿主（--isolated-root 指向 _tmp）",
-                "自定义功能 → 选择源目录 → 确认 Owner 为 SMM 窗口",
-                "取消对话框后页面仍在自定义功能",
+                "获取与同步 → 选择来源目录 → 确认 Owner 为 SMM 窗口",
+                "取消对话框后仍停留在当前工作区",
                 "再选 _tmp 下目录，确认记忆初值",
                 "Esc 关闭 Inspector；Ctrl+A 仅在宫格焦点下全选",
                 "部署页拖放仅限已有加载顺序列表",

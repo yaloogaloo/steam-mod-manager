@@ -200,4 +200,10 @@ def execute(bridge,action,args):
         # Probe metadata only when an isolation delay was explicitly requested.
         if probe_delay_s:
             payload['probe'] = {'delay_s': round(probe_delay_s, 4)}
-        return payload
+    if action == 'order-save':
+        try:
+            from services.cloud_metadata_sync import remember_load_order
+            remember_load_order(bridge.adapter.db, int(args['game']), list(args.get('order') or []))
+        except Exception:
+            pass
+    return payload

@@ -1,6 +1,6 @@
 ---
 description: SMM UI 冻结与视觉防回归。修改 Web/Qt 界面时加载。禁止无限高度容器、遮挡已批准布局、仅凭元素存在宣称视觉 PASS。
-globs: frontend/web/**,frontend/*.py,ui/**,tests/test_web*.py,tests/test_*ui*.py,tests/test_custom_features_ui.py,tests/helpers/ui_layout_contract.py
+globs: frontend/web/**,frontend/*.py,ui/**,tests/test_web*.py,tests/test_*ui*.py,tests/helpers/ui_layout_contract.py
 alwaysApply: false
 ---
 
@@ -11,14 +11,19 @@ alwaysApply: false
 ## 冻结的工作区
 
 - 资产库：左侧导航 + 主区宫格 + 右侧 Inspector。Scheme C 卡片与 Inspector 已冻结。
-- 自定义功能 / Mod 归档压缩：上方左右两栏（设置 | 压缩记录），下方执行日志。三块不得互相遮挡或被动态内容挤出视口。
 - 任何错误、日志、记录列表必须有固定容器高度（或 `minmax(0,1fr)` + 内部滚动），禁止随条数无限撑高页面，禁止长文本水平撑破。
+
+## 禁止文档流内动态插入提示框（Zero-Reflow）
+
+主工作区里的瞬时结果、错误和引导提示不得通过 `hidden`、`display:none` 或清空文本后再插回文档流。这类节点会改变后续卡片、统计区和表头的 `offsetTop`。
+
+- 瞬时反馈走 `SMM.Toast`（`position: fixed`，不占文档流高度）。相邻卡片里已经有的状态（例如云端账号「待授权」）不要再渲染一条外部横幅。
+- 必须留在页面上的状态，使用固定高度槽（`height: 28px`，空态用 `visibility: hidden` 占位）。切换时只改文字和颜色，不改容器的 `offsetHeight`。
+- 回归：`tests/test_zero_layout_shift.py`。主导航页面在未连接、已连接、加载中、报错之间切换时，摘要卡、统计卡和主表头的 `getBoundingClientRect().top` 差值必须为 0。
 
 ## 每次 UI 改动必须覆盖
 
-初始、空数据、正常使用、运行中、少量失败、大量失败（归档失败至少构想 0/1/17/100 条）、滚动与窗口尺寸变化、原页面其他入口仍可点。
-
-归档失败显示：失败数量、失败对象、具体原因可追溯；设置、记录表、日志仍可见可操作；页面仍符合左右两栏 + 下方日志。本规则不把当前异常 UI 自动改成正确实现——先按契约验收，再另开修复任务。
+初始、空数据、正常使用、运行中、少量失败、大量失败、滚动与窗口尺寸变化、原页面其他入口仍可点。
 
 ## 验收方法
 

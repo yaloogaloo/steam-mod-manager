@@ -34,6 +34,8 @@ MAX_EXPANDED_BYTES = 128 * 1024**3
 DISK_RESERVE = 64 * 1024**2
 PAYLOAD_PREFIX = 'payload/'
 ZIP_MANIFEST = 'smm-backup/files.json'
+# Game payloads stay opaque. Their internal ZIP metadata is not an SMM archive.
+OPAQUE_PAYLOAD_SUFFIXES = {'.jar', '.pak', '.zip'}
 
 
 class ArchiveError(CloudError):
@@ -168,8 +170,17 @@ def _managed_sources(mod, cancelled):
             if name.casefold() in SKIP_DIRS or name.casefold() in ('deploy_manifest.json', '.is_missing_content'):
                 continue
             relative = names.add((relative_folder / name).as_posix())
-            path = _guard(managed, managed / relative)
-            snapshot = _stamp(_stat(path))
+            path = managed / relative
+            try:
+                info = os.lstat(_native(path))
+            except OSError:
+                continue
+            # A broken or special link is not a payload. Skip it instead of
+            # failing the whole Mod; regular files are still read by inode.
+            if not stat.S_ISREG(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                continue
+            path = _guard(managed, path)
+            snapshot = _stamp(info)
             if relative in packages and snapshot[2] != packages[relative]:
                 raise ArchiveError('SOURCE_CHANGED', 'Archive source changed after inventory.')
             sources[relative] = _Source(relative, path, snapshot, relative in packages)
@@ -271,8 +282,39 @@ def _zip_members(archive):
     return files
 
 
+def _opaque_payload(path):
+    return Path(path).suffix.casefold() in OPAQUE_PAYLOAD_SUFFIXES
+
+
+def _payload_names(path, cancelled):
+    """List payload names without unpacking or judging ZIP permission bits.
+
+    Java ``.jar`` files often carry DOS ``external_attr`` bits or a Unix mode in
+    the high word while ``create_system`` stays 0. That metadata is not a
+    symlink. ``.pak`` and unreadable containers stay opaque blobs.
+    """
+    if Path(path).suffix.casefold() == '.pak' or not zipfile.is_zipfile(_native(path)):
+        return ()
+    try:
+        with _zip_reader(path) as archive:
+            names = []
+            for member in archive.infolist():
+                check_cancel(cancelled)
+                if member.is_dir():
+                    continue
+                try:
+                    names.append(_rel(member.filename))
+                except ArchiveError:
+                    continue
+            return tuple(names)
+    except ArchiveError:
+        return ()
+
+
 def _check_nested(source, cancelled, *, require_decryption=False):
-    if source.path.suffix.casefold() == '.zip' or zipfile.is_zipfile(_native(source.path)):
+    if _opaque_payload(source.path):
+        return _payload_names(source.path, cancelled)
+    if zipfile.is_zipfile(_native(source.path)):
         with _zip_reader(source.path) as archive:
             members = _zip_members(archive)
             for member in members.values():
@@ -391,11 +433,16 @@ def _write_bundle(sources, part, nested, cancelled):
                 member.compress_type = (
                     zipfile.ZIP_STORED
                     if source.relative in nested or is_archive_path(source.path)
+                    or _opaque_payload(source.path)
                     else zipfile.ZIP_DEFLATED
                 )
                 with archive.open(member, 'w', force_zip64=True) as writer:
                     members.append(_read_source(source, writer, cancelled))
-            archive.writestr(ZIP_MANIFEST, json_bytes(members))
+            manifest_info = zipfile.ZipInfo(ZIP_MANIFEST, date_time=(1980, 1, 1, 0, 0, 0))
+            manifest_info.create_system = 3
+            manifest_info.external_attr = (stat.S_IFREG | 0o644) << 16
+            manifest_info.compress_type = zipfile.ZIP_STORED
+            archive.writestr(manifest_info, json_bytes(members))
         raw.flush()
         os.fsync(raw.fileno())
     return members
@@ -422,24 +469,27 @@ def _member_specs(manifest):
     return result
 
 
-def _process(path, manifest, expected_sha256, cancelled, destination=None):
+def _metadata_member(name):
+    return any(part.casefold() in {'.info', 'info'} for part in Path(name).parts)
+
+
+def _process(path, manifest, expected_sha256, cancelled, destination=None, *, omit_metadata=False):
     size, actual_sha = _hash(path, cancelled)
     if size != manifest.get('archive_bytes') or actual_sha != expected_sha256:
         raise ArchiveError('VERIFY_FAILED', 'Archive size or SHA-256 did not match its sealed manifest.')
     expected = _member_specs(manifest)
+    if manifest.get('layout') == 'original-zip':
+        # The sealed bytes are the game payload itself. Hash and size already
+        # matched. Do not reinterpret inner external_attr as SMM structure.
+        if len(expected) != 1 or next(iter(expected.values())) != (size, actual_sha):
+            raise ArchiveError('VERIFY_FAILED', 'Original ZIP coverage does not match the manifest.')
+        if destination is not None:
+            name = next(iter(expected))
+            _materialize(destination, name, lambda: open(_native(path), 'rb'), expected[name], cancelled)
+        return
     with _zip_reader(path) as archive:
         files = _zip_members(archive)
-        if manifest.get('layout') == 'original-zip':
-            if (len(expected) != 1 or next(iter(expected.values())) != (size, actual_sha)
-                    or len(files) != manifest.get('member_count')):
-                raise ArchiveError('VERIFY_FAILED', 'Original ZIP coverage does not match the manifest.')
-            for member in files.values():
-                with archive.open(member) as reader:
-                    _stream(reader, None, cancelled, maximum=member.file_size)
-            if destination is not None:
-                name = next(iter(expected))
-                _materialize(destination, name, lambda: open(_native(path), 'rb'), expected[name], cancelled)
-        elif manifest.get('layout') == 'bundle':
+        if manifest.get('layout') == 'bundle':
             if (set(files) != {ZIP_MANIFEST, *(PAYLOAD_PREFIX + name for name in expected)}
                     or manifest.get('member_count') != len(expected)):
                 raise ArchiveError('VERIFY_FAILED', 'Archive member set does not match the manifest.')
@@ -450,13 +500,13 @@ def _process(path, manifest, expected_sha256, cancelled, destination=None):
                 member = files[PAYLOAD_PREFIX + name]
                 if member.file_size != spec[0]:
                     raise ArchiveError('VERIFY_FAILED', 'Archive member stat check failed.')
-                if destination is None:
+                if destination is None or (omit_metadata and _metadata_member(name)):
                     with archive.open(member) as reader:
                         got = _stream(reader, None, cancelled, maximum=spec[0])
                     if got != spec:
                         raise ArchiveError('VERIFY_FAILED', 'Archive member checksum mismatch.')
                 else:
-                    _materialize(destination, name, lambda: archive.open(member), spec, cancelled)
+                    _materialize(destination, name, lambda member=member: archive.open(member), spec, cancelled)
         else:
             raise ArchiveError('ARCHIVE_INVALID', 'Unknown archive layout.')
 
@@ -599,6 +649,33 @@ def restore_archive(archive_path, manifest, target, *, expected_sha256, cancelle
         try:
             _process(archive, manifest, expected_sha256, cancelled, destination=temporary)
             check_cancel(cancelled)
+            _guard(target.parent, target)
+            if _exists(target):
+                raise ArchiveError('ARCHIVE_INVALID', 'Restore target already exists.')
+            os.rename(_native(temporary), _native(target))
+        finally:
+            if _exists(temporary):
+                shutil.rmtree(_native(temporary))
+        return target
+
+
+def restore_scratch(archive_path, manifest, target, *, expected_sha256, omit_metadata=False):
+    """Restore into an ephemeral directory. The caller deletes the tree."""
+    with _translate_errors():
+        archive, target = Path(archive_path), Path(target)
+        _guard(target.parent, target)
+        if _exists(target):
+            raise ArchiveError('ARCHIVE_INVALID', 'Restore target already exists.')
+        specs = _member_specs(manifest)
+        _disk_check(target.parent, sum(size for size, _ in specs.values()))
+        temporary = Path(mkdtemp(prefix='.smm-r-', dir=_native(target.parent)))
+        if os.name == 'nt' and str(temporary).startswith('\\\\?\\'):
+            temporary = Path(str(temporary)[4:])
+        try:
+            _process(
+                archive, manifest, expected_sha256, lambda: False,
+                destination=temporary, omit_metadata=omit_metadata,
+            )
             _guard(target.parent, target)
             if _exists(target):
                 raise ArchiveError('ARCHIVE_INVALID', 'Restore target already exists.')

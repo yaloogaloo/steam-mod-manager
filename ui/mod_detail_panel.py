@@ -5760,9 +5760,9 @@ class ModDetailPanel(QWidget):
                 self.btn_undeploy.setToolTip(tip)
         elif not cap_allowed:
             tip = {
-                "local_mod_folder_missing": "MISS：本地目录缺失，无法部署",
+                "local_mod_folder_missing": "本地源目录缺失，且无可用云端备份",
                 "workshop_source_missing": "Workshop 源不可用，无法部署",
-            }.get(cap_reason, "当前无法部署")
+            }.get(cap_reason, cap_reason or "当前无法部署")
             self.btn_deploy.setToolTip(tip)
             self.btn_redeploy.setToolTip(tip)
             if undeploy_can and deployed and not conflict:

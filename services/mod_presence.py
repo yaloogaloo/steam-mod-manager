@@ -283,6 +283,12 @@ def deployment_capability(
             deploy_type = str(getattr(cfg, "deploy_type", "") or "")
             workshop_path = str(getattr(cfg, "workshop_path", "") or "")
     live = entity_state(mid, db=database) == ENTITY_LIVE
+    from services.cloud_backup.current_index import has_valid_cloud_backup
+
+    cloud_ready = bool(row) and has_valid_cloud_backup(
+        database, mid, str(row.get("internal_id") or "")
+    )
+    cloud_hint = "本地源文件已清理，点击将从云端拉取归档部署"
     if _workshop_deploy_type(app_id, deploy_type):
         wid = str(row.get("workspace_id") or "").strip()
         available = workshop_source_available(
@@ -297,30 +303,38 @@ def deployment_capability(
                 source_kind=SOURCE_WORKSHOP,
                 reason="",
             )
+        if cloud_ready:
+            return DeploymentCapability(
+                allowed=True,
+                source_available=True,
+                source_kind="cloud",
+                reason=cloud_hint,
+            )
         return DeploymentCapability(
             allowed=False,
             source_available=False,
             source_kind=SOURCE_WORKSHOP,
             reason="workshop_source_missing",
         )
-    from services.cloud_backup.current_index import has_current
-
-    if row and has_current(database, mid, by_pk=True):
-        return DeploymentCapability(
-            allowed=True, source_available=True, source_kind='cloud', reason=''
-        )
-    if live:
+    if cloud_ready and not live:
         return DeploymentCapability(
             allowed=True,
             source_available=True,
-            source_kind=SOURCE_LOCAL_FOLDER,
+            source_kind="cloud",
+            reason=cloud_hint,
+        )
+    if cloud_ready or live:
+        return DeploymentCapability(
+            allowed=True,
+            source_available=True,
+            source_kind=SOURCE_LOCAL_FOLDER if live else "cloud",
             reason="",
         )
     return DeploymentCapability(
         allowed=False,
         source_available=False,
         source_kind=SOURCE_LOCAL_FOLDER,
-        reason="local_mod_folder_missing",
+        reason="本地源目录缺失，且无可用云端备份",
     )
 
 

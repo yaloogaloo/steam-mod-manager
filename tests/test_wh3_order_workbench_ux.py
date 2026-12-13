@@ -108,7 +108,7 @@ def test_wh3_order_workbench_ux_contracts(tmp_path, monkeypatch, viewport):
         assert js("!!$('current-deployment-view').classList.contains('order-workbench-compact')")
         assert js("!!$('deployment-help-panel').hidden && !$('order-toolbar').hidden && !$('order-rules-toggle').hidden")
         row_h = js("document.querySelector('.deployment-row').getBoundingClientRect().height")
-        assert 68 <= row_h <= 90, row_h
+        assert 38 <= row_h <= 42, row_h
         assert js("!document.querySelector('[data-order-top]') && !!document.querySelector('[data-order-more]')")
         assert js("document.querySelectorAll('.deployment-row').length===deploymentData.rows.length")
 
@@ -244,3 +244,10 @@ def test_wh3_order_css_scope_and_dialog_static():
     assert "#order-rules-panel[open]" not in css
     assert "#order-more-menu[open]" not in css
     assert "display: none !important" in css and "#deployment-status" in css
+    assert "未准入" not in js
+    assert "当前游戏按文件名/游戏内置规则加载，无需手动排序" in js
+    assert "#deployment-space > .workbench-tabs button.active" in css
+    snapshots = (REPO / "frontend/web/snapshots.js").read_text(encoding="utf8")
+    assert 'class="ghost" data-snapshot-update=' in snapshots
+    assert 'class="danger" data-snapshot-delete=' in snapshots
+    assert "snapshot-update-btn" not in snapshots

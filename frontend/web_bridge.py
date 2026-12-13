@@ -3,6 +3,7 @@ import base64
 import json
 import hashlib
 import logging
+import os
 from dataclasses import asdict
 from pathlib import Path
 from secrets import token_urlsafe
@@ -31,6 +32,104 @@ from .deregistration import state as removal_state,execute as deregister_mod
 from .batch_management import ACTIONS as BATCH_ACTIONS, state as batch_state, execute as execute_batch
 
 logger = logging.getLogger(__name__)
+
+
+def _library_header_file(app_id: int, *roots: str) -> Path | None:
+    """Steam's local banner: ``appcache/librarycache/<appid>_header.jpg``."""
+    from services.game_cover import steam_header_file
+    return steam_header_file(app_id, *roots)
+
+
+def scope_acquisition_state(game_id, jobs, services) -> dict:
+    """Running queue, history and KPIs belong to one AppID.
+
+    ``services`` is keyed by AppID. Other games stay in ``background`` so the
+    current panel can show a chip without mixing their queue rows in.
+    """
+    gid = str(game_id)
+    tasks = [dict(job) for job in jobs if str(job.get("game") or "") == gid]
+    own = services.get(gid) or {}
+    live = None
+    if own:
+        live = {
+            "stats": dict(own.get("stats") or {}),
+            "items": list(own.get("items") or []),
+            "completed_items": list(own.get("completed_items") or []),
+            "paused": bool(own.get("paused")),
+        }
+    background = []
+    for other, info in services.items():
+        if str(other) == gid:
+            continue
+        stats = info.get("stats") or {}
+        total = int(stats.get("subscribed") or 0)
+        due = int(stats.get("due") or 0)
+        background.append({
+            "game": str(other),
+            "game_name": str(info.get("game_name") or other),
+            "done": max(0, total - due),
+            "total": total,
+            "paused": bool(info.get("paused")),
+        })
+    return {"tasks": tasks, "live": live, "background": background}
+
+
+def workshop_surface(workshop_path: str) -> dict:
+    """Games without a configured Workshop directory do not offer incremental sync."""
+    enabled = bool(str(workshop_path or "").strip())
+    return {
+        "workshop_enabled": enabled,
+        "primary_action": "sync" if enabled else "local-add",
+        "notice": (
+            ""
+            if enabled
+            else "当前游戏未启用 Steam 创意工坊，支持从本地压缩包、文件夹或 Nexus 链接登记 Mod"
+        ),
+    }
+
+
+def _jpeg_data_url(bridge, app_id: int, path: Path) -> str:
+    cache = getattr(bridge, "_library_header_cache", None)
+    if cache is None:
+        cache = {}
+        bridge._library_header_cache = cache
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return ""
+    hit = cache.get(int(app_id))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    image = QImage(str(path))
+    if image.isNull():
+        if raw[:2] == b"\xff\xd8":
+            mime = "image/jpeg"
+        elif raw[:8] == b"\x89PNG\r\n\x1a\n":
+            mime = "image/png"
+        else:
+            return ""
+        url = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+        cache[int(app_id)] = (stamp, url)
+        return url
+    image = image.scaled(296, 140, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    buffer = QBuffer()
+    buffer.open(QIODevice.WriteOnly)
+    if not image.save(buffer, "JPEG", 80):
+        return ""
+    url = "data:image/jpeg;base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
+    cache[int(app_id)] = (stamp, url)
+    return url
+
+
+def _library_header_data_url(bridge, app_id: int, *roots: str) -> str:
+    path = _library_header_file(app_id, *roots)
+    if path is None:
+        return ""
+    return _jpeg_data_url(bridge, app_id, path)
 
 
 def ensure_other_file_list(bridge, asset) -> None:
@@ -113,6 +212,80 @@ class _Task(QRunnable):
         self.bridge.response.emit(json.dumps(message, ensure_ascii=False))
 
 
+def _asset_canonical(asset) -> str:
+    from services.cloud_metadata_sync import canonical_id
+
+    platform = str(getattr(asset, "platform", "") or "").lower()
+    workshop = str(getattr(asset, "workspace_id", "") or "") if platform == "steam" else ""
+    return canonical_id(
+        platform=platform or "steam",
+        app_id=int(getattr(asset, "app_id", 0) or 0),
+        workshop_id=workshop,
+        entity_uuid=str(getattr(asset, "internal_id", "") or ""),
+    )
+
+
+def _archive_failed_keys(bridge, game_value) -> set[str]:
+    """Latest backup task is FAILED. A stale current-asset row is not a failure."""
+    cloud = getattr(bridge, "cloud", None)
+    if cloud is None:
+        return set()
+    text = str(game_value or "").strip()
+    if not text or text == "__other__":
+        return set()
+    try:
+        app_id = int(text)
+    except (TypeError, ValueError):
+        return set()
+    if app_id > 0:
+        game_key = f"steam:{app_id}"
+    elif app_id < 0:
+        try:
+            row = cloud.db._conn.execute(
+                "SELECT cloud_game_uuid FROM games WHERE app_id = ?",
+                (app_id,),
+            ).fetchone()
+        except Exception:
+            return set()
+        token = ""
+        if row is not None:
+            token = str(row["cloud_game_uuid"] if hasattr(row, "keys") else row[0] or "")
+        from core.cloud_game_identity import canonical_uuid
+        token = canonical_uuid(token) or ""
+        if not token:
+            return set()
+        game_key = f"custom:{token}"
+    else:
+        return set()
+    try:
+        from services.cloud_backup.batch_store import BatchStore
+        store = BatchStore(cloud.data, cloud.db.db_path)
+        rows = store.failed_tasks_for_game(cloud.account or None, game_key, limit=500)
+    except Exception:
+        return set()
+    return {
+        str(row.get("mod_uuid") or "").strip().lower()
+        for row in rows
+        if str(row.get("mod_uuid") or "").strip()
+    }
+
+
+def _display_cloud_status(row, asset, archive_keys, metadata_ids) -> str:
+    identity = str(getattr(asset, "internal_id", "") or "").strip().lower()
+    if identity and identity in archive_keys:
+        return "ARCHIVE_FAILED"
+    if asset is not None and _asset_canonical(asset) in metadata_ids:
+        return "METADATA_FAILED"
+    status = str((row or {}).get("status") or "")
+    if status == "SYNC_FAILED":
+        status = ""
+    if status in ("UPLOADING", "UPDATE_PENDING"):
+        return status
+    if (row or {}).get("metadata_pending"):
+        return "METADATA_PENDING"
+    return status
+
+
 class LibraryBridge(QObject):
     response = Signal(str)
     offline_ready = Signal(str,object,object)
@@ -166,6 +339,27 @@ class LibraryBridge(QObject):
             self.cloud_workspace_watch = CloudWorkspaceWatch(self)
             self.cloud_workspace_ready.connect(self.cloud_workspace_watch.arm, Qt.QueuedConnection)
 
+    def _notify_game_header(self, app_id: int, path: Path) -> None:
+        """Push a freshly cached banner onto the open page from the download thread."""
+        from PySide6.QtCore import QTimer
+
+        def emit() -> None:
+            url = _jpeg_data_url(self, int(app_id), Path(path))
+            if not url:
+                return
+            try:
+                stamp = Path(path).stat().st_mtime_ns
+            except OSError:
+                stamp = 0
+            self.response.emit(json.dumps({
+                'event': 'game-header',
+                'app_id': int(app_id),
+                'header_url': url,
+                'stamp': stamp,
+            }, ensure_ascii=False))
+
+        QTimer.singleShot(0, self, emit)
+
     def _launch_offline(self,request_id,args,result):
         try:
             with self._lock:
@@ -188,7 +382,7 @@ class LibraryBridge(QObject):
         if self._closed:
             return
         try:
-            if operation not in {'bootstrap', 'library', 'detail', 'detail-preview', 'ensure-managed-files', 'cover', 'tags', 'acquisition','deployment','deployment-snapshots','registration-preview','workshop-scan','offline-preview','batch-share-preview','game-config','app-settings','game-path-check','mod-types','asset-management','conflict-report','batch-management','deregister-preview','archive-state','cloud-state','cloud-asset-states'}:
+            if operation not in {'bootstrap', 'library', 'detail', 'detail-preview', 'ensure-managed-files', 'cover', 'tags', 'acquisition','deployment','deployment-snapshots','registration-preview','workshop-scan','offline-preview','batch-share-preview','game-config','app-settings','metadata-sync','game-path-check','mod-types','asset-management','conflict-report','batch-management','deregister-preview','cloud-state','cloud-asset-states'}:
                 raise PermissionError('Unsupported read capability')
             if len(arguments) > (400000 if operation in ('offline-preview','batch-management','batch-share-preview') else 2048) or len(request_id) > 100:
                 raise ValueError('Request too large')
@@ -309,15 +503,20 @@ class LibraryBridge(QObject):
                 if result is not None:
                     complete(result=result)
                 return
-            from frontend.custom_archive import ARCHIVE_ACTIONS, archive_command
             from frontend.other_game_ops import ACTIONS as OTHER_GAME_ACTIONS
-            if action not in MOD_ACTIONS | ASSET_ACTIONS | BATCH_ACTIONS | TYPE_ACTIONS | GAME_ACTIONS | OTHER_GAME_ACTIONS | {'settings-save'} | ORGANIZE_ACTIONS | ACQUISITION_ACTIONS | ORDER_ACTIONS | SNAPSHOT_ACTIONS | REGISTRATION_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | BATCH_SHARE_ACTIONS | {'favorite-set', 'metadata-save', 'deploy', 'redeploy', 'undeploy','mod-deregister'} | ARCHIVE_ACTIONS:
+            if action not in MOD_ACTIONS | ASSET_ACTIONS | BATCH_ACTIONS | TYPE_ACTIONS | GAME_ACTIONS | OTHER_GAME_ACTIONS | {'settings-save', 'metadata-sync'} | ORGANIZE_ACTIONS | ACQUISITION_ACTIONS | ORDER_ACTIONS | SNAPSHOT_ACTIONS | REGISTRATION_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | BATCH_SHARE_ACTIONS | {'favorite-set', 'metadata-save', 'deploy', 'redeploy', 'undeploy','mod-deregister'}:
                 raise PermissionError('Unsupported business command')
             if len(arguments) > (400000 if action in ORDER_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | BATCH_ACTIONS | BATCH_SHARE_ACTIONS else 70000) or len(request_id) > 100:
                 raise ValueError('Request too large')
             args = json.loads(arguments)
             if not isinstance(args, dict):
                 raise ValueError('Object arguments required')
+            if action == 'metadata-sync':
+                from services.cloud_metadata_sync import metadata_command
+                flags = args.get('flags') if isinstance(args.get('flags'), dict) else None
+                result = metadata_command(str(args.get('op') or ''), flags)
+                self.response.emit(json.dumps({'request': request_id, 'result': result}, ensure_ascii=False))
+                return
             if action=='content-cancel':
                 # Cancellation only signals the existing job. It never gets a
                 # second writer or waits for the long-running staging lock.
@@ -330,10 +529,15 @@ class LibraryBridge(QObject):
                 cancel.set()
                 self.response.emit(json.dumps({'request':request_id,'result':{'success':True,'message':'已请求取消；当前解包结束后安全撤回'}}))
                 return
-            if action in ARCHIVE_ACTIONS:
-                result = archive_command(self, action, args)
-                self.response.emit(json.dumps({'request': request_id, 'result': result}, ensure_ascii=False))
-                return
+            if action in {'workshop-sync-pause','workshop-sync-cancel','workshop-sync-item','workshop-sync-resume'}:
+                from frontend.workshop import control as control_workshop, live_service
+                args['_action'] = action
+                if action != 'workshop-sync-resume' or live_service(self) is not None:
+                    result = control_workshop(self, args)
+                    self.response.emit(json.dumps({'request': request_id, 'result': result}, ensure_ascii=False))
+                    return
+                args['resume'] = True
+                args['_full_sync'] = True
             with self._lock:
                 from frontend.other_game_ops import ACTIONS as OTHER_GAME_ACTIONS
                 if action in BATCH_ACTIONS | (TYPE_ACTIONS-{'type-set'}) | GAME_ACTIONS | OTHER_GAME_ACTIONS | {'settings-save'} | ORGANIZE_ACTIONS | ACQUISITION_ACTIONS | ORDER_ACTIONS | SNAPSHOT_ACTIONS | WORKSHOP_ACTIONS | OFFLINE_ACTIONS | BATCH_SHARE_ACTIONS | {'registration-save'}:
@@ -344,9 +548,9 @@ class LibraryBridge(QObject):
                 else:
                     self._command_asset(args)
                     key = args['internal_id']
-                if action in WORKSHOP_ACTIONS | OFFLINE_ACTIONS | BATCH_SHARE_ACTIONS and action!='pick-offline-pages' and (self._workshop_game is not None or self._offline_game is not None):
+                if action in WORKSHOP_ACTIONS | OFFLINE_ACTIONS | BATCH_SHARE_ACTIONS and action!='pick-offline-pages' and action not in {'workshop-sync-pause','workshop-sync-cancel','workshop-sync-resume','workshop-sync-item'} and (self._workshop_game is not None or self._offline_game is not None):
                     raise RuntimeError('已有批量注册／同步任务，请等待完成后再提交')
-                if self._workshop_game==self._game or self._offline_game==self._game:
+                if action not in {'workshop-sync-pause','workshop-sync-cancel','workshop-sync-resume','workshop-sync-item'} and (self._workshop_game==self._game or self._offline_game==self._game):
                     raise RuntimeError('当前游戏有批量注册／同步任务正在执行，其他写入请等待')
                 if action in WORKSHOP_ACTIONS | OFFLINE_ACTIONS | BATCH_SHARE_ACTIONS and any(a.internal_id in self._busy for a in self._assets.values()):
                     raise RuntimeError('存在未完成的 Mod 写入，请等待完成后再提交批量任务')
@@ -401,7 +605,8 @@ class LibraryBridge(QObject):
             elif action in BATCH_SHARE_ACTIONS:
                 start_batch_share(self,request_id,action,args)
             elif action in WORKSHOP_ACTIONS:
-                args['_full_sync']=action=='workshop-sync-all'
+                args['_action']=action
+                args['_full_sync']=action=='workshop-sync-all' or bool(args.get('resume'))
                 start_workshop(self,request_id,args)
             elif action == 'content-open':
                 from services.cloud_backup.current_index import has_current
@@ -483,6 +688,9 @@ class LibraryBridge(QObject):
                 raise PermissionError(choice['reason'] if choice else '部署状态不允许该操作')
         deployer = ModDeployer(library_root=self.resources.path('mod'), db=self.adapter.db,
                                resources=self.resources)
+        def progress(text):
+            self.response.emit(json.dumps({'request': request_id, 'progress': str(text)}, ensure_ascii=False))
+        deployer.progress = progress
         worker = DeployWorker(args['internal_id'], self.resources.path('mod'), self,
                               action=action, deployer=deployer, resources=self.resources,
                               preflight=preflight)
@@ -608,24 +816,26 @@ class LibraryBridge(QObject):
             else:
                 raise PermissionError('Unsupported business command')
             self.adapter.db.update_mod_user_metadata(asset.mod_pk, payload)
+            saved = {'internal_id': asset.internal_id, 'game': self._game,
+                     'snapshot': self._generation, 'action': action, 'success': True}
+        if action == 'metadata-save' and self.resources is not None:
             projection_ok = True
-            if action=='metadata-save' and self.resources is not None:
-                try:
-                    with self.resources.bind():
-                        try:
-                            folder=self.adapter.folder(asset)
-                        except FileNotFoundError:
-                            from services.mod_presence import persist_entity_metadata_to_backup
-                            projection_ok = persist_entity_metadata_to_backup(asset.mod_pk,db=self.adapter.db)
-                        else:
-                            from services.info_sidecar import write_sidecar_for_mod
-                            projection_ok = write_sidecar_for_mod(folder,asset.mod_pk,db=self.adapter.db) is not None
-                except Exception:
-                    logger.exception('Mod %s saved, but metadata projection failed', asset.mod_pk)
-                    projection_ok = False
-            return {'internal_id': asset.internal_id, 'game': self._game,
-                    'snapshot': self._generation, 'action': action, 'success': True,
-                    **({'message': 'Mod 信息已保存到资产库，归档元数据同步失败。'} if not projection_ok else {})}
+            try:
+                with self.resources.bind():
+                    try:
+                        folder = self.adapter.folder(asset)
+                    except FileNotFoundError:
+                        from services.mod_presence import persist_entity_metadata_to_backup
+                        projection_ok = persist_entity_metadata_to_backup(asset.mod_pk, db=self.adapter.db)
+                    else:
+                        from services.info_sidecar import write_sidecar_for_mod
+                        projection_ok = write_sidecar_for_mod(folder, asset.mod_pk, db=self.adapter.db) is not None
+            except Exception:
+                logger.exception('Mod %s saved, but metadata projection failed', asset.mod_pk)
+                projection_ok = False
+            if not projection_ok:
+                saved['message'] = 'Mod 信息已保存到资产库，归档元数据同步失败。'
+        return saved
 
     def _command_game(self, args):
         if (self._closed or args.get('snapshot') != self._generation
@@ -836,7 +1046,13 @@ class LibraryBridge(QObject):
             if key=='mod-deregister' and self.resources is not None and self.adapter.writable and identity_ok:
                 return {'id':key,'label':label,'icon':icon,'enabled':True,'reason':''}
             if key in ('asset-management','tags','content-add','content-rescan','open-folder',
-                       'cloud-replace-zip','cloud-publish-current','cloud-sync-workspace') and self.resources is not None and self.adapter.writable and identity_ok:
+                       'cloud-replace-zip','cloud-publish-current','cloud-sync-workspace',
+                       'enabled-set','mod-collections') and self.resources is not None and self.adapter.writable and identity_ok:
+                if key == 'mod-collections':
+                    from core.other_game_group import is_other_group_key
+                    if is_other_group_key(str(self._game or '')):
+                        return {'id': key, 'label': label, 'icon': icon, 'enabled': False,
+                                'reason': '合集须在所属真实游戏中管理'}
                 return {'id': key, 'label': label, 'icon': icon, 'enabled': True, 'reason': ''}
             if key in MOD_ACTIONS and self.adapter.writable and self.resources is not None and identity_ok:
                 why=''
@@ -876,7 +1092,7 @@ class LibraryBridge(QObject):
                 if deploy_allowed:
                     with self.resources.bind():
                         self.resources.validate_deploy(asset.internal_id, scan=False)
-                if str(row['identity_status'] or '') not in ('', 'ok') or (row['content_status'] == 'content_missing' and capability.source_kind!='workshop') or row['is_invalid'] or str(row['conflict_status'] or 'none') != 'none':
+                if str(row['identity_status'] or '') not in ('', 'ok') or (row['content_status'] == 'content_missing' and capability.source_kind not in ('workshop', 'cloud')) or row['is_invalid'] or str(row['conflict_status'] or 'none') != 'none':
                     deploy_allowed, deploy_reason = False, '存在身份异常、失效或冲突标记'
             except Exception as exc:
                 deploy_allowed = False
@@ -884,8 +1100,9 @@ class LibraryBridge(QObject):
 
         def deploy_action(key, label, glyph):
             enabled = self.adapter.writable and strategy_approved and identity_ok and (key == 'undeploy' or deploy_allowed)
+            hint = deploy_reason if '云端拉取' in deploy_reason else ''
             return {'id': key, 'label': label, 'icon': glyph, 'enabled': enabled,
-                    'reason': '' if enabled else deploy_reason if self.adapter.writable else reason}
+                    'reason': hint if enabled else deploy_reason if self.adapter.writable else reason}
 
         if state == 'deployed':
             primary = deploy_action('redeploy', '重新部署', 'refresh-cw')
@@ -907,28 +1124,59 @@ class LibraryBridge(QObject):
         except ValueError:
             valid_url = False
         opening = '只读预览：尚未准入安全外部打开桥接'
-        platform = str(row['platform'] or '').lower() if row else ''
-        import_only = platform in ('nexus', 'other')
-        cloud_connected = self.cloud is not None and (published or self.cloud.client_configured)
+        source_label = '打开创意工坊网页' if source_platform == 'steam' else '打开来源网页'
+        source_item = action('open-source', source_label, 'external-link', opening if valid_url else '来源 URL 未通过校验；' + opening)
+        offline_item = action('open-offline', '查看离线快照', 'file-text', '离线打开可能触发 CAS 资源物化；当前只读桥接未开放')
+        if offline_item['enabled']:
+            link_item = dict(offline_item)
+            if source_item['enabled']:
+                link_item['companion'] = {'id': 'open-source', 'label': '原网页', 'enabled': True, 'reason': '打开原来源网页'}
+        else:
+            link_item = source_item
+        folder_item = action('open-folder', '打开本地文件夹', 'folder', '目录身份及路径未准入打开校验；' + opening)
+        collection_item = action('mod-collections', '加入 / 移出 Mod 合集', 'layers', '只读模式：不能修改合集')
+        enabled_item = action('enabled-set', '切换禁用状态', 'eye-off', '只读模式：不能切换启用状态')
+        if enabled_item['enabled'] and identity_ok:
+            mod_enabled = self.adapter.db.is_mod_enabled(asset.mod_pk)
+            enabled_item['reason'] = '当前已启用，点击后禁用' if mod_enabled else '当前已禁用，点击后恢复启用'
+        reregister_item = action('content-rescan', '重新注册', 'refresh', '只读模式：不允许更新内容状态')
+        if reregister_item['enabled']:
+            reregister_item['reason'] = '重新识别已登记内容，不新建 Mod'
+        remove_item = action('mod-deregister', '从 SMM 移除 Mod...', 'circle-alert', '只读模式：不可注销记录')
         return {'state': state, 'primary': primary,
                 'undeploy': deploy_action('undeploy', '取消部署', 'package-minus') if state == 'deployed' else None,
                 'edit': action('edit', '编辑', 'pencil', '只读预览：编辑信息会写入 SQLite'),
                 'menu': [
-                    action('open-source', '打开来源网页', 'external-link', opening if valid_url else '来源 URL 未通过校验；' + opening),
-                    action('open-folder', '打开资产目录', 'folder', '目录身份及路径未准入打开校验；' + opening),
-                    action('open-offline', '打开离线页面', 'file-text', '离线打开可能触发 CAS 资源物化；当前只读桥接未开放'),
-                    *([action('import-offline' if source_platform=='nexus' else 'save-offline', '导入离线网页' if source_platform=='nexus' else '保存离线网页', 'upload' if source_platform=='nexus' else 'download', '只读预览：离线保存或导入会写入资源')] if source_platform in ('nexus','steam','github','mod.io','modio') else []),
-                    action('cloud-replace-zip', '导入 / 替换 Mod 资产', 'package', '只读模式：不允许归档写入')
-                    if cloud_connected else action('content-add', '导入 Mod 本体', 'package', '只读模式：不允许归档写入'),
-                    *([action('cloud-publish-current', '将本地资产导入云端', 'upload', reason)] if cloud_connected and not published else []),
-                    *([action('cloud-sync-workspace', '上传编辑工作区', 'upload', reason)] if published else []),
-                    action('content-rescan', '重新识别内容', 'refresh', '只读模式：不允许更新内容状态'),
-                    action('asset-management', '文件、关系与用户标记', 'layers', '只读模式：不可修改文件、关系或标记'),
-                    action('tags', '管理标签', 'tags', '只读预览：标签管理会写入 SQLite'),
-                    action('cover', '更换封面', 'image', '只读预览：更换封面会写入封面和元数据'),
-                    action('refresh-metadata', '刷新官方元数据' if source_platform=='steam' else '刷新本地与来源信息' if source_platform in ('mod.io','modio') else '刷新本地元数据', 'refresh-cw', '只读预览：刷新会写入元数据'),
-                    action('mod-deregister','从 SMM 注销 Mod…','circle-alert','只读模式：不可注销记录'),
+                    folder_item,
+                    link_item,
+                    collection_item,
+                    enabled_item,
+                    {'id': 'separator'},
+                    reregister_item,
+                    remove_item,
                 ]}
+
+    def _bootstrap_games(self) -> list[dict]:
+        """Game list plus the shared cover. Local files only; the CDN fill stays off this read."""
+        from services.game_cover import GameCoverService
+        covers = GameCoverService()
+        rows = []
+        for game in self.adapter.games():
+            row = asdict(game)
+            try:
+                app_id = int(str(game.app_id or "0"))
+            except (TypeError, ValueError):
+                app_id = 0
+            cover_url = ""
+            if app_id > 0:
+                path = covers.ensure(app_id, network=False)
+                if path is not None:
+                    cover_url = _jpeg_data_url(self, app_id, path)
+                elif not os.environ.get("PYTEST_CURRENT_TEST"):
+                    covers.ensure_async(app_id)
+            row["cover_url"] = cover_url
+            rows.append(row)
+        return rows
 
     def execute(self, operation, args):
         if operation == 'cloud-asset-states':
@@ -937,15 +1185,18 @@ class LibraryBridge(QObject):
                 self._command_game(args)
                 identities = {asset.internal_id for token, asset in self._assets.items()
                               if self._snapshots.get(token) == self._generation}
-                return {uid: (row['status'] if row['status'] in ('SYNC_FAILED','UPLOADING','UPDATE_PENDING')
-                              else 'METADATA_PENDING' if row['metadata_pending'] else row['status'])
-                        for uid, row in statuses(self.adapter.db, identities).items()}
+                rows = statuses(self.adapter.db, identities)
+                archive = _archive_failed_keys(self, self._game)
+                from services.cloud_metadata_sync import failed_metadata_canonical_ids
+                metadata_failed = failed_metadata_canonical_ids()
+                assets = {asset.internal_id: asset for asset in self._assets.values()}
+                return {
+                    uid: _display_cloud_status(rows.get(uid) or {}, assets.get(uid), archive, metadata_failed)
+                    for uid in identities
+                }
         if operation == 'cloud-state':
             from frontend.cloud_backup import cloud_state
             return cloud_state(self, args)
-        if operation == 'archive-state':
-            from frontend.custom_archive import archive_state
-            return archive_state(self, args)
         if operation=='deregister-preview':
             with self._lock,self.adapter.db._lock:return removal_state(self,args)
         if operation=='conflict-report':
@@ -993,6 +1244,9 @@ class LibraryBridge(QObject):
                 return order_state(self,args,diagnose=bool(diagnose))
         if operation == 'app-settings':
             return app_settings_state(self)
+        if operation == 'metadata-sync':
+            from services.cloud_metadata_sync import metadata_status
+            return metadata_status()
         if operation == 'game-config':
             with self._lock,self.adapter.db._lock:
                 return game_config_state(self,args)
@@ -1010,12 +1264,113 @@ class LibraryBridge(QObject):
                         "SELECT mod_id FROM mods WHERE app_id=? AND LOWER(platform)='steam' AND COALESCE(official_metadata_synced,0)=0",
                         (game_id,))}
                 candidates=[{'token':token,'internal_id':asset.internal_id,'name':asset.name} for token,asset in self._assets.items() if str(asset.mod_pk) in eligible and self._snapshots.get(token)==self._generation]
-                return {'game':self._game,'candidates':candidates,
-                    'tasks':[dict(job) for job in self._acquisition.copy().values()],
+                game_name, header_url, checkpoint = '', '', None
+                scoped = scope_acquisition_state(self._game, [], {})
+                surface = workshop_surface('')
+                if not other_group:
+                    game_row = self.adapter.db._conn.execute(
+                        'SELECT name, header_url FROM games WHERE app_id=?', (game_id,)
+                    ).fetchone()
+                    if game_row is not None:
+                        game_name, header_url = str(game_row['name'] or ''), str(game_row['header_url'] or '')
+                    from services.game_header import cached_header, ensure_header_async
+                    banner = cached_header(game_id)
+                    if banner is None:
+                        banner = _library_header_file(
+                            game_id,
+                            game_config.workshop_path if game_config else '',
+                            game_config.install_path if game_config else '',
+                        )
+                    if banner is not None:
+                        try:
+                            from services.game_cover import GameCoverService
+                            stored = GameCoverService().store_bytes(game_id, banner.read_bytes())
+                            if stored is not None:
+                                banner = stored
+                        except (OSError, RuntimeError):
+                            pass
+                        encoded = _jpeg_data_url(self, game_id, banner)
+                        if encoded:
+                            header_url = encoded
+                    elif not os.environ.get('PYTEST_CURRENT_TEST'):
+                        ensure_header_async(game_id, on_ready=self._notify_game_header)
+                    if not header_url.startswith(('http://', 'https://', 'data:')):
+                        header_url = ''
+                    surface = workshop_surface(game_config.workshop_path if game_config else '')
+                    services_by_game = {}
+                    own_service = None
+                    for request_id, worker in list(self._jobs.items()):
+                        job = self._acquisition.get(request_id) or {}
+                        job_game = str(job.get('game') or '')
+                        svc = getattr(worker, '_service', None)
+                        if not job_game or svc is None:
+                            continue
+                        if hasattr(svc, 'export_queue_view'):
+                            stats, items, completed = svc.export_queue_view()
+                        else:
+                            stats = dict(getattr(svc, 'queue_stats', {}) or {})
+                            items = list(getattr(svc, 'queue_items', []) or [])
+                            completed = list(getattr(svc, 'completed_items', []) or [])
+                        services_by_game[job_game] = {
+                            'stats': stats,
+                            'items': items,
+                            'completed_items': completed,
+                            'game_name': job.get('game_name') or job_game,
+                            'paused': bool(svc._pause.is_set()),
+                        }
+                        if job_game == str(game_id):
+                            own_service = svc
+                    scoped = scope_acquisition_state(
+                        self._game, list(self._acquisition.values()), services_by_game,
+                    )
+                    present = self.adapter.db._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workshop_sync_checkpoint'"
+                    ).fetchone()
+                    if present:
+                        import json as _json
+                        row = self.adapter.db._conn.execute(
+                            'SELECT * FROM workshop_sync_checkpoint WHERE app_id=?', (game_id,)
+                        ).fetchone()
+                        if row is not None:
+                            state = str(row['state'] or '')
+                            if state == 'running' and own_service is None:
+                                state = 'interrupted'
+                                self.adapter.db._conn.execute(
+                                    "UPDATE workshop_sync_checkpoint SET state='interrupted' WHERE app_id=?",
+                                    (game_id,),
+                                )
+                                self.adapter.db._conn.commit()
+                            try:
+                                pending = _json.loads(row['pending_json'] or '[]')
+                                done = _json.loads(row['done_json'] or '[]')
+                            except ValueError:
+                                pending, done = [], []
+                            changes = []
+                            if 'changes_json' in row.keys():
+                                try:
+                                    loaded = _json.loads(row['changes_json'] or '[]')
+                                    changes = loaded if isinstance(loaded, list) else []
+                                except ValueError:
+                                    changes = []
+                            checkpoint = {
+                                'state': state,
+                                'total': int(row['total'] or 0),
+                                'skipped': int(row['skipped'] or 0),
+                                'pending': pending,
+                                'done': done,
+                                'changes': changes,
+                                'message': str(row['message'] or ''),
+                            }
+                return {'game':self._game,'game_name':game_name,'header_url':header_url,
+                    'checkpoint':checkpoint,'live':scoped['live'],'candidates':candidates,
+                    'tasks':scoped['tasks'],'background':scoped['background'],
                     'incoming':str(self.resources.path('incoming')) if self.resources else '',
                     'archive_root':str(self.resources.path('mod')) if self.resources else '',
                     'import_allowed':bool(self.resources and self.adapter.writable),
                     'workshop_path':game_config.workshop_path if game_config else '',
+                    'workshop_enabled':surface['workshop_enabled'],
+                    'primary_action':surface['primary_action'],
+                    'workshop_notice':surface['notice'],
                     'sync_public':bool(self.resources and self.resources.steam_public),
                     'sync_allowed':(not other_group) and bool(self.resources and (self.resources.steam_api_url or self.resources.steam_public) and self.adapter.writable)}
         if operation == 'bootstrap':
@@ -1030,7 +1385,7 @@ class LibraryBridge(QObject):
                 }
             else:
                 session = {}
-            return {'games': [asdict(g) for g in self.adapter.games()], 'readOnly': not self.adapter.writable,
+            return {'games': self._bootstrap_games(), 'readOnly': not self.adapter.writable,
                     'session':session,
                     'registrationPreferences':{g.key:read_registration_preferences(g.key) for g in self.adapter.games()},
                     'registrationSources': registration_source_options(self), 'deployCommands': self.resources is not None, 'organizeCommands': self.resources is not None, 'production': bool(self.resources and type(self.resources).__name__=='ProductionResources')}
@@ -1065,8 +1420,21 @@ class LibraryBridge(QObject):
             _platform_label = {'steam': 'Steam', 'nexus': 'Nexus', 'github': 'GitHub',
                                'modio': 'mod.io', 'other': 'Other'}
             result, bindings = [], {}
-            from services.cloud_backup.current_index import statuses
+            from services.cloud_backup.current_index import library_cloud_flags, statuses
             cloud_states = statuses(self.adapter.db, (asset.internal_id for asset in assets))
+            cloud_hashes = {}
+            mod_ids = [int(asset.mod_pk) for asset in assets]
+            if mod_ids:
+                marks = ",".join("?" * len(mod_ids))
+                with self.adapter.db._lock:
+                    for item in self.adapter.db._conn.execute(
+                        f"SELECT mod_id, COALESCE(cloud_backed_up_hash, '') FROM mods WHERE mod_id IN ({marks})",
+                        mod_ids,
+                    ):
+                        cloud_hashes[int(item[0])] = str(item[1] or "")
+            archive_failed = _archive_failed_keys(self, game_key)
+            from services.cloud_metadata_sync import failed_metadata_canonical_ids
+            metadata_failed = failed_metadata_canonical_ids()
             for asset in assets:
                 token = token_urlsafe(18)
                 bindings[token] = asset
@@ -1089,6 +1457,12 @@ class LibraryBridge(QObject):
                     )
                 else:
                     type_label = types.get(tid, '类型未知')
+                cloud_flags = library_cloud_flags(
+                    self.adapter.db, asset.mod_pk, asset.internal_id, row.get('last_known_path'),
+                    cloud_hash=cloud_hashes.get(int(asset.mod_pk), ''),
+                    published=bool(cloud_state.get('published')),
+                )
+                cloud_only = bool(cloud_flags['is_cloud_backed'])
                 result.append({'token': token, 'internal_id': asset.internal_id,
                     'workspace_id': asset.workspace_id, 'name': asset.name,
                     'platform': card_label,
@@ -1100,10 +1474,13 @@ class LibraryBridge(QObject):
                     'type': type_label,
                     'size': row.get('local_size_bytes') if row.get('local_size_status') == 'ok' else None,
                     'deploy_state':row['deploy_status'],
+                    'sync_status': str(row.get('sync_status') or ''),
                     'deployed': asset.deployed, 'favorite': asset.favorite,
-                    'status': '' if cloud_state.get('published') and asset.status in ('待补齐内容', '目录缺失') else asset.status,
-                    'content_status': 'healthy' if cloud_state.get('published') else row['content_status'],
-                    'cloud_status': 'METADATA_PENDING' if cloud_state.get('metadata_pending') else cloud_state.get('status', ''),
+                    'status': '' if cloud_only and asset.status in ('待补齐内容', '目录缺失') else asset.status,
+                    'content_status': 'healthy' if cloud_only else row['content_status'],
+                    **cloud_flags,
+                    'cloud_backed': cloud_flags['is_cloud_backed'],
+                    'cloud_status': _display_cloud_status(cloud_state, asset, archive_failed, metadata_failed),
                     **query_data[asset.mod_pk]})
             collections = []
             if not other_group:

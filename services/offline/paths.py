@@ -62,6 +62,13 @@ def resolve_offline_page(managed_path: str | Path) -> Path | None:
         if found is not None:
             return found
 
+    try:
+        from services.cloud_metadata_sync import restore_snapshot_for_folder
+        restored = restore_snapshot_for_folder(root)
+        if restored is not None:
+            return _usable_file(restored)
+    except Exception:
+        return None
     return None
 
 

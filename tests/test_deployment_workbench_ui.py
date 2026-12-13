@@ -75,7 +75,7 @@ def test_workbench_details_spacing_and_order_contract(tmp_path, monkeypatch, vie
         js("globalThis.firstOrderRow=document.querySelector('.deployment-row');document.querySelectorAll('[data-order-more]')[1].click();document.querySelector('[data-order-menu-view]').click()")
         wait('deploymentDetail?.data&&deploymentDetail.asset.internal_id==='+json.dumps(original_order[1]))
         assert js('firstOrderRow===document.querySelector(".deployment-row")')
-        assert js("!$('deployment-inspector').querySelector('.inspector-user-tags')")
+        assert js("!!$('deployment-inspector').querySelector('.inspector-user-tags')")
         js("$('deployment-detail-close').click()")
         assert js("!deploymentDetail&&!!$('deployment-help-panel').hidden")
         # Exercise real isolated buttons and drag handlers while the Inspector is open.
@@ -112,7 +112,7 @@ def test_workbench_details_spacing_and_order_contract(tmp_path, monkeypatch, vie
         js("$('order-retry').click()")
         wait('!orderSaving&&!deploymentData.projection_error')
         wait("$('order-save-status').dataset.state!=='error'")
-        # Real snapshot CRUD; details temporarily use the existing comparison region.
+        # Real snapshot CRUD; member detail stays in the right inspector and does not hide the list.
         js("$('snapshot-tab').click()")
         wait("snapshotData?.game==='1142710'")
         assert js("!deploymentDetail&&$('snapshot-status').getBoundingClientRect().height===0")
@@ -124,9 +124,11 @@ def test_workbench_details_spacing_and_order_contract(tmp_path, monkeypatch, vie
         js("document.querySelector('[data-snapshot-open]').click()")
         wait('snapshotData.comparison')
         rid = js('snapshotSelected')
+        member_box = js("(() => { const box = $('snapshot-comparison').getBoundingClientRect(); return Math.round(box.left)+':'+Math.round(box.top)+':'+Math.round(box.width); })()")
         js("document.querySelector('[data-snapshot-detail]').click()")
         wait('deploymentDetail?.data')
-        assert js("S.space==='deployment'&&workbenchView==='snapshots'&&$('snapshot-comparison').hidden")
+        assert js("S.space==='deployment'&&workbenchView==='snapshots'&&!$('snapshot-comparison').hidden&&!$('snapshot-detail-slot').hidden&&$('snapshot-detail-slot').contains($('deployment-inspector'))")
+        assert js("(() => { const box = $('snapshot-comparison').getBoundingClientRect(); return Math.round(box.left)+':'+Math.round(box.top)+':'+Math.round(box.width); })()") == member_box
         assert window.grab().save(str(output / 'snapshot-detail.png'))
         js("$('deployment-detail-close').click()")
         assert js("!$('snapshot-comparison').hidden&&snapshotSelected==="+str(rid))

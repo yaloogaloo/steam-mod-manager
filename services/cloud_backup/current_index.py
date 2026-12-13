@@ -1,6 +1,48 @@
 """Local index for the published current asset, plus recoverable publication intent."""
 
 import json
+import logging
+import sqlite3
+
+log = logging.getLogger(__name__)
+
+_REQUIRED_COLUMNS = frozenset({
+    'metadata_revision', 'workshop_json', 'release_pending', 'pending_json', 'cleanup_json',
+})
+
+
+def _schema_ready(conn):
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_current_assets'"
+    ).fetchone() is None:
+        return False
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(cloud_current_assets)')}
+    if not _REQUIRED_COLUMNS <= columns:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='cloud_current_metadata_observed'"
+    ).fetchone() is not None
+
+
+def ensure(db):
+    """Create the current-asset index on a writable library connection.
+
+    ``DatabaseManager.open_existing`` does not run schema initialization.
+    Cloud backup must still be able to read and write this index.
+    """
+    if db is None or not hasattr(db, '_conn'):
+        return False
+    with db._lock:
+        if _schema_ready(db._conn):
+            return True
+        if getattr(db, '_read_only', False):
+            return False
+    from services.mutation_context import assert_mutation_allowed
+    assert_mutation_allowed(db.db_path)
+    with db._lock, db._conn:
+        db._conn.execute('BEGIN IMMEDIATE')
+        migrate(db._conn)
+    return True
 
 
 def migrate(conn):
@@ -33,7 +75,8 @@ def migrate(conn):
         conn.execute('ALTER TABLE cloud_current_assets ADD COLUMN workshop_json TEXT')
     if 'release_pending' not in columns:
         conn.execute('ALTER TABLE cloud_current_assets ADD COLUMN release_pending INTEGER NOT NULL DEFAULT 0')
-    conn.execute("""
+    try:
+        conn.execute("""
         CREATE TRIGGER IF NOT EXISTS cloud_current_metadata_observed
         AFTER UPDATE OF title, display_name, cover_path, description,
             custom_description, user_notes, source_url, platform, type_id,
@@ -50,6 +93,8 @@ def migrate(conn):
                 WHERE mod_id=NEW.mod_id;
         END
     """)
+    except sqlite3.OperationalError:
+        log.warning('cloud current-asset metadata trigger was not installed', exc_info=True)
 
 
 def entry(db, identity, *, by_pk=False):
@@ -70,6 +115,62 @@ def entry(db, identity, *, by_pk=False):
     for key in ('current_json', 'pending_json', 'cleanup_json'):
         result[key] = json.loads(result[key]) if result[key] else None
     return result
+
+
+def archive_file_id(db, identity, *, by_pk=False):
+    """Google Drive file id of the published archive, or '' when there is none."""
+    found = entry(db, identity, by_pk=by_pk)
+    if not found or not found.get("current_json"):
+        return ""
+    asset = (found["current_json"].get("manifest") or {}).get("asset") or {}
+    return str(asset.get("id") or "").strip()
+
+
+def has_valid_cloud_backup(db, mod_pk, internal_id="") -> bool:
+    """True when a published current asset or a completed game backup exists."""
+    if archive_file_id(db, mod_pk, by_pk=True):
+        return True
+    if internal_id and archive_file_id(db, internal_id):
+        return True
+    try:
+        mid = int(mod_pk)
+    except (TypeError, ValueError):
+        return False
+    with db._lock:
+        row = db._conn.execute(
+            "SELECT COALESCE(cloud_backed_up_hash, '') FROM mods WHERE mod_id = ?",
+            (mid,),
+        ).fetchone()
+    return bool(row and str(row[0] or "").strip())
+
+
+def library_cloud_flags(
+    db,
+    mod_pk,
+    internal_id,
+    last_known_path,
+    *,
+    cloud_hash=None,
+    published=None,
+) -> dict:
+    """Library and detail share one answer for a missing local folder."""
+    from pathlib import Path
+
+    path = str(last_known_path or "").strip()
+    try:
+        local_dir = bool(path) and Path(path).is_dir()
+    except OSError:
+        local_dir = False
+    if cloud_hash is None and published is None:
+        valid = has_valid_cloud_backup(db, mod_pk, internal_id)
+    else:
+        valid = bool(published) or bool(str(cloud_hash or "").strip())
+    return {
+        "local_dir_exists": local_dir,
+        "has_valid_cloud_backup": valid,
+        "is_cloud_backed": bool(valid and not local_dir),
+        "can_deploy": bool(local_dir or valid),
+    }
 
 
 def has_current(db, identity, *, by_pk=False):

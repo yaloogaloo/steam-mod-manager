@@ -6,7 +6,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from core.db_manager import DatabaseManager
-from services.custom_features.archive_records import ArchiveStore, records_path_for
 from tests.helpers.ui_layout_contract import Rect, contained_in, horizontal_overflow
 
 HEADING_JS = r"""
@@ -86,11 +85,6 @@ GEOMETRY_JS = r"""
     cardTitle: box('.card-title'),
     inspector: box('#inspector'),
     inspectorFacts: box('.inspector-scroll'),
-    custom: box('#custom-space'),
-    archiveLog: box('#archive-log'),
-    archiveProgress: box('#archive-progress'),
-    archiveTable: box('.archive-table-wrap'),
-    customSettings: box('.custom-panel'),
     deployment: box('#deployment-space'),
     acquisition: box('#acquisition-space'),
     settings: box('#app-settings-dialog'),
@@ -110,7 +104,6 @@ SCENE_ACTIONS = [
     ("multiselect", "if(S.assets[1])toggleSelection(S.assets[1].token);"),
     ("deployment", "document.getElementById('deployment-nav').click()"),
     ("acquire", "document.getElementById('acquisition-nav').click()"),
-    ("custom", "document.getElementById('custom-nav').click()"),
     ("settings", "document.getElementById('library-nav').click();document.getElementById('app-settings').click()"),
     ("game_menu", "document.getElementById('app-settings-dialog')?.close();openGameMenu();"),
 ]
@@ -119,7 +112,6 @@ SCENE_READY = {
     "inspector": "!!document.getElementById('inspector') && !document.getElementById('inspector').hidden",
     "deployment": "S.space==='deployment' && document.querySelector('h1')?.textContent==='部署工作台'",
     "acquire": "S.space==='acquire' && document.querySelector('h1')?.textContent==='获取与同步' && (document.getElementById('summary')?.textContent||'').includes('统一注册')",
-    "custom": "S.space==='custom' && document.querySelector('h1')?.textContent==='自定义功能'",
     "settings": "!!document.getElementById('app-settings-dialog')?.open",
     "game_menu": "!!document.getElementById('game-menu') && getComputedStyle(document.getElementById('game-menu')).display!=='none'",
 }
@@ -154,24 +146,6 @@ def seed_visual_library(root: Path, *, mods: int = 12, archive_failures: int = 1
         json.dumps({"games": {"42": {"types": [{"id": 3, "name": "Type"}]}, "99": {"types": [{"id": 3, "name": "Type"}]}}}),
         encoding="utf-8",
     )
-    if archive_failures:
-        store = ArchiveStore(records_path_for(db_path))
-        run_id = store.begin_run("42", str(root / "mod"), str(root / "incoming"), "2026-11-06 12:00:00")
-        for index in range(archive_failures):
-            store.add_item({
-                "run_id": run_id,
-                "game_id": "42",
-                "internal_id": f"fail-{index}",
-                "mod_name": f"Fail {index}",
-                "kind": "error",
-                "status": "failed",
-                "archive_path": "",
-                "archive_size": None,
-                "message": ("压缩失败原因很长，用于检查是否水平撑破工作区。" * 8),
-                "created_at": "2026-11-06 12:00:01",
-            })
-        store.finish_run(run_id, "finished", f"完成 · 失败 {archive_failures}", "2026-11-06 12:00:02")
-        store.close()
     return db_path
 
 
@@ -183,7 +157,7 @@ def compare_geometry(qt: dict, wpf: dict, *, tol: float = 8.0) -> list[dict]:
     if inner_delta > 4:
         findings.append({"kind": "UNVERIFIED", "key": "inner.w", "qt": qt_inner.get("w"), "wpf": wpf_inner.get("w"),
                          "note": "CSS innerWidth 未对齐，绝对像素不可作为最终视觉结论"})
-    for key in ("h1", "rail", "querybar", "viewport", "card", "inspector", "custom", "archiveLog", "archiveTable",
+    for key in ("h1", "rail", "querybar", "viewport", "card", "inspector",
                 "deployment", "acquisition"):
         a, b = qt.get(key), wpf.get(key)
         if a is None and b is None:
@@ -232,15 +206,6 @@ def compare_geometry(qt: dict, wpf: dict, *, tol: float = 8.0) -> list[dict]:
             qt_overflow = any(item["key"] == "qt.card.overflow" for item in findings)
             findings.append({"kind": "BASELINE DEFECT" if qt_overflow else "MIGRATION REGRESSION",
                              "key": "wpf.card.overflow", "note": "新版卡片超出宫格"})
-    custom = wpf.get("custom")
-    log = wpf.get("archiveLog")
-    table = wpf.get("archiveTable")
-    if custom and log and table and not custom.get("hidden"):
-        page = Rect(0, 0, wpf_inner.get("w") or 0, wpf_inner.get("h") or 0)
-        for name, box in (("archiveLog", log), ("archiveTable", table)):
-            child = Rect(box["x"], box["y"], box["w"], box["h"])
-            if not contained_in(child, page, tol=4) and box["h"] > page.h * 0.7:
-                findings.append({"kind": "BASELINE DEFECT", "key": name, "note": "失败记录可能撑破视口（既有归档布局风险）"})
     return findings
 
 
@@ -342,7 +307,7 @@ STABILITY_JS = r"""
   document.getElementById('search').value = '';
   document.getElementById('search').dispatchEvent(new Event('input'));
   await wait(80); frames.push(shot('searchClear'));
-  for (const id of ['deployment-nav','acquisition-nav','custom-nav','library-nav']) {
+  for (const id of ['deployment-nav','acquisition-nav','library-nav']) {
     document.getElementById(id).click(); await wait(160);
     frames.push(shot(id));
   }

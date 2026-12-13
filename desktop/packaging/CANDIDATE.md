@@ -21,7 +21,6 @@ P4 系统回归证据：`_tmp/agent_runs/webview2_p4/`。P0 白屏修复证据�
 | Mod 资产 | `paths/target_dir` 或 `<application_dir>/mod` | 不改路径 |
 | 部署 manifest / 备份 | 现有 `data/deploy_backup` 与 Mod 目录 sidecar | 不改 |
 | 封面 / Asset Store | `data/` 既有树 | 不改 |
-| 自定义功能归档记录 | `data/custom_features/mod_archive_records.db` | 不改 |
 | 游戏目录 | 用户已保存的游戏路径 | 不改 |
 | WebView2 配置 | `%LocalAppData%\SteamModManager\SmmDesktop\EBWebView` | 新建，可删 |
 | 宿主/后端日志 | `%LocalAppData%\SteamModManager\SmmDesktop\logs` 或隔离根 | 可删 |

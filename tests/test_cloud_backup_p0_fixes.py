@@ -113,17 +113,15 @@ def test_v2_error_isolated_across_games_and_clears_on_retry_or_refresh(tmp_path,
             ctrl._v2_wake.wait = orig_wait
             ctrl.closing.clear()
 
-        # Verify full traceback was logged
-        assert any(
-            rec.exc_info is not None and "Drive API timeout for Alpha" in rec.getMessage()
-            for rec in caplog.records
-        )
+        # logger.exception keeps the timeout on the traceback, not the summary line.
+        assert "Drive API timeout for Alpha" in caplog.text
+        assert any(rec.exc_info is not None for rec in caplog.records)
 
         # Error shows for 4348910 ONLY; never leaks to 916440 or 1142710
         st_a = ctrl.state({"app_id": 4348910})["v2"]
         st_b = ctrl.state({"app_id": 916440})["v2"]
         st_c = ctrl.state({"app_id": 1142710})["v2"]
-        assert st_a["error"] == "Drive API timeout for Alpha"
+        assert st_a["error"] == "云端备份状态暂时无法读取。"
         assert st_b["error"] == ""
         assert st_c["error"] == ""
         assert st_a["game"]["game_key"] == "steam:4348910"

@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
+import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -13,7 +15,11 @@ from pathlib import Path
 
 from core.models import ModMetadata
 from core.scanner import WorkshopScanner
-from core.steam_api import SteamWorkshopClient
+from core.steam_api import (
+    PUBLISHED_DETAILS_CHUNK,
+    PUBLISHED_DETAILS_WORKERS,
+    SteamWorkshopClient,
+)
 
 from . import archive as archive_mod
 from .archive import (
@@ -37,6 +43,175 @@ from .steam_sync_junction import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_PRIMARY_SUFFIXES = {
+    ".pack", ".pak", ".dll", ".bin", ".bank", ".assets", ".bundle",
+    ".ba2", ".bsa", ".esp", ".esm", ".esl",
+}
+
+
+class SyncCancelled(Exception):
+    """The user paused out of the run or cancelled before this item was copied."""
+
+
+def primary_payload_signature(folder: Path | None) -> tuple[int, int]:
+    """Max mtime and total size of the first-level payload. No hashing."""
+    if folder is None or not os.path.isdir(folder):
+        return 0, 0
+    best_mtime = 0
+    best_size = 0
+    other_mtime = 0
+    other_size = 0
+    matched = False
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                suffix = os.path.splitext(entry.name)[1].lower()
+                try:
+                    stat = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if suffix in _PRIMARY_SUFFIXES:
+                    matched = True
+                    best_size += int(stat.st_size)
+                    best_mtime = max(best_mtime, int(stat.st_mtime))
+                elif suffix not in {".json", ".txt", ".url", ".html", ".htm"}:
+                    other_size += int(stat.st_size)
+                    other_mtime = max(other_mtime, int(stat.st_mtime))
+    except OSError:
+        return 0, 0
+    if matched:
+        return best_mtime, best_size
+    return other_mtime, other_size
+
+
+def source_payload_newer(source: Path | None, archive: Path | None) -> bool:
+    """True when a first-level payload file is newer or larger than the archive copy.
+
+    The Workshop folder ``st_mtime`` is not an input. Steam can replace a
+    ``.pack`` without touching the parent directory time.
+    """
+    source_mtime, source_size = primary_payload_signature(source)
+    archive_mtime, archive_size = primary_payload_signature(archive)
+    if source_size <= 0 and source_mtime <= 0:
+        return False
+    return source_size > archive_size or source_mtime > archive_mtime
+
+
+def classify_subscribed_workshop(
+    *,
+    cloud_updated: int | None,
+    recorded_updated: int | None,
+    acf_updated: int | None,
+    archive_exists: bool,
+    source_changed: bool,
+    has_record: bool,
+) -> str:
+    """Decide one subscribed Workshop item after the cloud batch.
+
+    Every subscribed id with a database row comes through here. ``skip`` only
+    when the cloud time equals a positive recorded ``workshop_time_updated``,
+    the archive path exists, and the first-level payload is not newer or
+    larger than the archive. NULL and 0 are not baselines. A newer ``.acf``
+    ``timeupdated`` is also an update. ``unconfirmed`` means the cloud time
+    did not come back.
+    """
+    if not has_record:
+        return "legacy"
+    cloud = normalize_source_timestamp(cloud_updated)
+    recorded = normalize_source_timestamp(recorded_updated)
+    acf = normalize_source_timestamp(acf_updated)
+    if cloud is None:
+        return "unconfirmed"
+    if (
+        recorded is None
+        or cloud > recorded
+        or (acf is not None and cloud > acf)
+        or source_changed
+    ):
+        return "update"
+    if archive_exists:
+        return "skip"
+    return "update"
+
+
+def classify_local_subscription(
+    *,
+    cloud_updated: int | None,
+    recorded_updated: int | None,
+    acf_updated: int | None,
+    archive_exists: bool,
+    source_changed: bool,
+    has_record: bool,
+    local_updated: int | None,
+) -> str:
+    """Classify one local Workshop folder.
+
+    A missing cloud detail (hidden, region-locked, or delisted) is not a drop.
+    The folder time and the payload size comparison stay in the same skip /
+    update decision as a cloud timestamp.
+    """
+    verdict = classify_subscribed_workshop(
+        cloud_updated=cloud_updated,
+        recorded_updated=recorded_updated,
+        acf_updated=acf_updated,
+        archive_exists=archive_exists,
+        source_changed=source_changed,
+        has_record=has_record,
+    )
+    if verdict != "unconfirmed":
+        return verdict
+    local = normalize_source_timestamp(local_updated)
+    if local is not None:
+        verdict = classify_subscribed_workshop(
+            cloud_updated=local,
+            recorded_updated=recorded_updated,
+            acf_updated=acf_updated,
+            archive_exists=archive_exists,
+            source_changed=source_changed,
+            has_record=has_record,
+        )
+        if verdict != "unconfirmed":
+            return verdict
+    if source_changed or not archive_exists or not has_record:
+        return "update" if has_record else "legacy"
+    return "skip"
+
+
+def format_byte_size(size: int) -> str:
+    """Bytes as KB, MB, or GB. Values under 1 MB stay in whole KB."""
+    value = max(0, int(size or 0))
+    kb = value / 1024
+    if kb < 1024:
+        shown = 0 if value == 0 else max(1, round(kb))
+        return f"{shown} KB"
+    mb = kb / 1024
+    if mb < 1024:
+        return f"{mb:.1f} MB"
+    return f"{mb / 1024:.2f} GB"
+
+
+def format_size_kb(kilobytes: int) -> str:
+    """``2561520 KB`` is ``2.44 GB``."""
+    return format_byte_size(int(kilobytes or 0) * 1024)
+
+
+def resume_pending_ids(checkpoint: dict | None) -> list[str]:
+    """Ids still waiting after an interrupt. Finished ids are not resumed."""
+    if not isinstance(checkpoint, dict):
+        return []
+    if str(checkpoint.get("state") or "") not in {"paused", "interrupted"}:
+        return []
+    done = {str(item) for item in (checkpoint.get("done") or [])}
+    pending: list[str] = []
+    for item in checkpoint.get("pending") or []:
+        wid = str(item or "").strip()
+        if wid and wid not in done and wid not in pending:
+            pending.append(wid)
+    return pending
 
 # Mod-level offline archive queue (HTML still paced by SteamArchiveLimiter).
 OFFLINE_ARCHIVE_MOD_WORKERS = 3
@@ -120,6 +295,10 @@ class SyncResult:
     entity_bound_count: int = 0
     library_count: int = 0
     registration_failed: list[tuple[str, str]] = field(default_factory=list)
+    # Set when unchanged Workshop items were decided from the local .acf + one SQL read.
+    perf_summary: str = ""
+    perf_fast: bool = False
+    fast_skip_count: int = 0
 
     @property
     def total_processed(self) -> int:
@@ -158,6 +337,56 @@ class SyncOptions:
         if not url:
             return None
         return {"http": url, "https": url}
+
+
+def _title_needs_folder_fallback(meta) -> bool:
+    from services.workshop_title import is_placeholder_workshop_title
+
+    return is_placeholder_workshop_title(
+        getattr(meta, "title", ""),
+        str(getattr(meta, "published_file_id", "") or ""),
+    )
+
+
+def _fill_workshop_title(meta, folder) -> None:
+    from services.workshop_title import apply_recovered_title
+
+    meta.title = apply_recovered_title(
+        getattr(meta, "title", ""),
+        str(getattr(meta, "published_file_id", "") or ""),
+        folder=folder,
+    )
+
+
+def _visible_text(value) -> str:
+    """Drop blank, control, and zero-width characters so a title cannot render empty."""
+    text = "".join(
+        ch for ch in str(value or "")
+        if ch.isprintable() and unicodedata.category(ch) not in {"Cf", "Cc", "Cs"}
+    )
+    return text.strip()
+
+
+def _manifest_title(folder: Path) -> str:
+    if not folder.is_dir():
+        return ""
+    import json
+
+    for filename in ("manifest.json", "mod.json", "info.json"):
+        path = folder / filename
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")[:65536])
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for key in ("title", "name", "Name", "Title"):
+            text = _visible_text(data.get(key))
+            if text and not text.isdigit():
+                return text
+    return ""
 
 
 class ModSyncService:
@@ -224,6 +453,13 @@ class ModSyncService:
         self._alloc_lock = threading.Lock()
         # Mod IDs that need copytree overwrite due to Steam source update detection.
         self._force_overwrite_ids: set[str] = set()
+        self._pause = threading.Event()
+        self._cancel = threading.Event()
+        self._item_paused: set[str] = set()
+        self._queue_lock = threading.Lock()
+        self.queue_stats = {"subscribed": 0, "skipped": 0, "due": 0, "done": 0, "queue": "空闲"}
+        self.queue_items: list[dict] = []
+        self.completed_items: list[dict] = []
 
     def _run_scoped(self,function,*args):
         with self.resources.source_network('sync') if getattr(self.resources,'production',False) else nullcontext():
@@ -294,6 +530,7 @@ class ModSyncService:
 
     def _sync_scoped(self,options=None,*,on_progress=None):
         opts = options or SyncOptions()
+        self._active_options = opts
         result = SyncResult()
         self.files.ensure_target_root()
         self._begin_archive_batch(opts)
@@ -304,7 +541,10 @@ class ModSyncService:
             emit_progress(on_progress, phase, current, total, message)
 
         try:
-            return self._sync_body(opts, result, progress, progress_lock)
+            outcome = self._sync_body(opts, result, progress, progress_lock)
+            self._persist_workshop_baselines(opts, outcome)
+            self._write_checkpoint(opts, "interrupted" if self._cancel.is_set() else "done")
+            return outcome
         finally:
             self._end_archive_batch()
 
@@ -329,7 +569,9 @@ class ModSyncService:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Numeric folder migration failed: %s", exc)
 
-        # --- Phase 1: scan ---
+        # --- Phase 1: scan. Local .acf is reference data, never a reason to skip Steam. ---
+        started = time.perf_counter()
+        self._load_workshop_reference(opts, started)
         progress("scan", 0, 1, "Scanning workshop directory…")
         scanner = WorkshopScanner(self.workshop_dir)
         scanned = scanner.scan(recursive=opts.recursive_scan)
@@ -341,45 +583,106 @@ class ModSyncService:
                 result.failed.append((ModMetadata(published_file_id=wid),'所选 Workshop 本体目录已缺失'))
         progress("scan", 1, 1, f"Found {len(scanned)} mod folder(s)")
 
+        subscribed_ids = self._subscription_ids(opts, scanned)
+        registered_ids = self._registered_workshop_ids()
+        waiting_ids: list[str] = []
+        if opts.selected_ids is None:
+            scanned, waiting_ids = self._admit_unregistered_subscriptions(
+                scanned, subscribed_ids, registered_ids,
+            )
+        self._unregistered_ids = {
+            wid for wid in subscribed_ids
+            if wid not in registered_ids and (
+                opts.selected_ids is None or wid in set(opts.selected_ids)
+            )
+        }
+        self._waiting_download_ids = list(waiting_ids)
+
+        if not scanned and not waiting_ids:
+            self.queue_stats = {
+                "subscribed": len(subscribed_ids),
+                "skipped": 0,
+                "due": 0,
+                "done": 0,
+                "queue": "空闲",
+            }
+            self.queue_items = []
+            self.completed_items = []
+            self._stamp_perf(result, started, 0)
+            return result
         if not scanned:
+            self.completed_items = []
+            self.queue_items = [self._waiting_download_card(wid) for wid in waiting_ids]
+            self.queue_stats = {
+                "subscribed": len(subscribed_ids),
+                "skipped": 0,
+                "due": 0,
+                "done": 0,
+                "queue": "同步中",
+            }
+            self._write_checkpoint(opts, "done")
+            self._stamp_perf(result, started, 0)
             return result
 
         # --- Phase 1b: index library + timestamp-aware delta (minimal network) ---
         progress("scan", 1, 1, "Indexing local library for delta sync…")
-        existing_index = self._build_existing_index()
+        existing_index = self._archive_index()
         self._force_overwrite_ids = set()
         self._timestamp_failures = {}
 
         to_skip: list[tuple[str, Path]] = []
+        classified_skip: set[str] = set()
         to_fetch: list = []
-        skip_candidates: list[tuple] = []
         baselined_ids: set[str] = set()
-
-        for item in scanned:
-            existing = existing_index.get(item.published_file_id)
-            if opts.overwrite_files:
-                to_fetch.append(item)
-                continue
-            if self.resources and existing:
-                from services.local_file_index import has_local_mod_payload
-                if not has_local_mod_payload(existing,db=self.resources.db):
-                    self._force_overwrite_ids.add(item.published_file_id)
-                    to_fetch.append(item)
-                    continue
-            if not existing or not self._is_fully_synced_mod(existing):
-                to_fetch.append(item)
-                continue
-            skip_candidates.append((item, existing))
-
         source_ts_by_id = self._fetch_source_timestamps_for_candidates(
-            skip_candidates,
+            [(item, existing_index.get(item.published_file_id)) for item in scanned],
             progress,
         )
 
-        for item, existing in skip_candidates:
+        for item in scanned:
+            existing = existing_index.get(item.published_file_id)
             pub_id = item.published_file_id
-            if self.resources and pub_id in self._timestamp_failures:
-                result.failed.append((ModMetadata(published_file_id=pub_id),self._timestamp_failures[pub_id]))
+            # An id that is not in mods is new, whatever its folder time is.
+            if str(pub_id) in self._unregistered_ids:
+                to_fetch.append(item)
+                continue
+            if opts.overwrite_files:
+                to_fetch.append(item)
+                continue
+            if pub_id in self._timestamp_failures:
+                result.failed.append((ModMetadata(published_file_id=pub_id), self._timestamp_failures[pub_id]))
+                continue
+            baseline = (getattr(self, "_acf_baselines", {}) or {}).get(str(pub_id))
+            archive = existing if existing is not None and Path(existing).exists() else None
+            if archive is None and baseline:
+                recorded_path = str(baseline.get("path") or "")
+                if recorded_path and os.path.exists(recorded_path):
+                    archive = Path(recorded_path)
+            acf_item = (getattr(self, "_acf_by_id", {}) or {}).get(str(pub_id))
+            acf_time = int(acf_item.time_updated) if acf_item is not None else None
+            source_changed = source_payload_newer(Path(item.path), archive)
+            verdict = classify_local_subscription(
+                cloud_updated=source_ts_by_id.get(pub_id),
+                recorded_updated=None if baseline is None else baseline.get("time_updated"),
+                acf_updated=acf_time,
+                archive_exists=archive is not None,
+                source_changed=source_changed,
+                has_record=baseline is not None,
+                local_updated=getattr(item, "source_dir_mtime", None),
+            )
+            if verdict == "skip" and archive is not None:
+                agreed = normalize_source_timestamp(source_ts_by_id.get(pub_id))
+                if agreed is not None:
+                    self._agreed_cloud_time[str(pub_id)] = agreed
+                classified_skip.add(str(pub_id))
+                to_skip.append((pub_id, archive))
+                continue
+            if verdict == "update":
+                to_fetch.append(item)
+                self._force_overwrite_ids.add(pub_id)
+                continue
+            if not existing or not self._is_fully_synced_mod(existing):
+                to_fetch.append(item)
                 continue
             local_meta = self.files.load_metadata(existing)
             local_ts = (
@@ -442,16 +745,26 @@ class ModSyncService:
                 item,
                 scanned,
             )
-            loaded = self.files.load_metadata(managed)
-            if loaded:
-                stub.title = loaded.title
-                stub.game_name = loaded.game_name
-                stub.app_id = loaded.app_id
-                stub.cover_path = loaded.cover_path
-                stub.offline_page_path = loaded.offline_page_path
-                stub.time_updated = loaded.time_updated
-            self.files.enrich_title_from_db(stub)
+            recorded = (getattr(self, "_acf_baselines", {}) or {}).get(str(pub_id)) or {}
+            if recorded.get("title"):
+                stub.title = str(recorded["title"])
+            agreed = (getattr(self, "_agreed_cloud_time", {}) or {}).get(str(pub_id))
+            stub.time_updated = agreed or normalize_source_timestamp(recorded.get("time_updated")) or 0
             result.skipped.append(stub)
+
+        result.fast_skip_count = len(classified_skip)
+        result.perf_fast = True
+        self.queue_stats = {
+            "subscribed": len(subscribed_ids),
+            "skipped": len(classified_skip),
+            "due": len(to_fetch),
+            "done": 0,
+            "queue": "同步中" if to_fetch or waiting_ids else "空闲",
+        }
+        self.completed_items = []
+        self.queue_items = [self._queue_display(item) for item in to_fetch]
+        self.queue_items.extend(self._waiting_download_card(wid) for wid in waiting_ids)
+        self._write_checkpoint(opts, "running" if to_fetch else "done")
 
         updated_count = len(self._force_overwrite_ids)
         if to_skip or to_fetch:
@@ -478,6 +791,7 @@ class ModSyncService:
                 existing_index,
                 result,
                 progress,
+                skip_ids=classified_skip,
             )
             progress(
                 "done",
@@ -497,8 +811,25 @@ class ModSyncService:
         def meta_progress(done: int, total: int) -> None:
             progress("metadata", done, total, f"Batch fetching metadata {done}/{total}")
 
-        fetch = self.client.refresh_details if self.resources else self.client.get_details_batch
-        metas = fetch(ids, on_progress=meta_progress)
+        cached = getattr(self, "_cloud_details", {}) or {}
+        metas = []
+        missing = []
+        for wid in ids:
+            found = cached.get(str(wid))
+            if found is not None and not found.fetch_error:
+                metas.append(found)
+            else:
+                missing.append(wid)
+        if missing:
+            # Only mods already judged new or updated. One short batch, no page scrape.
+            try:
+                metas.extend(self._fetch_update_metadata(missing, meta_progress))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("update metadata supplement failed: %s", exc)
+                metas.extend(
+                    ModMetadata(published_file_id=wid, fetch_error=str(exc))
+                    for wid in missing
+                )
         if self.resources:
             accepted=[]
             for meta in metas:
@@ -509,9 +840,10 @@ class ModSyncService:
         for meta in metas:
             meta.source_path = str(path_map.get(meta.published_file_id, ""))
             self.files.enrich_title_from_db(meta)
+            _fill_workshop_title(meta, path_map.get(meta.published_file_id))
             # Guarantee a non-numeric title before path allocation.
             # Use clean ``Mod_<id>`` for folders — never ``Unknown_Mod_*`` on disk.
-            if not (meta.title or "").strip() or meta.title.strip().isdigit():
+            if _title_needs_folder_fallback(meta):
                 from core.models import library_mod_folder_fallback
 
                 meta.title = library_mod_folder_fallback(meta.published_file_id)
@@ -567,8 +899,14 @@ class ModSyncService:
                 label = f"{meta.game_display_name} / {meta.display_name}"
                 try:
                     outcome_hint, managed = fut.result()
+                except SyncCancelled:
+                    with progress_lock:
+                        copies_done += 1
+                    report("同步已暂停或取消", increment=2)
+                    continue
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("Copy failed for %s", meta.published_file_id)
+                    self._drop_queue_item(str(meta.published_file_id or ""))
                     with progress_lock:
                         result.failed.append((meta, str(exc)))
                         copies_done += 1
@@ -632,8 +970,10 @@ class ModSyncService:
                             result.skipped.append(meta)
                         elif meta.published_file_id in self._force_overwrite_ids:
                             result.updated.append(meta)
+                            self._mark_queue_item(str(meta.published_file_id), "updated", "已用新文件覆盖归档")
                         else:
                             result.success.append(meta)
+                            self._mark_queue_item(str(meta.published_file_id), "success", "已新增归档")
                         archives_done += 1
                         a_done = archives_done
                     if opts.archive_pages:
@@ -657,12 +997,13 @@ class ModSyncService:
                         archives_done += 1
                     report(f"网络增强失败: {meta.display_name}", increment=1)
 
-        # --- Phase 4: entity registration (all materialized workshop folders) ---
+        # --- Phase 4: entity registration for mods that were actually copied ---
         self._register_synced_entities(
             scanned,
             existing_index,
             result,
             progress,
+            skip_ids=classified_skip,
         )
         grand_total = len(result.success) + len(result.skipped) + len(result.failed)
         progress(
@@ -688,6 +1029,7 @@ class ModSyncService:
         existing_index: dict[str, Path],
         result: SyncResult,
         progress: ProgressCallback,
+        skip_ids: set[str] | None = None,
     ) -> None:
         """
         Bind/create a Steam Mod entity for every materialized workshop folder.
@@ -703,14 +1045,18 @@ class ModSyncService:
         if self.resources:
             failed={str(meta.published_file_id) for meta,error in result.failed if meta is not None}
             scanned=[item for item in scanned if item.published_file_id not in failed]
+        unchanged = {str(item) for item in (skip_ids or set())}
         result.source_count = len(scanned)
+        scanned = [item for item in scanned if str(item.published_file_id) not in unchanged]
         if not scanned:
             result.materialized_count = 0
             result.library_count = 0
             return
 
-        # Refresh index so newly copied title folders are visible.
-        existing_index.update(self._build_existing_index())
+        # A newly copied folder is not in the SQL path index yet. Unchanged
+        # archives already resolved and must not be re-read here.
+        if any(str(item.published_file_id) not in existing_index for item in scanned):
+            existing_index.update(self._build_existing_index())
         db = get_db()
         total = len(scanned)
         progress(
@@ -907,7 +1253,8 @@ class ModSyncService:
         meta.published_file_id = workspace_id
         meta.managed_path = str(managed)
         self._stamp_steam_identity_fields(meta)
-        if not (meta.title or "").strip() or str(meta.title).strip().isdigit():
+        _fill_workshop_title(meta, managed)
+        if _title_needs_folder_fallback(meta):
             from core.models import library_mod_folder_fallback
 
             meta.title = library_mod_folder_fallback(workspace_id)
@@ -982,6 +1329,10 @@ class ModSyncService:
             title=str(meta.title or "") or None,
             sticky_source=True,
         )
+        from services.workshop_title import is_placeholder_workshop_title, schedule_workshop_title_fill
+
+        if is_placeholder_workshop_title(meta.title, workspace_id):
+            schedule_workshop_title_fill(db, mid, workspace_id)
         try:
             from services.content_status_eval import persist_evaluated_content_status
 
@@ -1018,6 +1369,604 @@ class ModSyncService:
             )
             raise
         return mid, created
+
+    def _workshop_app_id(self, opts: SyncOptions) -> int:
+        if int(opts.app_id or 0) > 0:
+            return int(opts.app_id)
+        name = self.workshop_dir.name
+        return int(name) if name.isdigit() else 0
+
+    def _sync_baseline_db(self):
+        if self.resources is not None:
+            return self.resources.db
+        from services.business_resources import current_resources
+
+        current = current_resources()
+        if current is not None:
+            return current.db
+        if os.environ.get("SMM_TEST_DB", "").strip():
+            from core.db_manager import get_db
+
+            return get_db()
+        return None
+
+    def _subscription_ids(self, opts: SyncOptions, scanned: list) -> set[str]:
+        """Manifest subscriptions plus every local content directory."""
+        from services.workshop_acf import load_subscription_ids
+
+        app_id = self._workshop_app_id(opts)
+        found = load_subscription_ids(self.workshop_dir, app_id) if app_id > 0 else set()
+        for item in scanned:
+            wid = str(getattr(item, "published_file_id", "") or "")
+            if wid.isdigit() and int(wid) > 0:
+                found.add(wid)
+        return found
+
+    def _registered_workshop_ids(self) -> set[str]:
+        """Workshop ids already stored on a mods row for this game.
+
+        A digit id with no Internal ID is unfinished registration and stays
+        out of this set, so the next sync treats it as new.
+        """
+        registered: set[str] = set()
+        for wid, row in (getattr(self, "_acf_baselines", {}) or {}).items():
+            text = str(wid or "").strip()
+            if not text.isdigit():
+                continue
+            if not str((row or {}).get("internal_id") or "").strip():
+                continue
+            registered.add(text)
+        return registered
+
+    def _admit_unregistered_subscriptions(
+        self,
+        scanned: list,
+        subscribed_ids: set[str],
+        registered_ids: set[str],
+    ) -> tuple[list, list[str]]:
+        """Force the set difference into the queue.
+
+        A folder is scanned even when its timestamp would have been pruned.
+        An id that is only in the manifest, with no content folder yet, stays
+        visible as waiting for Steam instead of being dropped.
+        """
+        from core.scanner import ScannedMod
+
+        present = {str(item.published_file_id) for item in scanned}
+        extra = list(scanned)
+        waiting: list[str] = []
+        for wid in sorted(subscribed_ids - registered_ids, key=int):
+            folder = self.workshop_dir / wid
+            if folder.is_dir():
+                if wid not in present:
+                    mtime = None
+                    try:
+                        raw = int(folder.stat().st_mtime)
+                        mtime = raw if raw > 0 else None
+                    except OSError:
+                        mtime = None
+                    extra.append(ScannedMod(
+                        published_file_id=wid,
+                        path=folder,
+                        source_dir_mtime=mtime,
+                    ))
+                    present.add(wid)
+                continue
+            waiting.append(wid)
+        return extra, waiting
+
+    def _waiting_download_card(self, workshop_id: str) -> dict:
+        wid = str(workshop_id or "").strip()
+        title = f"Workshop {wid}" if wid else "Workshop"
+        return {
+            "id": wid,
+            "name": title,
+            "title": title,
+            "folder_name": "",
+            "preview_url": "",
+            "cover": "",
+            "internal_id": "",
+            "state": "waiting",
+            "change": "new",
+            "message": "等待 Steam 下载完成",
+            "bytes": 0,
+            "percent": 0,
+        }
+
+    def _waiting_records(self) -> list[dict]:
+        rows = []
+        for row in list(getattr(self, "queue_items", None) or []):
+            if str(row.get("state") or "") != "waiting":
+                continue
+            wid = str(row.get("id") or "")
+            title = str(row.get("name") or row.get("title") or (f"Workshop {wid}" if wid else "Workshop"))
+            rows.append({
+                "workshop_id": wid,
+                "id": wid,
+                "title": title,
+                "name": title,
+                "cover_url": "",
+                "preview_url": "",
+                "cover_path": "",
+                "cover": "",
+                "action_type": "WAITING",
+                "message": str(row.get("message") or "等待 Steam 下载完成"),
+                "state": "waiting",
+                "change": "new",
+                "finished_at": "",
+                "size_bytes": 0,
+                "bytes": 0,
+                "internal_id": "",
+            })
+        return rows
+
+    def _load_workshop_reference(self, opts, started: float) -> None:
+        """Load the local manifest and recorded timestamps. Does not call Steam and does not skip."""
+        self._sync_started = started
+        self._acf_by_id = {}
+        self._acf_baselines = {}
+        self._cloud_details = {}
+        self._agreed_cloud_time = {}
+        app_id = self._workshop_app_id(opts)
+        if app_id <= 0 or opts.overwrite_files:
+            return
+        from services.workshop_acf import load_installed_items
+
+        try:
+            installed = load_installed_items(self.workshop_dir, app_id)
+        except PermissionError:
+            logger.info("Workshop manifest read was not admitted")
+            installed = None
+        self._acf_by_id = installed or {}
+        database = self._sync_baseline_db()
+        if database is None:
+            return
+        if hasattr(database, "ensure_workshop_sync_columns"):
+            database.ensure_workshop_sync_columns()
+        baselines = database.steam_workshop_sync_baselines(app_id)
+        self._acf_baselines = baselines
+        if self._acf_by_id:
+            self._resolve_missing_archive_paths(baselines, self._acf_by_id)
+
+    def _resolve_missing_archive_paths(self, baselines: dict, installed: dict) -> None:
+        """Fill archive paths for registered mods whose SQL path is empty or gone."""
+        missing = []
+        for workshop_id in installed:
+            baseline = baselines.get(workshop_id)
+            if not baseline:
+                continue
+            folder = str(baseline.get("path") or "")
+            if folder and os.path.exists(folder):
+                continue
+            missing.append(workshop_id)
+        if not missing:
+            return
+        index = self._build_existing_index()
+        for workshop_id in missing:
+            folder = index.get(workshop_id)
+            if folder is not None and os.path.exists(folder):
+                baselines[workshop_id]["path"] = str(folder)
+
+    def _stamp_perf(self, result: SyncResult, started: float | None, fast_count: int) -> None:
+        if result.perf_summary or started is None:
+            if result.perf_summary:
+                self._round_summary = result.perf_summary
+            return
+        elapsed = time.perf_counter() - started
+        accounted = len(result.success) + len(result.updated)
+        written = list(getattr(self, "completed_items", None) or [])
+        delta = len(written) if written else accounted
+        scanned = fast_count + accounted + len(result.failed) + max(0, len(result.skipped) - fast_count) + len(result.baselined)
+        result.fast_skip_count = fast_count
+        result.perf_summary = (
+            f"共扫描 {scanned} 项 · 快速跳过 {fast_count} 项未变化 · 新增/更新 {delta} 项 · 耗时 {elapsed:.2f}s"
+        )
+        self._round_summary = result.perf_summary
+
+    def _persist_workshop_baselines(self, opts: SyncOptions, result: SyncResult) -> None:
+        started = getattr(self, "_sync_started", None)
+        self._stamp_perf(result, started, int(result.fast_skip_count or 0))
+        app_id = self._workshop_app_id(opts)
+        database = self._sync_baseline_db()
+        if app_id <= 0 or database is None:
+            return
+        rows = []
+        # Skip leaves the stored row alone. Finished items already committed one by one.
+        for meta in (*result.baselined, *result.updated, *result.success):
+            stamp = normalize_source_timestamp(getattr(meta, "time_updated", 0))
+            if stamp is None:
+                continue
+            rows.append((meta.published_file_id, stamp, 0, str(getattr(meta, "managed_path", "") or "")))
+        if rows:
+            database.remember_workshop_sync_baselines(app_id, rows)
+
+    def _archive_index(self) -> dict[str, Path]:
+        """Archive folders already recorded in SQL. Sidecar walk is only the fallback."""
+        baselines = getattr(self, "_acf_baselines", {}) or {}
+        index: dict[str, Path] = {}
+        for workshop_id, row in baselines.items():
+            folder = str((row or {}).get("path") or "")
+            if folder and os.path.exists(folder):
+                index[str(workshop_id)] = Path(folder)
+        if index:
+            return index
+        return self._build_existing_index()
+
+    def _queue_guard(self):
+        lock = getattr(self, "_queue_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._queue_lock = lock
+        return lock
+
+    def _queue_title(self, item, meta, recorded: dict) -> str:
+        """Visible card title. Blank, control, and digit-only values fall through."""
+        wid = str(getattr(item, "published_file_id", "") or "")
+        candidates = []
+        if meta is not None:
+            candidates.append(getattr(meta, "title", ""))
+            candidates.append(getattr(meta, "name", ""))
+        if isinstance(recorded, dict):
+            candidates.append(recorded.get("title"))
+            candidates.append(recorded.get("name"))
+        from services.workshop_title import is_placeholder_workshop_title, recover_local_title
+
+        for raw in candidates:
+            text = _visible_text(raw)
+            if text and not text.isdigit() and not is_placeholder_workshop_title(text, wid):
+                return text
+        folder = Path(str(getattr(item, "path", "") or ""))
+        recovered = recover_local_title(folder, wid)
+        if recovered:
+            return recovered
+        manifest = _manifest_title(folder)
+        if manifest and not is_placeholder_workshop_title(manifest, wid):
+            return manifest
+        folder_name = _visible_text(folder.name)
+        if folder_name and not folder_name.isdigit():
+            return folder_name
+        return f"Workshop {wid}" if wid else "Workshop"
+
+    def _queue_display(self, item) -> dict:
+        """Queue card fields: title, then name, manifest, source folder, then Workshop id."""
+        wid = str(item.published_file_id)
+        recorded = (getattr(self, "_acf_baselines", {}) or {}).get(wid) or {}
+        meta = (getattr(self, "_cloud_details", {}) or {}).get(wid)
+        preview = ""
+        if meta is not None:
+            preview = str(getattr(meta, "preview_url", "") or "").strip()
+        title = self._queue_title(item, meta, recorded if isinstance(recorded, dict) else {})
+        folder_name = _visible_text(Path(str(getattr(item, "path", "") or "")).name)
+        return {
+            "id": wid,
+            "name": title,
+            "title": title,
+            "folder_name": "" if not folder_name or folder_name.isdigit() else folder_name,
+            "preview_url": preview,
+            "cover": str(recorded.get("cover") or "") if isinstance(recorded, dict) else "",
+            "internal_id": str(recorded.get("internal_id") or "") if isinstance(recorded, dict) else "",
+            "state": "queued",
+            "change": "update" if wid in getattr(self, "_force_overwrite_ids", set()) else "new",
+            "message": "等待队列中",
+            "bytes": primary_payload_signature(Path(item.path))[1],
+            "percent": 0,
+        }
+
+    def _mark_queue_item(self, workshop_id: str, state: str, message: str, *, percent: int | None = None) -> None:
+        with self._queue_guard():
+            for row in self.queue_items:
+                if str(row.get("id")) != str(workshop_id):
+                    continue
+                size = int(row.get("bytes") or 0)
+                if state in {"writing", "running"}:
+                    pct = 10 if percent is None else max(10, min(99, int(percent)))
+                    message = (
+                        f"归档写入中 · {pct}% · {format_byte_size(size)}"
+                        if size else f"归档写入中 · {pct}%"
+                    )
+                    row["state"] = "writing"
+                    row["percent"] = pct
+                elif state == "queued":
+                    row["state"] = "queued"
+                    row["percent"] = 0
+                    message = "等待队列中"
+                elif state == "paused":
+                    row["state"] = "paused"
+                else:
+                    row["state"] = state
+                    row["percent"] = 100 if percent is None else int(percent)
+                    if state in {"updated", "success"}:
+                        row["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+                row["message"] = message
+                return
+
+    def _note_write_progress(self, workshop_id: str, copied: int, total: int) -> None:
+        """Map bytes already copied onto the 10%–99% writing band."""
+        with self._queue_guard():
+            for row in self.queue_items:
+                if str(row.get("id")) != str(workshop_id):
+                    continue
+                row["copied"] = int(copied or 0)
+                if total:
+                    row["bytes"] = int(total)
+                break
+        ratio = 0.0 if not total else min(1.0, max(0.0, float(copied or 0) / float(total)))
+        percent = min(99, 10 + int(ratio * 89))
+        self._mark_queue_item(workshop_id, "writing", "归档写入中", percent=percent)
+
+    def _sync_queue_counts_locked(self) -> None:
+        stats = getattr(self, "queue_stats", None)
+        if not isinstance(stats, dict):
+            stats = {}
+            self.queue_stats = stats
+        active = [
+            row for row in self.queue_items
+            if str(row.get("state") or "") in {"queued", "writing", "running", "paused"}
+        ]
+        stats["due"] = len(active)
+        stats["done"] = len(getattr(self, "completed_items", []) or [])
+
+    def _complete_queue_item(
+        self,
+        workshop_id: str,
+        action: str,
+        *,
+        time_updated: int = 0,
+        source_mtime: int = 0,
+        managed_path: str = "",
+    ) -> None:
+        """Drop a finished archive write from the active queue into this round's changes."""
+        wid = str(workshop_id or "")
+        if not wid:
+            return
+        now = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        with self._queue_guard():
+            found = None
+            kept = []
+            for row in self.queue_items:
+                if found is None and str(row.get("id")) == wid:
+                    found = row
+                else:
+                    kept.append(row)
+            self.queue_items = kept
+            if found is None:
+                self._sync_queue_counts_locked()
+                return
+            kind = "UPDATED" if str(action or "").upper() == "UPDATED" else "ADDED"
+            title = str(found.get("name") or found.get("title") or f"Workshop {wid}")
+            size = int(found.get("bytes") or found.get("copied") or 0)
+            record = {
+                "workshop_id": wid,
+                "id": wid,
+                "title": title,
+                "name": title,
+                "cover_url": str(found.get("preview_url") or ""),
+                "preview_url": str(found.get("preview_url") or ""),
+                "cover_path": str(found.get("cover") or ""),
+                "cover": str(found.get("cover") or ""),
+                "action_type": kind,
+                "finished_at": now,
+                "size_bytes": size,
+                "bytes": size,
+                "internal_id": str(found.get("internal_id") or ""),
+                "state": "updated" if kind == "UPDATED" else "success",
+                "message": "已写入归档",
+            }
+            completed = getattr(self, "completed_items", None)
+            if not isinstance(completed, list):
+                completed = []
+                self.completed_items = completed
+            completed.append(record)
+            self._sync_queue_counts_locked()
+        try:
+            self._commit_finished_item(
+                wid,
+                int(time_updated or 0),
+                int(source_mtime or 0),
+                str(managed_path or ""),
+            )
+        except Exception:
+            logger.exception("workshop item commit failed for %s", wid)
+            with self._queue_guard():
+                if self.completed_items and str(self.completed_items[-1].get("workshop_id")) == wid:
+                    self.completed_items.pop()
+                if found is not None and all(str(row.get("id")) != wid for row in self.queue_items):
+                    self.queue_items.append(found)
+                self._sync_queue_counts_locked()
+            raise
+        if kind == "UPDATED":
+            self._mark_cloud_backup_outdated(wid)
+
+    def _mark_cloud_backup_outdated(self, workshop_id: str) -> None:
+        """After an archive update, keep the previous cloud fingerprint so backup can see it."""
+        resources = getattr(self, "resources", None)
+        if resources is None:
+            return
+        app_id = int(getattr(self, "_active_app_id", 0) or 0)
+        if app_id <= 0:
+            opts = getattr(self, "_active_options", None)
+            if opts is not None:
+                app_id = int(self._workshop_app_id(opts) or 0)
+        if app_id <= 0:
+            return
+        try:
+            from services.cloud_backup.freshness import note_local_archive_updated
+
+            note_local_archive_updated(resources, app_id, workshop_id)
+        except Exception:
+            logger.exception("cloud backup freshness was not updated for %s", workshop_id)
+
+    def _commit_finished_item(
+        self,
+        workshop_id: str,
+        time_updated: int,
+        source_mtime: int,
+        managed_path: str,
+    ) -> None:
+        """One transaction: this mod's synced status, timestamps, and the resume checkpoint."""
+        opts = getattr(self, "_active_options", None)
+        app_id = int(getattr(self, "_active_app_id", 0) or 0)
+        if app_id <= 0 and opts is not None:
+            app_id = self._workshop_app_id(opts)
+        if app_id <= 0 or getattr(self, "resources", None) is None:
+            return
+        database = self._sync_baseline_db()
+        if database is None or not hasattr(database, "commit_workshop_sync_item"):
+            return
+        with self._queue_guard():
+            pending = [
+                str(row.get("id"))
+                for row in self.queue_items
+                if row.get("state") in {"queued", "writing", "running", "paused"}
+            ]
+            done = [
+                str(row.get("workshop_id") or row.get("id") or "")
+                for row in self.completed_items
+            ]
+            changes = [dict(row) for row in self.completed_items]
+            stats = dict(self.queue_stats)
+        cancel = getattr(self, "_cancel", None)
+        pause = getattr(self, "_pause", None)
+        if cancel is not None and cancel.is_set():
+            checkpoint_state = "interrupted"
+        elif pause is not None and pause.is_set():
+            checkpoint_state = "paused"
+        else:
+            checkpoint_state = "running"
+        database.commit_workshop_sync_item(
+            app_id,
+            workshop_id,
+            time_updated=int(time_updated or 0),
+            source_mtime=int(source_mtime or 0),
+            managed_path=managed_path,
+            pending=pending,
+            done=[item for item in done if item],
+            changes=changes,
+            skipped=int(stats.get("skipped") or 0),
+            total=int(stats.get("subscribed") or 0),
+            message=str(stats.get("queue") or ""),
+            state=checkpoint_state,
+        )
+        recorded = (getattr(self, "_acf_baselines", {}) or {}).get(str(workshop_id))
+        if isinstance(recorded, dict) and int(time_updated or 0) > 0:
+            recorded["time_updated"] = int(time_updated)
+            if int(source_mtime or 0) > 0:
+                recorded["source_mtime"] = int(source_mtime)
+
+    def _drop_queue_item(self, workshop_id: str) -> None:
+        wid = str(workshop_id or "")
+        if not wid:
+            return
+        with self._queue_guard():
+            self.queue_items = [row for row in self.queue_items if str(row.get("id")) != wid]
+            self._sync_queue_counts_locked()
+
+    def export_queue_view(self) -> tuple[dict, list[dict], list[dict]]:
+        """Consistent snapshot for the acquisition poll."""
+        with self._queue_guard():
+            stats = dict(getattr(self, "queue_stats", {}) or {})
+            items = [dict(row) for row in (getattr(self, "queue_items", None) or [])]
+            done = [dict(row) for row in (getattr(self, "completed_items", None) or [])]
+        items.sort(key=lambda row: 0 if str(row.get("state") or "") in {"writing", "running"} else 1)
+        return stats, items, done
+
+    def _change_records(self) -> list[dict]:
+        """This round's added and updated mods. Skipped rows are not stored."""
+        done = list(getattr(self, "completed_items", None) or [])
+        if done:
+            return [dict(row) for row in done]
+        rows = []
+        for row in list(getattr(self, "queue_items", None) or []):
+            state = str(row.get("state") or "")
+            if state not in {"updated", "success"}:
+                continue
+            rows.append({
+                "workshop_id": str(row.get("id") or ""),
+                "title": str(row.get("name") or ""),
+                "cover_url": str(row.get("preview_url") or ""),
+                "cover_path": str(row.get("cover") or ""),
+                "action_type": "UPDATED" if state == "updated" else "ADDED",
+                "finished_at": str(row.get("finished_at") or ""),
+                "size_bytes": int(row.get("bytes") or 0),
+                "internal_id": str(row.get("internal_id") or ""),
+            })
+        return rows
+
+    def _write_checkpoint(self, opts: SyncOptions, state: str) -> None:
+        database = self._sync_baseline_db()
+        app_id = self._workshop_app_id(opts)
+        if database is None or app_id <= 0 or not hasattr(database, "save_workshop_sync_checkpoint"):
+            return
+        items = list(getattr(self, "queue_items", None) or [])
+        completed = list(getattr(self, "completed_items", None) or [])
+        pending = [
+            str(row.get("id"))
+            for row in items
+            if row.get("state") in {"queued", "writing", "running", "paused"}
+        ]
+        done = [str(row.get("workshop_id") or row.get("id") or "") for row in completed]
+        done = [item for item in done if item]
+        if not done:
+            done = [str(row.get("id")) for row in items if row.get("state") in {"updated", "success"}]
+        stats = getattr(self, "queue_stats", None) or {}
+        message = str(stats.get("queue") or "")
+        if state == "running" and not completed:
+            changes = []
+        else:
+            changes = self._change_records()
+            if state == "done":
+                message = str(getattr(self, "_round_summary", "") or message)
+        waiting = self._waiting_records()
+        if waiting:
+            changes = list(changes or []) + waiting
+        try:
+            database.save_workshop_sync_checkpoint(
+                app_id,
+                state=state,
+                total=int(stats.get("subscribed") or 0),
+                skipped=int(stats.get("skipped") or 0),
+                pending=pending,
+                done=done,
+                message=message,
+                changes=changes,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("workshop checkpoint write failed", exc_info=True)
+
+    def pause(self) -> None:
+        self._pause.set()
+        with self._queue_guard():
+            self.queue_stats = {**self.queue_stats, "queue": "已暂停"}
+
+    def resume_run(self) -> None:
+        self._pause.clear()
+        with self._queue_guard():
+            self.queue_stats = {**self.queue_stats, "queue": "同步中"}
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        self._pause.clear()
+        with self._queue_guard():
+            self.queue_stats = {**self.queue_stats, "queue": "已取消"}
+
+    def pause_item(self, workshop_id: str, paused: bool) -> None:
+        wid = str(workshop_id or "").strip()
+        if not wid:
+            return
+        if paused:
+            self._item_paused.add(wid)
+            self._mark_queue_item(wid, "paused", "已暂停")
+        else:
+            self._item_paused.discard(wid)
+            self._mark_queue_item(wid, "queued", "等待归档")
+
+    def _wait_if_paused(self, workshop_id: str) -> None:
+        while self._pause.is_set() or str(workshop_id) in self._item_paused:
+            if self._cancel.is_set():
+                raise SyncCancelled()
+            time.sleep(0.05)
+        if self._cancel.is_set():
+            raise SyncCancelled()
 
     def _build_existing_index(self) -> dict[str, Path]:
         """Map Steam Workshop ID → managed folder (sidecar only; never folder name)."""
@@ -1076,38 +2025,92 @@ class ModSyncService:
 
     def _fetch_source_timestamps_for_candidates(
         self,
-        skip_candidates: list[tuple],
+        subscribed: list[tuple],
         progress: ProgressCallback,
     ) -> dict[str, int | None]:
-        """Network fetch of Steam ``time_updated`` for mods that would otherwise skip."""
-        if not skip_candidates:
+        """Cloud GetPublishedFileDetails for every subscribed id, in posts of at most 100. No page scrape."""
+        if not subscribed:
             return {}
-        ids = [item.published_file_id for item, _ in skip_candidates]
+        ids = [item.published_file_id for item, _existing in subscribed]
         progress(
             "metadata",
             0,
             max(len(ids), 1),
             f"Checking Steam update timestamps for {len(ids)} mod(s)…",
         )
-
-        def _on_progress(done: int, total: int) -> None:
-            progress(
-                "metadata",
-                done,
-                total,
-                f"Fetching Steam timestamps {done}/{total}",
-            )
-
-        refreshed = self.client.refresh_details(ids, on_progress=_on_progress)
+        refreshed = self._cloud_time_batch(ids)
+        self._cloud_details = {str(meta.published_file_id): meta for meta in refreshed}
         out: dict[str, int | None] = {}
         for meta in refreshed:
-            if self.resources and (meta.fetch_error or int(meta.app_id or 0)!=self._active_app_id):
-                self._timestamp_failures[meta.published_file_id]=meta.fetch_error or 'Steam 来源 AppID 不匹配'
+            if meta.fetch_error:
+                self._timestamp_failures[meta.published_file_id] = meta.fetch_error
                 continue
-            ts = normalize_source_timestamp(meta.time_updated)
-            # Explicit API response with missing/zero time_updated → no mtime fallback.
-            out[meta.published_file_id] = ts
+            if self.resources and int(meta.app_id or 0) != self._active_app_id:
+                self._timestamp_failures[meta.published_file_id] = "Steam 来源 AppID 不匹配"
+                continue
+            # Explicit API response with missing/zero time_updated stays missing.
+            # A local .acf time is not a substitute for the cloud time.
+            out[meta.published_file_id] = normalize_source_timestamp(meta.time_updated)
         return out
+
+    def _cloud_time_batch(self, ids: list[str]) -> list[ModMetadata]:
+        """Cloud timestamps in posts of at most 100 ids. No page scrape."""
+        return self._post_details_chunks(ids, allow_refresh=True)
+
+    def _fetch_update_metadata(self, ids: list[str], on_progress) -> list[ModMetadata]:
+        """Metadata for mods already classified as new or updated. No page scrape."""
+        found = self._post_details_chunks(ids, allow_refresh=False, on_progress=on_progress)
+        if on_progress:
+            on_progress(len(ids), max(len(ids), 1))
+        return found
+
+    def _post_details_chunks(
+        self,
+        ids: list[str],
+        *,
+        allow_refresh: bool,
+        on_progress=None,
+    ) -> list[ModMetadata]:
+        chunks = [
+            ids[start:start + PUBLISHED_DETAILS_CHUNK]
+            for start in range(0, len(ids), PUBLISHED_DETAILS_CHUNK)
+        ]
+        if not chunks:
+            return []
+
+        def _one(chunk: list[str]) -> list[ModMetadata]:
+            fetch_once = getattr(type(self.client), "get_published_file_details_once", None)
+            try:
+                if callable(fetch_once):
+                    try:
+                        return list(self.client.get_published_file_details_once(
+                            chunk, timeout=8, localize=False
+                        ))
+                    except TypeError:
+                        return list(self.client.get_published_file_details_once(chunk, timeout=8))
+                if allow_refresh:
+                    return list(self.client.refresh_details(chunk))
+                return list(self.client.get_details_batch(chunk, on_progress=on_progress))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Steam details chunk failed: %s", exc)
+                return [
+                    ModMetadata(published_file_id=str(fid), fetch_error=str(exc))
+                    for fid in chunk
+                ]
+
+        if len(chunks) == 1:
+            return _one(chunks[0])
+        parts: list[list[ModMetadata] | None] = [None] * len(chunks)
+        workers = min(PUBLISHED_DETAILS_WORKERS, len(chunks))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_one, chunk): index for index, chunk in enumerate(chunks)}
+            for future in as_completed(futures):
+                index = futures[future]
+                parts[index] = future.result()
+        merged: list[ModMetadata] = []
+        for part in parts:
+            merged.extend(part or [])
+        return merged
 
     def _apply_source_timestamp_baseline(
         self,
@@ -1216,6 +2219,8 @@ class ModSyncService:
           - skipped_incomplete: reuse folder, still may need net fill
           - success: freshly copied (or overwritten)
         """
+        self._wait_if_paused(str(meta.published_file_id or ""))
+        wid = str(meta.published_file_id or "")
         if self.resources:
             hit = self.resources.db.find_mod_for_registration('steam', self._active_app_id, meta.published_file_id)
             if hit:
@@ -1283,10 +2288,12 @@ class ModSyncService:
                             "sidecar backup protect failed; refusing overwrite "
                             f"workspace_id={meta.published_file_id}"
                         )
+                    self._mark_queue_item(wid, "writing", "归档写入中", percent=10)
                     managed = self.files.copy_mod(
                         meta,
                         overwrite_existing=True,
                         destination=existing,
+                        on_bytes=lambda done, total, item_id=wid: self._note_write_progress(item_id, done, total),
                     )
                     managed = self._rename_numeric_if_needed(Path(managed), meta)
                     existing_index[meta.published_file_id] = managed
@@ -1298,7 +2305,12 @@ class ModSyncService:
                 outcome_hint = "skipped_incomplete"
                 backup_wins = False
             else:
-                managed = self.files.copy_mod(meta, overwrite_existing=False)
+                self._mark_queue_item(wid, "writing", "归档写入中", percent=10)
+                managed = self.files.copy_mod(
+                    meta,
+                    overwrite_existing=False,
+                    on_bytes=lambda done, total, item_id=wid: self._note_write_progress(item_id, done, total),
+                )
                 managed = self._rename_numeric_if_needed(Path(managed), meta)
                 existing_index[meta.published_file_id] = managed
                 backup_wins = True
@@ -1311,6 +2323,19 @@ class ModSyncService:
                 from services.info_sidecar import ensure_registration_info_proof
                 ensure_registration_info_proof(managed,hit.mod_id,db=self.resources.db)
         self._hydrate_managed_sidecar(meta, managed, backup_wins=backup_wins)
+        action = "UPDATED" if meta.published_file_id in self._force_overwrite_ids or wid in self._force_overwrite_ids else "ADDED"
+        cloud = (getattr(self, "_cloud_details", {}) or {}).get(wid)
+        stamp = normalize_source_timestamp(getattr(cloud, "time_updated", 0) if cloud is not None else 0)
+        if stamp is None:
+            stamp = normalize_source_timestamp(getattr(meta, "time_updated", 0)) or 0
+        source_mtime, _size = primary_payload_signature(Path(str(meta.source_path or "")))
+        self._complete_queue_item(
+            wid,
+            action,
+            time_updated=int(stamp or 0),
+            source_mtime=int(source_mtime or 0),
+            managed_path=str(managed),
+        )
         return outcome_hint, managed
 
     def _hydrate_managed_sidecar(

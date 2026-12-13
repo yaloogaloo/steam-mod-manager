@@ -45,15 +45,21 @@ def pick(bridge,request_id,action,args):
         bridge.response.emit(json.dumps({'request':request_id,'result':{'path':str(Path(chosen).resolve()) if chosen else '', 'cancelled':not bool(chosen)}}))
         return False
     title,filter=('更换封面','Images (*.png *.jpg *.jpeg *.jfif *.webp)') if action=='cover' else ('关联已有 Mod 的离线页面','HTML / MHTML (*.html *.htm *.mhtml *.mht)')
-    from services.importers.import_settings import resource_picker_directory,remember_resource_directory
-    chosen=host_ops.get().pick_open_file(title,filter,resource_picker_directory(bridge.resources))
+    from services.importers.import_settings import (
+        cover_picker_directory, remember_cover_directory, remember_resource_directory, resource_picker_directory,
+    )
+    start = cover_picker_directory(bridge.resources) if action=='cover' else resource_picker_directory(bridge.resources)
+    chosen=host_ops.get().pick_open_file(title,filter,start)
     bridge._command_asset(args)
     if not chosen:
         bridge._busy.discard(args['_busy_key'])
         bridge.response.emit(json.dumps({'request':request_id,'result':{'cancelled':True,'success':False}}))
         return False
     args['_selected_source']=str(bridge.resources.select_input(chosen))
-    remember_resource_directory(bridge.resources,chosen)
+    if action=='cover':
+        remember_cover_directory(bridge.resources,chosen)
+    else:
+        remember_resource_directory(bridge.resources,chosen)
     return True
 
 

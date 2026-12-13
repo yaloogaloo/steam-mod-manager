@@ -17,7 +17,7 @@ from tests.helpers.isolated_library_sandbox import seed_isolated_library
 
 def test_bundle_matches_qt_and_webview2_pages():
     manifest = bundle_manifest()
-    assert "app.js" in manifest["js"] and "custom_features.js" in manifest["js"]
+    assert "app.js" in manifest["js"] and "acquisition.js" in manifest["js"]
     qt = assemble_page(channel="qt")
     webview = assemble_page(channel="webview2")
     assert "QWebChannel" in qt
@@ -76,7 +76,7 @@ def test_named_pipe_current_user_loopback():
 
 def test_inventory_lists_required_bridge_surface():
     text = Path("desktop/webview2_host/BRIDGE_INVENTORY.json").read_text(encoding="utf-8")
-    for needle in ("request", "command", "acknowledge", "response", "deploy", "archive-start"):
+    for needle in ("request", "command", "acknowledge", "response", "deploy", "workshop-sync"):
         assert needle in text
 
 

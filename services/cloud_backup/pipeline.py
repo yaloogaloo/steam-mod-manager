@@ -13,15 +13,23 @@ import time
 from services.business_resources import checked_resource_path
 from services.mutation_context import assert_mutation_allowed
 
-from .archive_v2 import ArchiveError, build_archive, load_archive, restore_archive
+from .archive_v2 import ArchiveError, build_archive, load_archive, restore_archive, restore_scratch
 from .assets import inventory, stable_key
-from .batch_store import BLOCK_CODES, TASK_ERROR_CODES, BatchError
+from .batch_store import BLOCK_CODES, TASK_ERROR_CODES, BatchError, task_needs_rearchive
 from .cloud_auth import CloudAuthRequired, CloudCancelled, CloudError
 from .google_drive import RetryUpload
 from .repository_v2 import GameRepository, TransferBlocked, safe_drive_label
 
 
 log = logging.getLogger(__name__)
+
+
+def _failure_detail(exc):
+    code = str(getattr(exc, "code", "") or "")
+    text = " ".join(str(exc).split())
+    if not text or text == code:
+        return ""
+    return text
 
 
 def _block_code(error):
@@ -197,10 +205,12 @@ class GameBackupEngine:
                 if isinstance(exc, CloudCancelled) or _block_code(exc):
                     raise
                 code = getattr(exc, "code", "MOD_FAILED")
+                if code not in TASK_ERROR_CODES:
+                    code = "MOD_FAILED"
                 if code == "VERIFY_FAILED":
                     run.archive_record(task["task_id"], None, "INVALID")
                     self._remove_staging(self._local_archive_id(batch, task))
-                run.fail_task(task["task_id"], code if code in TASK_ERROR_CODES else "MOD_FAILED")
+                run.fail_task(task["task_id"], code, _failure_detail(exc))
         if not run.active:
             return
         run.begin_manifest()
@@ -243,17 +253,25 @@ class GameBackupEngine:
         # Verification is persisted before independently reading any sealed bytes.
         # New archives call on_verify after their .part write.
         sealed_path = checked_resource_path(self.work, self.work / f"{archive_id}.zip")
+        sealed = None
         if sealed_path.exists():
-            phase("VERIFYING")
             try:
+                if sealed_path.stat().st_size <= 0:
+                    raise ArchiveError("ARCHIVE_INVALID", "Sealed archive is empty.")
                 sealed = load_archive(self.work, archive_id, mod_uuid=task["mod_uuid"],
                                       cancelled=cancelled, **identity)
                 if sealed is None:
-                    raise ArchiveError("VERIFY_FAILED", "The sealed archive has no verified index.")
+                    raise ArchiveError("ARCHIVE_INVALID", "The sealed archive has no verified index.")
+            except CloudCancelled:
+                raise
             except ArchiveError:
+                # A zero-byte, corrupt, or ARCHIVE_INVALID cache must not fail
+                # the attempt. Drop it and pack again from the Mod directory.
                 run.archive_record(task_id, None, "INVALID")
                 self._remove_staging(archive_id)
-                raise
+                sealed = None
+        if sealed is not None:
+            phase("VERIFYING")
         else:
             mods = inventory(self.resources.db, self.library, app_id=batch["local_game_id"],
                              selected=(task["mod_uuid"],), cancelled=cancelled, for_archive=True)
@@ -265,6 +283,7 @@ class GameBackupEngine:
                                    on_verify=lambda: phase("VERIFYING"), **identity)
         run.archive_record(task_id, sealed)
         phase("UPLOADING")
+        from services.cloud_metadata_sync import metadata_yields_to_backup
         last_update = 0.0
         pending = 0
 
@@ -272,7 +291,7 @@ class GameBackupEngine:
             nonlocal last_update, pending
             pending = value
             now = time.monotonic()
-            if now - last_update >= 1 or value == sealed.archive_bytes:
+            if now - last_update >= 0.4 or value == sealed.archive_bytes:
                 run.progress(task_id, value)
                 last_update = now
 
@@ -281,11 +300,12 @@ class GameBackupEngine:
             phase("REMOTE_VERIFYING")
 
         try:
-            committed = remote.publish_mod(
-                task, sealed, on_remote_verify=remote_verifying,
-                on_commit=lambda: phase("COMMITTING"), progress=progress,
-                game_name=game_name, mod_name=mod_name,
-            )
+            with metadata_yields_to_backup():
+                committed = remote.publish_mod(
+                    task, sealed, on_remote_verify=remote_verifying,
+                    on_commit=lambda: phase("COMMITTING"), progress=progress,
+                    game_name=game_name, mod_name=mod_name,
+                )
         except CloudCancelled:
             if pending > 0:
                 try:
@@ -301,8 +321,27 @@ class GameBackupEngine:
             task_id, committed["receipt_id"], sealed.archive_sha256,
             archive_drive_id=committed.get("archive_id", ""),
         ) == "COMPLETED":
+            try:
+                from .freshness import record_backed_up_token
+                record_backed_up_token(self.resources, task["mod_id"])
+            except Exception:
+                log.exception("cloud backup fingerprint was not recorded for mod %s", task["mod_id"])
             if self._remove_staging(archive_id):
                 run.archive_record(task_id, None, "RELEASED")
+
+    def retry_failed(self, account, batch_id, *, task_ids=None):
+        """Queue failed tasks on the same path as a single-row retry.
+
+        ``ARCHIVE_INVALID`` and any other row that cannot reuse a sealed archive
+        drop their local cache first, then pack and upload again. A batch that
+        is already queued or running keeps that state and gains PENDING rows.
+        """
+        targets = self.store.failed_retry_targets(account, batch_id, task_ids)
+        batch = self.store.batch(batch_id)
+        for task in targets:
+            if task_needs_rearchive(task, archives_enabled=True):
+                self._remove_staging(self._local_archive_id(batch, task))
+        self.store.resume(account, batch_id, retry_failed=True, task_ids=task_ids)
 
     def _remove_staging(self, archive_id):
         removed = True
@@ -359,6 +398,48 @@ class GameBackupEngine:
         finally:
             self._clear_active_drive(drive)
             drive.session.close()
+
+    def open_completed_archive(self, account, mod_id, mod_uuid, mod_name):
+        """Download the newest sealed backup into a temp tree and yield it.
+
+        The caller deploys from the yielded directory. The tree is removed
+        afterwards, and ``.info`` is not written into that tree.
+        """
+        from contextlib import contextmanager
+        from tempfile import mkdtemp
+
+        ref = self.store.latest_completed_receipt(account, mod_uuid)
+        if not ref:
+            raise CloudError("该 Mod 没有可部署的云端归档。")
+
+        @contextmanager
+        def _open():
+            workspace = Path(mkdtemp(prefix=f"smm_deploy_{int(mod_id)}_", dir=self.work))
+            assert_mutation_allowed(workspace)
+            drive, remote = self._read_remote(account)
+            try:
+                staged = workspace / "archive.zip"
+                receipt = remote.download_version(
+                    ref["game_key"], mod_uuid, ref["version_ref"], staged,
+                )
+                archive = receipt["archive"]
+                payload = workspace / "payload"
+                payload.mkdir(parents=True, exist_ok=True)
+                target = payload / str(mod_name or mod_id)
+                restore_scratch(
+                    staged,
+                    archive["manifest"],
+                    target,
+                    expected_sha256=archive["sha256"],
+                    omit_metadata=True,
+                )
+                yield target
+            finally:
+                self._clear_active_drive(drive)
+                drive.session.close()
+                shutil.rmtree(workspace, ignore_errors=True)
+
+        return _open()
 
     def restore_version(self, account, game_key, mod_uuid, receipt_id, target):
         from .current_index import has_current

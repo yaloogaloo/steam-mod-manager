@@ -1,5 +1,5 @@
 let workbenchView='current',snapshotData=null,snapshotSelected=null,snapshotRead=0,snapshotBusy=false,snapshotEdit=null;
-function selectWorkbench(view){closeDeploymentInspector(false);if(typeof closeOrderMenus==='function')closeOrderMenus();workbenchView=view;$('current-deployment-view').hidden=view!=='current';$('snapshot-view').hidden=view!=='snapshots';$('current-deployment-tab').classList.toggle('active',view==='current');$('snapshot-tab').classList.toggle('active',view==='snapshots');refreshDeployment();}
+function selectWorkbench(view){closeDeploymentInspector(false);if(typeof closeOrderMenus==='function')closeOrderMenus();workbenchView=view;$('current-deployment-view').hidden=view!=='current';$('snapshot-view').hidden=view!=='snapshots';$('current-deployment-tab').classList.toggle('active',view==='current');$('snapshot-tab').classList.toggle('active',view==='snapshots');$('current-deployment-tab').setAttribute('aria-selected',view==='current'?'true':'false');$('snapshot-tab').setAttribute('aria-selected',view==='snapshots'?'true':'false');refreshDeployment();}
 $('current-deployment-tab').onclick=()=>selectWorkbench('current');
 $('snapshot-tab').onclick=()=>selectWorkbench('snapshots');
 
@@ -29,7 +29,7 @@ async function refreshSnapshots(){
   if(serial!==snapshotRead||game!==$('game').value||epoch!==S.epoch||S.space!=='deployment'||workbenchView!=='snapshots')return;
   snapshotData=data;document.querySelector('.breadcrumb').innerHTML='工作台 <span>/</span> 部署工作台';$('summary').textContent=`${data.current_count} 个已部署 Mod · ${data.records.length} 个快照`;
   $('snapshot-create').disabled=snapshotBusy||!data.enabled;$('snapshot-create').title=data.reason||'新建快照：保存当前已部署成员集合';
-  $('snapshot-list').innerHTML=data.records.map(r=>`<article class="snapshot-record ${r.id===snapshotSelected?'active':''}"><button type="button" data-snapshot-open="${r.id}"><strong>${escape(r.name)}</strong><small>${r.count} 个成员</small></button><div class="snapshot-record-actions"><button type="button" data-snapshot-rename="${r.id}" ${!data.enabled||snapshotBusy?'disabled':''}>重命名</button><button type="button" data-snapshot-delete="${r.id}" ${!data.enabled||snapshotBusy?'disabled':''}>删除</button><button type="button" class="snapshot-update-btn" data-snapshot-update="${r.id}" ${!data.enabled||snapshotBusy?'disabled':''}>更新</button></div></article>`).join('')||'<p class="quiet">还没有部署快照。保存当前成员集合，便于日后比较。</p>';
+  $('snapshot-list').innerHTML=data.records.map(r=>`<article class="snapshot-record ${r.id===snapshotSelected?'active':''}"><button type="button" data-snapshot-open="${r.id}"><strong>${escape(r.name)}</strong><small>${r.count} 个成员</small></button><div class="snapshot-record-actions"><button type="button" class="ghost" data-snapshot-rename="${r.id}" ${!data.enabled||snapshotBusy?'disabled':''}>重命名</button><button type="button" class="ghost" data-snapshot-update="${r.id}" ${!data.enabled||snapshotBusy?'disabled':''}>更新</button><button type="button" class="danger" data-snapshot-delete="${r.id}" ${!data.enabled||snapshotBusy?'disabled':''}>删除</button></div></article>`).join('')||'<p class="quiet">还没有部署快照。保存当前成员集合，便于日后比较。</p>';
   if(data.comparison){
    const counts=data.comparison.counts||{};
    const members=data.comparison.members||[];
@@ -37,7 +37,7 @@ async function refreshSnapshots(){
   }else{
    $('snapshot-comparison').innerHTML='<p class="quiet">选择一个快照，查看成员与当前部署的差异。</p>';
   }
- }catch(error){if(snapshotSelected!==null&&error.message.includes('快照不存在')&&serial===snapshotRead){snapshotSelected=null;return refreshSnapshots();}if(serial===snapshotRead&&game===$('game').value&&epoch===S.epoch)$('snapshot-status').textContent='读取失败：'+error.message;}
+ }catch(error){if(snapshotSelected!==null&&error.message.includes('快照不存在')&&serial===snapshotRead){snapshotSelected=null;return refreshSnapshots();}if(serial===snapshotRead&&game===$('game').value&&epoch===S.epoch){const text='读取失败：'+error.message;$('snapshot-status').textContent=text;window.SMM?.Toast?.show(text,'error',{key:'snapshot-status'});}}
 }
 
 function openSnapshotEditor(action,id=null){
@@ -85,6 +85,7 @@ $('snapshot-form').onsubmit=async event=>{
   if(context.game===$('game').value&&context.epoch===S.epoch){
    snapshotSelected=context.action==='snapshot-delete'?null:result.record_id;
    $('snapshot-status').textContent=result.message;
+   if (result.message) window.SMM?.Toast?.show(result.message, 'info', {key: 'snapshot-status'});
    $('snapshot-dialog').close();
   }
  }catch(error){if(context.game===$('game').value&&context.epoch===S.epoch)$('snapshot-error').textContent='操作失败：'+error.message;}

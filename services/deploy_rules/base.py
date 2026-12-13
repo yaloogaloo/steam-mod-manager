@@ -82,6 +82,7 @@ class DeployContext:
     # and are never copied into this overlay.
     extract_overlay_roots: tuple[Path, ...] = ()
     ownership_root: Path | None = None
+    db: Any = None
 
     def content_root(self) -> Path:
         """Directory whose files are copied (may be an extract staging folder)."""

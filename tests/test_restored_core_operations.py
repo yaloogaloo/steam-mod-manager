@@ -73,9 +73,8 @@ def test_create_game_and_source_actions(tmp_path):
         assert source_url(b,asset).startswith('https://steamcommunity.com/')
         policy=b.inspector_actions(asset,'')
         menu={a['id']:a for a in policy['menu']}
-        assert menu['open-source']['enabled'] and menu['cover']['enabled']
-        assert not menu['open-offline']['enabled']
-        assert menu['open-offline']['reason']=='未保存离线页面'
+        assert menu['open-source']['enabled'] and menu['open-source']['label']=='打开创意工坊网页'
+        assert 'open-offline' not in menu and 'cover' not in menu and 'tags' not in menu
     finally:b.shutdown();r.db.close()
 
 

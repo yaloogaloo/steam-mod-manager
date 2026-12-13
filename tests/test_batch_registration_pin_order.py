@@ -178,7 +178,9 @@ def _batch_register(
 
 @pytest.mark.timeout(240)
 def test_batch_registration_pins_all_new_mods_in_items_order(tmp_path, monkeypatch):
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
     root = tmp_path / "batch-pin"
     (root / "data").mkdir(parents=True)
     (root / "mod").mkdir()
@@ -271,7 +273,7 @@ def test_batch_registration_pins_all_new_mods_in_items_order(tmp_path, monkeypat
         # --- edit / refresh must not re-pin ---
         _js(window, "document.querySelector('[data-command=edit]').click()")
         _wait(window, "$('editor').open")
-        _js(window, "$('edit-name').value='已编辑卡片';$('edit-form').requestSubmit()")
+        _js(window, "$('edit-name').value='已编辑卡片';$('edit-name').dispatchEvent(new Event('input',{bubbles:true}));$('edit-form').requestSubmit()")
         _wait(window, "!$('editor').open&&!S.busy&&S.current&&S.current.name==='已编辑卡片'")
         edited = _sample(window)
         assert edited["order"] == order_after_batches
@@ -310,7 +312,44 @@ def test_batch_registration_pins_all_new_mods_in_items_order(tmp_path, monkeypat
         assert partial["current"] == middle
         assert set(partial["selected"]) == {old_ids[0], old_ids[2]}
     finally:
-        window.bridge.shutdown()
-        window.close()
-        app.processEvents()
-        db.close()
+        _release_library_window(window, db, app)
+
+
+def _release_library_window(window, database, app):
+    """Reuse the process QApplication and drop WebEngine and SQLite handles."""
+    from PySide6.QtCore import QUrl
+    application = app or QApplication.instance()
+    if window is not None:
+        try:
+            window.hide()
+        except RuntimeError:
+            window = None
+    if window is not None:
+        page = getattr(window, "page", None)
+        if page is not None:
+            try:
+                page.setUrl(QUrl("about:blank"))
+            except RuntimeError:
+                pass
+        bridge = getattr(window, "bridge", None)
+        if bridge is not None and application is not None:
+            for _ in range(20):
+                try:
+                    idle = bool(bridge.shutdown())
+                except RuntimeError:
+                    idle = True
+                application.processEvents()
+                if idle:
+                    break
+                QTest.qWait(50)
+        try:
+            window.close()
+            window.deleteLater()
+        except RuntimeError:
+            pass
+    if application is not None:
+        for _ in range(5):
+            application.processEvents()
+            QTest.qWait(10)
+    if database is not None:
+        database.close()

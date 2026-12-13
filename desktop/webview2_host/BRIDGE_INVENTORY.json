@@ -11,7 +11,8 @@
         "deployment", "deployment-snapshots", "registration-preview",
         "workshop-scan", "offline-preview", "game-config", "app-settings",
         "game-path-check", "mod-types", "asset-management", "conflict-report",
-        "batch-management", "deregister-preview", "archive-state", "cloud-state"
+        "batch-management", "deregister-preview", "cloud-state", "cloud-asset-states",
+        "detail-preview", "ensure-managed-files", "batch-share-preview"
       ]
     },
     "command": {
@@ -21,7 +22,7 @@
       "non_idempotent": [
         "deploy", "redeploy", "undeploy", "import-folder", "import-zip",
         "registration-save", "offline-register", "workshop-sync", "mod-deregister",
-        "archive-start", "content-add", "snapshot-save", "snapshot-delete", "cloud-command"
+        "content-add", "snapshot-save", "snapshot-delete", "cloud-command"
       ]
     },
     "acknowledge": {"args": ["request_id"], "async": false, "thread": "GUI"},
@@ -38,8 +39,6 @@
     "shell.open_path"
   ],
   "js_rpc_writable_true": [
-    "archive-reveal", "archive-save", "archive-stop", "archive-start", "archive-open",
-    "archive-pick-source", "archive-pick-output", "archive-pick-tool",
     "pick-offline-pages", "offline-register", "workshop-sync",
     "file-select", "pick-import-cover", "pick-import-offline", "pick-import-folder",
     "pick-import-zip", "content-cancel", "type-set", "type-create", "type-delete", "type-rename",

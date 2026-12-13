@@ -31,6 +31,10 @@ STEAM_PUBLISHED_FILE_DETAILS_URL = (
 STEAM_APPDETAILS_URL = "https://store.steampowered.com/api/appdetails"
 
 DEFAULT_BATCH_SIZE = 100
+# GetPublishedFileDetails posts stay at or below this. A few hundred ids
+# overflow a single response body.
+PUBLISHED_DETAILS_CHUNK = 100
+PUBLISHED_DETAILS_WORKERS = 3
 DEFAULT_TIMEOUT = 10
 DEFAULT_USER_AGENT = (
     "SteamModManager/0.1 (+https://github.com/local/steam-mod-manager; desktop)"
@@ -493,6 +497,64 @@ class SteamWorkshopClient:
             fetch_error="Empty response from Steam API",
         ) for mid in ids]
 
+    def get_published_file_details_once(
+        self,
+        published_file_ids: Sequence[str | int],
+        *,
+        timeout: float = 8,
+        localize: bool = False,
+    ) -> list[ModMetadata]:
+        """GetPublishedFileDetails for every id, in posts of at most 100.
+
+        A few hundred Workshop records do not fit in one response. Chunks run
+        with a small pool and are merged back into the caller's id order.
+        ``localize=False`` keeps this off the per-id community page fetch.
+        """
+        ids = [str(i).strip() for i in published_file_ids if str(i).strip()]
+        if not ids:
+            return []
+        chunks = [
+            ids[start:start + PUBLISHED_DETAILS_CHUNK]
+            for start in range(0, len(ids), PUBLISHED_DETAILS_CHUNK)
+        ]
+
+        def _post(chunk: list[str]) -> list[ModMetadata]:
+            return self._request_published_file_details(
+                chunk,
+                timeout=timeout,
+                disable_adapter_retries=True,
+                localize=localize,
+            )
+
+        if len(chunks) == 1:
+            parts = [_post(chunks[0])]
+        else:
+            parts = [None] * len(chunks)
+            workers = min(PUBLISHED_DETAILS_WORKERS, len(chunks))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(_post, chunk): index for index, chunk in enumerate(chunks)}
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        parts[index] = future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Steam details chunk %s failed: %s", index, exc)
+                        parts[index] = [
+                            ModMetadata(published_file_id=fid, fetch_error=str(exc))
+                            for fid in chunks[index]
+                        ]
+        by_id: dict[str, ModMetadata] = {}
+        for part in parts:
+            for meta in part or []:
+                by_id[str(meta.published_file_id)] = meta
+        return [
+            by_id.get(fid) or ModMetadata(
+                published_file_id=fid,
+                fetch_error="ID missing from Steam API response",
+            )
+            for fid in ids
+        ]
+
     def get_details_batch(
         self,
         published_file_ids: Sequence[str | int],
@@ -727,8 +789,8 @@ class SteamWorkshopClient:
                     blocks, total = [], 0
                     for block in response.iter_content(65536):
                         total += len(block)
-                        if total > 2 * 1024 * 1024:
-                            raise ValueError('Steam 元数据响应超过 2 MiB 限制')
+                        if total > 16 * 1024 * 1024:
+                            raise ValueError('Steam 元数据响应超过 16 MiB 限制')
                         blocks.append(block)
                     response._content = b''.join(blocks)
                     _scope.get().network.append({'url':url,'status':response.status_code,'bytes':total})
@@ -812,6 +874,7 @@ class SteamWorkshopClient:
         *,
         timeout: float | tuple[float, float] | None = None,
         disable_adapter_retries: bool = False,
+        localize: bool = True,
     ) -> list[ModMetadata]:
         form: dict[str, str | int] = {"itemcount": len(published_file_ids)}
         for index, file_id in enumerate(published_file_ids):
@@ -910,6 +973,8 @@ class SteamWorkshopClient:
                     fetch_error="ID missing from Steam API response",
                 )
             ordered.append(meta)
+        if not localize:
+            return ordered
         return self._prefer_schinese_text(ordered)
 
     def _prefer_schinese_text(

@@ -9,3 +9,15 @@ tests/bg3_sort_stage2_real_ui_gate.py
 tests/bg3_undeploy_order_real_gate.py
 tests/ck3_sort_mode_real_ui_gate.py
 tests/wh3_sort_identity_real_ui_gate.py
+# Temporary libraries use this filename under an explicit root. These files do not open the repository database.
+tests/test_cloud_backup.py
+tests/test_cyberpunk_2077_deploy.py
+tests/test_game_backup_pipeline.py
+tests/test_game_backup_scheduler.py
+tests/test_isolated_deploy.py
+tests/test_production_resources.py
+tests/test_restored_core_operations.py
+tests/test_web_bg3_projection.py
+tests/test_web_paradox_projection.py
+tests/helpers/offline_registration_case.py
+tests/helpers/p2_business_fixture.py

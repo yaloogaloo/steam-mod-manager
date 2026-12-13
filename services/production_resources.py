@@ -235,7 +235,32 @@ class ProductionResources(BusinessResources):
         with self._input_lock:
             for root in self._inputs:
                 if path.resolve().is_relative_to(root):return checked_resource_path(root,path)
+        if self._admits_workshop_manifest(path):
+            return path.resolve()
         raise PermissionError('资源不属于已配置的生产目录或明确选择的输入：'+str(path))
+
+    def _admits_workshop_manifest(self, path: Path) -> bool:
+        """The Steam manifest sits beside ``content/``, not inside the content directory."""
+        name = path.name
+        prefix, suffix = "appworkshop_", ".acf"
+        if not (name.startswith(prefix) and name.endswith(suffix)):
+            return False
+        app = name[len(prefix):-len(suffix)]
+        if not app.isdigit():
+            return False
+        resolved = path.resolve()
+        for game in self._games():
+            if game is None:
+                continue
+            raw = str(getattr(game, "workshop_path", "") or "").strip()
+            if not raw:
+                continue
+            content = Path(raw).resolve()
+            if content.name != app or content.parent.name != "content":
+                continue
+            if resolved == content.parent.parent / name:
+                return True
+        return False
 
     def validate_write(self, value):
         path=self.validate(value)

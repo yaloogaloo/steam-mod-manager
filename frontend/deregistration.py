@@ -38,5 +38,5 @@ def execute(bridge,args):
         result=ModRegistrationRemovalService(db=bridge.adapter.db).remove_mod_registration(asset.mod_pk,cleanup_resources=bridge.resources if cleanup else None)
         if not result.success:raise RuntimeError(result.error or '注销失败')
         return {'success':True,'internal_id':asset.internal_id,'game':str(args['game']),
-                'message':('已注销并清理独占归档；共享 CAS、外部备份、Workshop 和游戏文件未清理。' if cleanup else '已从 SMM 注销；本地归档、CAS、备份和 Workshop 订阅文件均保留。'),
+                'message':('已从 SMM 注销，并删除了仅属于这个 Mod 的本地副本。共用备份、创意工坊订阅和游戏目录里的文件都还在。' if cleanup else '已从 SMM 注销。这个 Mod 的本地文件、备份和创意工坊订阅都还保留着。'),
                 'removed_files':result.details.get('removed_files',[])}

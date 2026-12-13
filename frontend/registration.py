@@ -228,6 +228,8 @@ def rescan(bridge,asset,path):
     if actual!=status:raise RuntimeError('内容识别结果未成功持久化')
     from services.size_observation import note_mod_size_ready
     note_mod_size_ready(asset.mod_pk,path,force=True)
+    from services.cloud_backup.freshness import mark_local_content_changed
+    mark_local_content_changed(bridge.adapter.db, bridge.resources.path('mod'), asset.mod_pk)
     return status
 
 
@@ -253,6 +255,8 @@ def _execute(bridge,action,args):
                     provider.complete_import(asset.internal_id)
                 elif action == 'cloud-replace-zip':
                     provider.replace_zip(asset.internal_id, incoming(r, args['_selected_source']))
+                    from services.cloud_backup.freshness import mark_local_content_changed
+                    mark_local_content_changed(db, r.path('mod'), asset.mod_pk)
                 elif action == 'cloud-sync-workspace':
                     from services.cloud_backup.current_index import entry
                     indexed = entry(db, asset.internal_id) or {}

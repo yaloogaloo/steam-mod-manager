@@ -13,9 +13,6 @@ from services.mutation_context import (
     reset_mutation_context,
     suspend_mutation_context,
 )
-from tests.diagnostics.run_transient_popup_forensic import (
-    require_temporary_roots,
-)
 
 
 def _png(folder: Path) -> Path:
@@ -79,17 +76,3 @@ def test_outside_temp_root_is_refused(tmp_path: Path) -> None:
         import shutil
 
         shutil.rmtree(outside, ignore_errors=True)
-
-
-def test_diagnostic_cannot_fallback_to_real_mod(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("FORENSIC_FIXTURE_ROOT", raising=False)
-    monkeypatch.delenv("FORENSIC_DATA_ROOT", raising=False)
-    with pytest.raises(MutationBoundaryError):
-        require_temporary_roots()
-    source = Path("tests/diagnostics/run_transient_popup_forensic.py").read_text(
-        encoding="utf-8"
-    )
-    assert "_pick_steam_card" not in source
-    assert "default_mod_library()" not in source

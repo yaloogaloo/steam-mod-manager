@@ -22,8 +22,6 @@ RUNTIME = PAYLOAD / "SmmRuntime.exe"
 HOST = PAYLOAD / "SmmDesktop.exe"
 EVIDENCE = OUT / "evidence"
 PRODUCTION_DB = (REPO / "data" / "mod_manager.db").resolve()
-BC = Path(r"D:\Software\Bandzip\bc.exe")
-
 
 def test_qt_entry_unchanged():
     main = (REPO / "main.py").read_text(encoding="utf-8")
@@ -118,40 +116,7 @@ def test_packaged_runtime_named_pipe_library_deploy(tmp_path):
             "workshop_id": "990701", "title": "Actual imported Mod",
         })
         assert imported.get("result", {}).get("state") == "success", imported
-        archive = {"status": "NOT TESTED"}
-        if BC.is_file():
-            _command(backend, "archive-save", {
-                "game": "42",
-                "source_dir": str(fixture["archive_source"]),
-                "output_dir": str(fixture["archive_out"]),
-                "tool_path": str(BC),
-                "format": "7z",
-                "level": 1,
-                "open_output": False,
-            })
-            started = _command(backend, "archive-start", {
-                "game": "42",
-                "source_dir": str(fixture["archive_source"]),
-                "output_dir": str(fixture["archive_out"]),
-                "tool_path": str(BC),
-                "format": "7z",
-                "level": 1,
-                "open_output": False,
-            })
-            assert started["result"]["started"] is True, started
-            deadline = __import__("time").time() + 90
-            last = None
-            while __import__("time").time() < deadline:
-                last = _request(backend, "archive-state", {"game": 42, "page": 0})
-                if not last["result"].get("running"):
-                    break
-                __import__("time").sleep(0.15)
-            assert last and not last["result"].get("running"), last
-            archive = last["result"]
-            assert list(fixture["archive_out"].glob("*.7z"))
-        else:
-            archive = {"status": "BLOCKED", "reason": "Bandizip bc.exe missing"}
-        evidence["archive"] = archive
+        evidence["archive"] = {"status": "REMOVED", "reason": "自定义功能归档页已下线"}
         log = (root / "ipc-backend.log").read_text(encoding="utf-8")
         assert "writable=True production=False" in log
         assert str(PRODUCTION_DB) not in log

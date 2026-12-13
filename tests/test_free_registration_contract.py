@@ -206,7 +206,7 @@ def test_qt_card_controls_keep_selection_favorite_and_virtual_state_separate(reg
         js("window.addEventListener('unhandledrejection',e=>window.__testError=String(e.reason?.stack||e.reason));$('game').value='1142710';load()")
         wait('S.assets.length===3&&!S.busy&&document.querySelectorAll(".card").length>0')
         dimensions=json.loads(js("JSON.stringify([...document.querySelector('.card').querySelectorAll('.check,.cover-star')].map(e=>({w:e.offsetWidth,h:e.offsetHeight,top:getComputedStyle(e).top,radius:getComputedStyle(e).borderRadius})))"))
-        assert dimensions==[{'w':32,'h':32,'top':'9px','radius':'8px'}]*2
+        assert dimensions==[{'w':24,'h':24,'top':'8px','radius':'6px'}]*2
         token=js("document.querySelector('.card').dataset.token")
         initial=js('S.rows[0].favorite')
         js("document.querySelector('.check').click()")

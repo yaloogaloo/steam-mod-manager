@@ -6,14 +6,74 @@ import json
 import logging
 import os
 import shutil
+import stat
+import sys
 import zipfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from core.models import ModMetadata
 from core.sanitize import sanitize_folder_name, unique_destination
 
 logger = logging.getLogger(__name__)
+
+
+class ArchiveTreeLocked(OSError):
+    """A tree delete still failed after the read-only bit was cleared."""
+
+    def __init__(self, path: Path | str, cause: BaseException | None = None) -> None:
+        super().__init__("本地文件正被其他程序占用，暂时无法删除。可以改为「仅注销，保留本地文件」。")
+        self.filename = str(path)
+        self.cause_error = cause
+
+    def __str__(self) -> str:
+        return self.args[0]
+
+
+def _access_denied(error: BaseException) -> bool:
+    if isinstance(error, PermissionError):
+        return True
+    if getattr(error, "winerror", None) in (5, 32):
+        return True
+    if getattr(error, "errno", None) in (1, 13):
+        return True
+    text = str(error).lower()
+    return "access is denied" in text or "winerror 5" in text or "拒绝访问" in text
+
+
+def remove_directory_tree(path: Path | str) -> None:
+    """Delete a directory, clearing Windows read-only (WinError 5) before retry.
+
+    A file that is still locked by another process raises ``ArchiveTreeLocked``
+    with a player-facing message and no traceback.
+    """
+    target = Path(path)
+
+    def _retry(func, failed, error: BaseException) -> None:
+        if isinstance(error, ArchiveTreeLocked) or not _access_denied(error):
+            raise error
+        try:
+            os.chmod(failed, stat.S_IWRITE)
+            func(failed)
+        except OSError as retry:
+            logger.warning("directory delete still blocked at %s: %s", failed, retry)
+            raise ArchiveTreeLocked(failed, retry) from retry
+
+    def _onerror(func, failed, exc_info) -> None:
+        _retry(func, failed, exc_info[1])
+
+    def _onexc(func, failed, error: BaseException) -> None:
+        _retry(func, failed, error)
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(target, onexc=_onexc)
+        else:
+            shutil.rmtree(target, onerror=_onerror)
+    except ArchiveTreeLocked:
+        raise
+    except PermissionError as exc:
+        raise ArchiveTreeLocked(target, exc) from exc
 
 
 def _resolve_mod_pk_for_metadata(metadata: ModMetadata | None) -> str:
@@ -262,11 +322,43 @@ class ModFileManager:
         game_dir.mkdir(parents=True, exist_ok=True)
 
         safe_mod = self.mod_folder_name(metadata)
+        reused = self._registered_folder(game_dir, safe_mod, metadata)
+        if reused is not None:
+            return reused
         return unique_destination(
             game_dir,
             safe_mod,
             published_file_id=metadata.published_file_id,
         )
+
+    @staticmethod
+    def _registered_folder(game_dir: Path, folder_name: str, metadata: ModMetadata) -> Path | None:
+        """Reuse the folder that already belongs to this Mod.
+
+        ``unique_destination`` otherwise creates ``Title_<workshop id>`` beside
+        an existing ``Title`` folder for the same workshop item.
+        """
+        workshop = str(metadata.published_file_id or "").strip()
+        internal = str(metadata.entity_internal_id() or "").strip()
+        if not workshop and not internal:
+            return None
+        names = [folder_name]
+        if workshop:
+            names.append(f"{folder_name}_{workshop}")
+        for name in names:
+            folder = game_dir / name
+            if folder.is_dir() and ModFileManager._folder_is_same_mod(folder, workshop, internal):
+                return folder
+        return None
+
+    @staticmethod
+    def _folder_is_same_mod(folder: Path, workshop: str, internal: str) -> bool:
+        raw = read_info_metadata_dict(folder) or {}
+        found_workshop = str(raw.get("published_file_id") or raw.get("workspace_id") or "").strip()
+        found_internal = str(raw.get("internal_id") or "").strip()
+        if workshop and found_workshop == workshop:
+            return True
+        return bool(internal and found_internal == internal)
 
     def migrate_numeric_mod_folders(self) -> list[tuple[Path, Path]]:
         """
@@ -386,6 +478,7 @@ class ModFileManager:
         overwrite_existing: bool = False,
         destination: Path | None = None,
         ignore_files: list[Path] | tuple[Path, ...] | None = None,
+        on_bytes: Callable[[int, int], None] | None = None,
     ) -> Path:
         """
         Copy the source Mod folder into the target library.
@@ -410,7 +503,7 @@ class ModFileManager:
                 metadata.managed_path = str(dest)
                 logger.info("Destination already exists, reusing: %s", dest)
                 return dest
-            shutil.rmtree(dest)
+            remove_directory_tree(dest)
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         ignore_resolved: set[Path] = set()
@@ -435,7 +528,34 @@ class ModFileManager:
                     skipped.add(name)
             return skipped
 
-        shutil.copytree(source, dest, ignore=_ignore if ignore_resolved else None)
+        ignore = _ignore if ignore_resolved else None
+        if on_bytes is None:
+            shutil.copytree(source, dest, ignore=ignore)
+        else:
+            total = 0
+            for dirpath, _dirnames, filenames in os.walk(source):
+                for filename in filenames:
+                    try:
+                        total += os.path.getsize(Path(dirpath) / filename)
+                    except OSError:
+                        continue
+            copied = 0
+
+            def _copy(src: str, dst: str, *, follow_symlinks: bool = True) -> str:
+                nonlocal copied
+                shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
+                try:
+                    size = os.path.getsize(src)
+                except OSError:
+                    size = 0
+                copied += int(size or 0)
+                try:
+                    on_bytes(copied, total)
+                except Exception:
+                    logger.debug("copy progress callback failed", exc_info=True)
+                return dst
+
+            shutil.copytree(source, dest, ignore=ignore, copy_function=_copy)
         metadata.managed_path = str(dest)
         logger.info(
             "Copied mod %s -> %s",

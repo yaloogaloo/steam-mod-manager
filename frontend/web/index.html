@@ -1,32 +1,122 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' qrc:; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' qrc:; style-src 'unsafe-inline'; img-src data: https://*.steamstatic.com https://*.akamaihd.net https://*.steamusercontent.com; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>SMM 资产库</title><style>/*STYLE*/</style></head><body>
 <div class="workbench" id="app">
  <nav class="rail" aria-label="主导航"><div class="brand"><span class="brand-mark">S</span><div>SMM<small>MOD WORKBENCH</small></div></div>
  <div class="nav-label">工作台</div><button class="nav-item active" id="library-nav"><span data-icon="grid"></span>资产库</button>
- <div class="nav-label other">其他工作区</div><button class="nav-item" id="deployment-nav"><span data-icon="layers"></span>部署工作台</button><button class="nav-item" id="acquisition-nav"><span data-icon="download"></span>获取与同步</button><button class="nav-item" id="custom-nav" title="自定义功能"><span data-icon="archive"></span>自定义功能</button>
+ <div class="nav-label other">其他工作区</div><button class="nav-item" id="deployment-nav"><span data-icon="layers"></span>部署工作台</button><button class="nav-item" id="acquisition-nav"><span data-icon="download"></span>获取与同步</button>
  <button class="nav-item" id="cloud-nav"><span data-icon="upload"></span>云端备份</button>
  <p class="rail-note">只读预览开放资产浏览。<br>业务操作请使用旧版。</p><div class="rail-bottom"><button id="app-settings" class="nav-item" title="应用设置"><span data-icon="settings"></span>设置</button><div id="connection-status"><span class="live-dot"></span>本地资产 · 安全只读<small>WEBENGINE PREVIEW</small></div></div></nav>
- <div id="library-filter-menu" class="floating-menu library-filter-menu" popover><label>来源平台<select id="platform" aria-label="来源平台"><option value="">全部来源</option></select></label><button id="platform-clear">清除来源筛选</button></div><div id="inspector-type-menu" class="floating-menu file-type-menu mod-type-menu" popover="manual" role="listbox" aria-label="Mod 类型" tabindex="-1"></div><div id="batch-type-menu" class="floating-menu file-type-menu mod-type-menu" popover="manual" role="listbox" aria-label="批量设置 Mod 类型" tabindex="-1"></div><main><header class="topbar"><span class="breadcrumb">工作台 <span>/</span> 资产库</span><div class="game-control"><span data-icon="game"></span><select id="game" aria-label="选择游戏" hidden></select><button id="game-picker" class="game-picker" role="combobox" aria-label="选择游戏" aria-haspopup="listbox" aria-expanded="false" aria-controls="game-menu"><span id="game-picker-label">正在读取游戏…</span><span data-icon="chevron-down"></span></button></div><button id="game-settings" hidden>管理当前游戏</button><span class="mode"><span class="live-dot"></span>只读模式</span></header>
- <section class="page-heading"><div><span class="eyebrow">YOUR MOD LIBRARY</span><h1>资产库</h1><p id="summary">正在连接本地数据库…</p></div><div class="header-actions"><button id="library-add" class="primary">添加 Mod</button><button id="refresh"><span data-icon="refresh"></span>刷新</button><span class="readonly-note">导入与部署在此模式下不可用</span></div></section>
- <div class="browse-tabs" role="tablist"><button class="tab active" data-browse="all">全部资产 <span id="all-count">—</span></button><button class="tab" data-browse="favorite">收藏 <span id="fav-count">—</span></button><button class="tab" data-browse="collections">合集 <span id="collection-count">—</span></button><span id="results" role="status" class="filter-count" hidden></span><span id="selection-tools" hidden><b id="selected-count"></b><button id="batch-type" aria-haspopup="listbox" aria-controls="batch-type-menu" aria-expanded="false">设置类型</button><button id="batch-edit">批量编辑</button><button id="select-all">全选结果</button><button id="clear-selection">清除勾选</button></span></div>
- <div class="querybar"><div class="search-field"><span data-icon="search"></span><input id="search" placeholder="搜索名称、备注、标签或来源 ID" aria-label="搜索资产"><button id="clear-search" aria-label="清除搜索">×</button></div><select id="status" aria-label="部署状态"><option value="all">全部状态</option><option value="deployed">已部署</option><option value="undeployed">未部署</option><option value="content_missing">内容缺失</option><option value="disabled">已禁用</option></select><select id="type" aria-label="类型"><option value="">全部类型</option></select><select id="collection" hidden aria-label="合集"></select><select id="library-sort" aria-label="资产排序"><option value="mtime">最近修改</option><option value="name">名称</option><option value="size">大小</option></select><button id="library-filters" class="library-filter-button" title="来源筛选" aria-label="来源筛选" aria-expanded="false" aria-controls="library-filter-menu"><span data-icon="filter"></span></button><div class="density"><button id="standard" class="active" title="标准密度" aria-label="标准密度"><span data-icon="grid"></span></button><button id="compact" title="紧凑密度" aria-label="紧凑密度"><span data-icon="dense"></span></button></div></div>
- <section id="deployment-space" hidden><div class="workbench-tabs"><button id="current-deployment-tab" class="active">当前部署</button><button id="snapshot-tab">部署快照</button></div><div id="current-deployment-view"><div class="deployment-heading"><div><h2>已部署 Mod · 加载顺序</h2><p id="deployment-caption" class="quiet"></p></div><div class="deployment-heading-actions"><span id="order-save-status" class="order-save-status" data-state="idle" role="status" aria-live="polite"></span><button type="button" id="order-rules-toggle" class="order-rules-toggle" popovertarget="order-rules-panel" aria-haspopup="dialog">规则与诊断</button><button id="order-retry" type="button">重试游戏投影</button></div></div><div class="order-toolbar" id="order-toolbar" hidden><label class="order-search-field"><span data-icon="search"></span><input id="order-search" type="search" placeholder="搜索并定位 Mod…" autocomplete="off" spellcheck="false" aria-label="搜索并定位已部署 Mod"><button type="button" id="order-search-clear" class="order-search-clear" aria-label="清除搜索" hidden>×</button></label><div class="order-search-nav"><button type="button" id="order-search-prev" aria-label="上一个匹配" disabled>上一个</button><button type="button" id="order-search-next" aria-label="下一个匹配" disabled>下一个</button><span id="order-search-count" class="quiet" aria-live="polite"></span></div></div><p id="deployment-status" role="status" hidden></p><div class="deployment-body"><div id="deployment-list" role="list" aria-label="已部署 Mod 加载顺序"></div><div id="deployment-aside"><aside class="deployment-help" id="deployment-help-panel"><h3>按游戏规则即时保存</h3><p>拖动把手，或使用上移、下移。只调整当前游戏已部署 Mod 的顺序。</p><p>缺失的外部包仍保留为已部署成员；无法解析的资源会显示警告。</p><p id="deployment-paths-inline" class="deployment-paths-inline"></p></aside><aside id="deployment-inspector" aria-label="Mod 详情侧栏" hidden></aside></div></div></div><div id="snapshot-view" hidden><div class="deployment-heading"><div><h2>部署快照</h2><p class="quiet">保存成员集合，比较当前部署；不包含顺序，不执行部署或恢复。</p></div><button id="snapshot-create" class="primary">保存当前快照</button></div><p id="snapshot-status" role="status"></p><div class="snapshot-body"><div class="snapshot-sidebar"><div id="snapshot-list"></div><div class="snapshot-legend" aria-label="状态说明"><span class="snapshot-legend-item"><i class="snapshot-dot normal" aria-hidden="true"></i>正常</span><span class="snapshot-legend-item"><i class="snapshot-dot missing" aria-hidden="true"></i>缺失部署</span><span class="snapshot-legend-item"><i class="snapshot-dot extra" aria-hidden="true"></i>额外部署</span></div></div><div class="snapshot-content"><div id="snapshot-comparison"></div><div id="snapshot-detail-slot" hidden></div></div></div></div></section>
-  <section id="custom-space" hidden><div class="custom-tabs" role="tablist"><button type="button" class="custom-tab active">Mod 归档压缩</button></div><div class="custom-split"><section class="custom-panel custom-settings" aria-label="压缩设置"><div class="custom-settings-body"><div class="custom-tool-head"><h2>Mod 归档压缩</h2><p class="quiet custom-tool-summary">将源目录中已注册的 Mod 文件夹增量归档为 7z；未变化且归档有效时自动跳过。</p><p class="quiet archive-scope-note">压缩源目录以本页手动选择为准，不随当前游戏库路径自动切换。</p><details class="archive-help"><summary>规则与风险说明</summary><p class="quiet">第一次执行会为源目录下每个已注册 Mod 生成一个 7z。之后只压缩新增、内容变化，或归档缺失/损坏的项。</p><p class="quiet">变更检测使用内容校验缓存。路径、大小和修改时间都没变时复用已缓存哈希；修改时间变了会重新计算。此模式不能发现大小和修改时间都没变、但字节被改写的极端情况。</p></details></div><h2>压缩设置</h2><label>源目录<div class="org-input-row"><input id="archive-source" spellcheck="false"><button type="button" id="archive-source-pick">选择目录</button></div></label><label>压缩输出目录<div class="org-input-row"><input id="archive-output" spellcheck="false"><button type="button" id="archive-output-pick">选择目录</button></div></label><div class="archive-settings-grid"><label>压缩格式<input id="archive-format" value="7z" disabled></label><label>压缩级别<input id="archive-level" type="number" min="0" max="9" step="1" value="9"></label><label>压缩工具<input id="archive-tool-name" value="Bandizip" disabled></label></div><details class="archive-advanced"><summary>高级配置 · 工具路径与完成后行为</summary><label>工具可执行文件<div class="org-input-row"><input id="archive-tool" spellcheck="false"><button type="button" id="archive-tool-pick">选择文件</button></div></label><label class="archive-check"><input id="archive-open" type="checkbox">完成后打开输出目录</label></details><p id="archive-settings-scroll-hint" class="quiet archive-settings-scroll-hint" hidden>向下滚动可查看更多设置</p></div><div class="archive-actions"><button type="button" id="archive-start" class="primary">开始压缩</button><button type="button" id="archive-save">保存默认设置</button></div></section><section class="custom-panel custom-records" aria-label="压缩记录"><div class="archive-record-head"><h2>压缩记录</h2><button type="button" id="archive-refresh">刷新</button></div><div class="archive-stats"><div><b id="archive-total">0</b><span>总记录数</span></div><div><b id="archive-compressed">0</b><span>已压缩</span></div><div><b id="archive-skipped">0</b><span>本轮跳过（未变化）</span></div><div><b id="archive-failed">0</b><span>本轮失败</span></div></div><div class="archive-table-wrap"><table class="archive-table"><thead><tr><th>时间</th><th>Mod 名称</th><th>状态</th><th>类型</th><th>归档大小</th><th>操作</th></tr></thead><tbody id="archive-rows"></tbody></table></div><div class="archive-pages"><button type="button" id="archive-prev">上一页</button><span id="archive-page"></span><button type="button" id="archive-next">下一页</button></div></section></div><section class="custom-log-panel" data-state="idle" aria-label="执行日志"><div class="archive-record-head"><h2>执行日志</h2><p id="archive-progress" role="status"></p></div><div id="archive-log"></div></section></section>
- <section id="acquisition-space" hidden><div class="acquisition-forms"><form id="sync-form"><h2>同步 Steam 创意工坊</h2><p id="sync-note" class="quiet"></p><p class="sync-source" id="workshop-source"></p><div class="sync-actions"><button id="sync-start" class="primary">扫描并同步全部 Mod</button><button type="button" id="sync-game-settings">管理来源目录</button></div></form><section class="registration-entry"><h2>添加与注册 Mod</h2><p class="quiet">从来源 URL、离线页面或本地内容登记身份；本体归档另确认。</p><div class="registration-entry-actions"><button id="acquisition-add" type="button">添加 Mod</button><button id="batch-share-open" type="button">批量注册</button></div></section></div><p id="acquisition-message" role="status"></p><div class="acquisition-tasks-head"><h2>最近任务</h2></div><div id="acquisition-tasks" class="acquisition-tasks" data-empty="true"></div></section>
- <section id="cloud-space" hidden aria-label="云端备份">
-  <div class="cloud-page-head">
-   <h2>云端备份</h2>
-   <p>管理游戏 Mod 的云端备份，保证数据安全，支持完整备份与增量备份</p>
+ <div id="library-filter-menu" class="floating-menu library-filter-menu" popover><label>来源平台<select id="platform" aria-label="来源平台"><option value="">全部来源</option></select></label><button id="platform-clear">清除来源筛选</button></div><div id="inspector-type-menu" class="floating-menu file-type-menu mod-type-menu" popover="manual" role="listbox" aria-label="Mod 类型" tabindex="-1"></div><div id="batch-type-menu" class="floating-menu file-type-menu mod-type-menu" popover="manual" role="listbox" aria-label="批量设置 Mod 类型" tabindex="-1"></div><main><header class="topbar"><div class="topbar-title"><h1>资产库</h1><p id="summary" class="topbar-summary">正在连接本地数据库…</p></div><span class="breadcrumb" hidden>工作台 <span>/</span> 资产库</span><div class="game-control"><select id="game" aria-label="选择游戏" hidden></select><button id="game-picker" class="game-picker" role="combobox" aria-label="选择游戏" aria-haspopup="listbox" aria-expanded="false" aria-controls="game-menu"><span id="game-picker-cover" class="game-thumb-slot"></span><span id="game-picker-label">正在读取游戏…</span><span data-icon="chevron-down"></span></button><button id="workspace-refresh" class="icon-button" type="button" title="刷新" aria-label="刷新" hidden><span data-icon="refresh"></span></button></div><button id="game-settings" hidden>管理当前游戏</button><span class="mode"><span class="live-dot"></span>只读模式</span></header>
+ <section class="page-heading" hidden><span class="eyebrow"></span></section>
+ <div class="browse-tabs" role="tablist"><button class="tab smm-tab active" data-browse="all">全部资产 <span id="all-count">—</span></button><button class="tab smm-tab" data-browse="favorite">收藏 <span id="fav-count">—</span></button><button class="tab smm-tab" data-browse="collections">合集 <span id="collection-count">—</span></button><span id="results" role="status" class="filter-count" hidden></span><span id="selection-tools" hidden><b id="selected-count"></b><button id="batch-deploy" type="button">批量部署</button><button id="batch-type" type="button" aria-haspopup="listbox" aria-controls="batch-type-menu" aria-expanded="false">设置类型</button><button id="batch-edit" type="button">管理标签</button><button id="batch-deregister" type="button" class="danger smm-btn-danger">批量注销</button><button id="select-all" type="button">全选结果</button><button id="clear-selection" type="button" class="ghost">取消全选</button></span><span class="browse-tab-actions"><button id="library-add" class="primary" type="button">+ 添加 Mod</button><button id="refresh" class="icon-button" type="button" title="刷新" aria-label="刷新"><span data-icon="refresh"></span></button></span></div>
+ <div class="querybar"><div class="search-field"><span data-icon="search"></span><input id="search" placeholder="搜索名称、备注、标签或来源 ID" aria-label="搜索资产"><button id="clear-search" aria-label="清除搜索" hidden>×</button></div><select id="status" aria-label="部署状态"><option value="all">全部状态</option><option value="deployed">已部署</option><option value="undeployed">未部署</option><option value="content_missing">内容缺失</option><option value="disabled">已禁用</option></select><select id="type" aria-label="类型"><option value="">全部类型</option></select><select id="collection" hidden aria-label="合集"></select><select id="library-sort" aria-label="资产排序"><option value="mtime">最近修改</option><option value="name">名称</option><option value="size">大小</option></select><button id="library-filters" class="library-filter-button" title="来源筛选" aria-label="来源筛选" aria-expanded="false" aria-controls="library-filter-menu"><span data-icon="filter"></span></button><div class="density"><button id="standard" class="active" title="标准密度" aria-label="标准密度"><span data-icon="grid"></span></button><button id="compact" title="紧凑密度" aria-label="紧凑密度"><span data-icon="dense"></span></button></div></div>
+ <section id="deployment-space" hidden><div class="workbench-tabs" role="tablist"><button id="current-deployment-tab" class="smm-tab active" role="tab" aria-selected="true">当前部署</button><button id="snapshot-tab" class="smm-tab" role="tab" aria-selected="false">部署快照</button></div><div id="current-deployment-view"><div class="deployment-heading"><div class="deployment-title-row"><span id="deployment-game-mark"></span><div><h2>已部署 Mod · 加载顺序</h2><p id="deployment-caption" class="quiet"></p></div></div><div class="deployment-heading-actions"><span id="order-save-status" class="order-save-status" data-state="idle" role="status" aria-live="polite"></span><button type="button" id="order-rules-toggle" class="order-rules-toggle" popovertarget="order-rules-panel" aria-haspopup="dialog">规则与诊断</button><button id="order-retry" type="button">重试游戏投影</button></div></div><div class="order-toolbar" id="order-toolbar" hidden><label class="order-search-field"><span data-icon="search"></span><input id="order-search" type="search" placeholder="搜索并定位 Mod…" autocomplete="off" spellcheck="false" aria-label="搜索并定位已部署 Mod"><button type="button" id="order-search-clear" class="order-search-clear" aria-label="清除搜索" hidden>×</button></label><div class="order-search-nav"><button type="button" id="order-search-prev" aria-label="上一个匹配" disabled>上一个</button><button type="button" id="order-search-next" aria-label="下一个匹配" disabled>下一个</button><span id="order-search-count" class="quiet" aria-live="polite"></span></div></div><p id="deployment-status" role="status" hidden></p><div class="deployment-body"><div id="deployment-list" role="list" aria-label="已部署 Mod 加载顺序"></div><div id="deployment-aside"><aside class="deployment-help" id="deployment-help-panel"><h3>按游戏规则即时保存</h3><p id="deployment-help-lead">拖动把手，或使用上移、下移。只调整当前游戏已部署 Mod 的顺序。</p><p>缺失的外部包仍保留为已部署成员；无法解析的资源会显示警告。</p><p id="deployment-paths-inline" class="deployment-paths-inline"></p></aside><aside id="deployment-inspector" aria-label="Mod 详情侧栏" hidden></aside></div></div></div><div id="snapshot-view" hidden><div class="deployment-heading"><div><h2>部署快照</h2><p class="quiet">保存成员集合，比较当前部署；不包含顺序，不执行部署或恢复。</p></div><button id="snapshot-create" class="primary">保存当前快照</button></div><p id="snapshot-status" role="status"></p><div class="snapshot-body"><div class="snapshot-sidebar"><div id="snapshot-list"></div><div class="snapshot-legend" aria-label="状态说明"><span class="snapshot-legend-item"><i class="snapshot-dot normal" aria-hidden="true"></i>正常</span><span class="snapshot-legend-item"><i class="snapshot-dot missing" aria-hidden="true"></i>缺失部署</span><span class="snapshot-legend-item"><i class="snapshot-dot extra" aria-hidden="true"></i>额外部署</span></div></div><div class="snapshot-content"><div id="snapshot-comparison"></div><div id="snapshot-detail-slot" hidden></div></div></div></div></section>
+  <section id="acquisition-space" hidden>
+  <form id="sync-form" class="acq-hero">
+    <div class="acq-hero-grid">
+      <div class="acq-hero-visual">
+        <img id="acq-game-cover" class="acq-game-cover" alt="" hidden>
+        <div id="acq-game-fallback" class="acq-game-fallback" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="3"/><path d="M8 12h3M9.5 10.5v3"/><circle cx="16" cy="11" r="0.8"/><circle cx="17.6" cy="13" r="0.8"/></svg>
+        </div>
+      </div>
+      <div class="acq-hero-copy">
+        <div class="acq-title-row">
+          <h2 id="acq-game-title">当前游戏</h2>
+          <span id="acq-app-id" class="acq-appid"></span>
+        </div>
+        <div class="acq-path">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span id="workshop-source" class="acq-path-value">正在读取 Workshop 目录…</span>
+          <button type="button" id="sync-browse">浏览…</button>
+        </div>
+        <p id="acq-workshop-note" class="acq-workshop-note"></p>
+        <ol class="acq-pipeline" aria-label="同步链路">
+          <li>Steam 创意工坊云端</li>
+          <li>本地订阅目录</li>
+          <li>SMM 本地归档库</li>
+        </ol>
+      </div>
+      <div class="acq-hero-actions">
+        <div class="acq-primary-row">
+          <button id="sync-start" class="primary acq-go" type="submit"><span>⚡ 立即增量同步</span></button>
+          <button id="acq-local-primary" class="primary acq-go" type="button" hidden>+ 添加单个 Mod</button>
+          <button id="sync-pause" class="acq-pause" type="button" hidden>暂停同步</button>
+          <button id="sync-cancel" class="acq-cancel" type="button" hidden>取消</button>
+        </div>
+        <div class="acq-secondary-row">
+          <button type="button" id="sync-game-settings" class="acq-ghost">管理来源目录</button>
+          <button type="button" id="acq-local-batch" class="acq-ghost" hidden>批量注册目录</button>
+          <button type="button" id="acq-local-link" class="acq-ghost" hidden>网页链接注册</button>
+          <div class="acq-register-wrap">
+            <button type="button" id="acq-register-menu" class="acq-ghost" aria-expanded="false" aria-controls="acq-register">手动注册 Mod</button>
+            <div id="acq-register" class="acq-register" hidden>
+              <button id="acquisition-add" type="button">添加单个 Mod</button>
+              <button id="acq-batch-dir" type="button">批量注册目录</button>
+              <button id="batch-share-open" type="button">网页链接注册</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p id="acq-background" class="acq-background"></p>
+    <div id="sync-foot" class="acq-foot">
+      <span id="sync-foot-phase"></span>
+      <span id="sync-foot-summary">上次同步：—</span>
+    </div>
+    <div id="sync-progress" class="acq-progress" aria-hidden="true"><span id="sync-progress-bar"></span></div>
+    <p id="sync-note" class="quiet"></p>
+  </form>
+  <div class="acq-kpis" aria-label="本轮同步指标">
+    <article>
+      <div><span>已订阅总数</span><strong id="acq-kpi-subscribed">—</strong><small id="acq-kpi-subscribed-hint">库内已注册 — · 待下载 —</small></div>
+      <i class="acq-kpi-icon" data-tone="mint" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h16v10H4z"/><path d="M8 7V5h8v2"/></svg></i>
+    </article>
+    <article>
+      <div><span>快速跳过（未变）</span><strong id="acq-kpi-skipped">—</strong><small>未变项秒级跳过</small></div>
+      <i class="acq-kpi-icon" data-tone="blue" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg></i>
+    </article>
+    <article>
+      <div><span id="acq-kpi-due-label">上次更新/新增</span><strong id="acq-kpi-due">—</strong><small id="acq-kpi-due-hint">最近一轮</small></div>
+      <i class="acq-kpi-icon" data-tone="amber" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 7v6l4 2"/><circle cx="12" cy="12" r="8"/></svg></i>
+    </article>
+    <article>
+      <div><span>队列状态</span><strong id="acq-kpi-queue">空闲</strong><small id="acq-kpi-queue-hint">离开本页不会中断</small></div>
+      <i class="acq-kpi-icon" data-tone="slate" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg></i>
+    </article>
   </div>
+  <span id="acq-archive-path" class="quiet" hidden></span>
+  <p id="acquisition-message" role="status"></p>
+  <div class="acq-queue-section">
+  <div class="acquisition-tasks-head">
+    <div class="acq-filters" role="tablist">
+      <button type="button" class="tab smm-tab active is-active" data-acq-filter="running">正在同步 (0)</button>
+      <button type="button" class="tab smm-tab" data-acq-filter="changes">本轮变更明细 (0)</button>
+      <button type="button" class="tab smm-tab" data-acq-filter="interrupted">已中断/可续传 (0)</button>
+    </div>
+    <div class="acq-head-tools">
+      <div id="acq-change-filters" class="acq-change-filters" role="group" aria-label="变更类型">
+        <button type="button" data-change-kind="all" class="is-active">全部</button>
+        <button type="button" data-change-kind="updated">更新</button>
+        <button type="button" data-change-kind="added">新增</button>
+      </div>
+      <label class="acq-queue-search">
+        <input id="acq-queue-search" type="search" placeholder="🔍 搜索 Mod 名称或 ID..." autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+  </div>
+  <div id="acquisition-tasks" class="acquisition-tasks" data-empty="true"><div class="acq-empty"><span class="acq-empty-ring" aria-hidden="true"></span><strong>当前没有需要同步的 Mod</strong><p>未变化的订阅会计入快速跳过，不会出现在这个队列里。</p></div></div>
+  </div>
+</section>
+ <section id="cloud-space" hidden aria-label="云端备份">
+  <div class="cloud-page-head" hidden><h2>云端备份</h2></div>
 
   <!-- Row 1: Game Context + Google Drive + Storage & Quick Actions -->
   <header class="cloud-bar cloud-row1" aria-label="游戏与云端连接概览">
    <div class="cloud-r1-game">
-    <span class="cloud-game-icon" aria-hidden="true">
-     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4"/><circle cx="15.5" cy="11" r="0.9" fill="currentColor" stroke="none"/><circle cx="17.5" cy="13" r="0.9" fill="currentColor" stroke="none"/></svg>
-    </span>
+    <span class="cloud-game-icon" id="cloud-game-cover" aria-hidden="true"></span>
     <div class="cloud-game-meta">
      <h3 id="v2-game-title">正在读取当前游戏…</h3>
      <span class="cloud-game-hint">顶部切换游戏</span>
@@ -67,10 +157,8 @@
    </div>
   </header>
 
-  <div id="cloud-disconnected-banner" class="cloud-banner cloud-banner-info" hidden><span>尚未连接 Google Drive。请点击右上角「···」导入 OAuth 客户端并完成授权，即可开始游戏级云端备份。</span></div>
-  <div id="cloud-error-banner" class="cloud-banner cloud-banner-error" hidden><span id="cloud-message" role="alert"></span><button type="button" id="cloud-error-retry">重试刷新</button></div>
-  <p class="cloud-message" id="cloud-client-status" role="status"></p>
-  <p class="cloud-message" id="cloud-worker-status" role="status"></p>
+  <p class="cloud-message smm-flow-exempt" id="cloud-client-status" role="status"></p>
+  <p class="cloud-message smm-flow-exempt" id="cloud-worker-status" role="status"></p>
 
   <!-- Row 2: Compact KPI Metrics + Circular Coverage Ring + 2 Backup Buttons -->
   <section id="v2-hero-card" class="cloud-bar cloud-row2" aria-label="当前游戏备份概览">
@@ -114,30 +202,30 @@
     </div>
    </div>
    <div class="cloud-r2-actions">
-    <button type="button" id="v2-btn-full" class="cloud-btn-mint" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg><span id="v2-btn-full-label">完整备份当前游戏</span></button>
-    <button type="button" id="v2-btn-incremental" class="cloud-btn-outline-mint" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>增量备份</span></button>
+    <button type="button" id="v2-btn-incremental" class="cloud-btn-mint" data-smm-task-guard disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span id="v2-btn-incremental-label">更新</span></button>
+    <button type="button" id="v2-btn-full" class="cloud-btn-outline" data-smm-task-guard disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg><span id="v2-btn-full-label">上传</span></button>
    </div>
   </section>
 
   <!-- Row 3: Functional Navigation Tabs (Left) + Context-Sensitive Controls (Right) -->
   <div class="cloud-row3-bar">
    <div class="cloud-subtabs" role="tablist">
-    <button type="button" id="cloud-tab-overview" class="active" role="tab" aria-selected="true">游戏 Mod</button>
-    <button type="button" id="cloud-tab-tasks" role="tab" aria-selected="false">备份任务 <span id="v2-tasks-tab-badge" class="cloud-tab-badge" hidden></span></button>
-    <button type="button" id="cloud-tab-failed" role="tab" aria-selected="false">失败管理 <span id="v2-failed-tab-badge" class="cloud-tab-badge is-err" hidden></span></button>
-    <button type="button" id="cloud-tab-history" role="tab" aria-selected="false">备份历史</button>
+    <button type="button" id="cloud-tab-overview" class="smm-tab active" role="tab" aria-selected="true">游戏 Mod</button>
+    <button type="button" id="cloud-tab-tasks" class="smm-tab" role="tab" aria-selected="false">备份任务 <span id="v2-tasks-tab-badge" class="cloud-tab-badge" hidden></span></button>
+    <button type="button" id="cloud-tab-failed" class="smm-tab" role="tab" aria-selected="false">失败管理 <span id="v2-failed-tab-badge" class="cloud-tab-badge is-err" hidden></span></button>
+    <button type="button" id="cloud-tab-history" class="smm-tab" role="tab" aria-selected="false">备份历史</button>
    </div>
    <div class="cloud-row3-controls">
-    <div id="cloud-ctrl-overview" class="cloud-ctrl-group">
+    <div id="cloud-ctrl-overview" class="cloud-ctrl-group is-active">
      <label class="cloud-search-box">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       <input id="v2-mod-search" type="search" aria-label="搜索当前游戏 Mod" placeholder="搜索 Mod 名称、UUID 或 ID">
      </label>
-     <select id="v2-mod-status" aria-label="按云端状态筛选"><option value="">全部状态</option><option value="backed_up">已备份</option><option value="pending">待备份</option><option value="failed">失败</option></select>
+     <select id="v2-mod-status" aria-label="按云端状态筛选"><option value="">全部状态</option><option value="backed_up">已备份</option><option value="outdated">待更新</option><option value="pending">待备份</option><option value="failed">失败</option></select>
      <select id="v2-mod-source" aria-label="按来源筛选"><option value="">全部来源</option><option value="steam">Steam</option><option value="nexus">Nexus</option><option value="other">其他</option></select>
-     <button type="button" id="v2-backup-selected" class="cloud-btn-mint cloud-btn-sm" hidden disabled>备份已选</button>
+     <button type="button" id="v2-backup-selected" class="cloud-btn-outline cloud-btn-sm" data-smm-task-guard hidden disabled>备份所选</button>
     </div>
-    <div id="cloud-ctrl-tasks" class="cloud-ctrl-group" hidden>
+    <div id="cloud-ctrl-tasks" class="cloud-ctrl-group">
      <select id="v2-batch-select" aria-label="选择备份批次"></select>
      <span id="v2-batch-state" class="badge cloud-badge" hidden></span>
      <button type="button" id="v2-pause" class="cloud-btn-outline cloud-btn-sm" hidden disabled>暂停</button>
@@ -146,12 +234,13 @@
      <button type="button" id="v2-retry-failed" class="cloud-btn-outline cloud-btn-sm" hidden disabled>重试失败项</button>
      <select id="v2-task-filter" aria-label="筛选批次任务"><option value="">全部任务</option><option value="running">进行中</option><option value="waiting">等待中</option><option value="completed">已完成</option><option value="failed">仅失败</option></select>
     </div>
-    <div id="cloud-ctrl-failed" class="cloud-ctrl-group" hidden>
-     <span id="v2-failed-summary" class="cloud-ctrl-summary">当前游戏无失败项</span>
-     <button type="button" id="v2-failed-retry-all" class="cloud-btn-mint cloud-btn-sm" hidden disabled>批量重试</button>
+    <div id="cloud-ctrl-failed" class="cloud-ctrl-group">
+     <span id="v2-failed-summary" class="cloud-ctrl-summary" hidden></span>
+     <label class="cloud-check-all"><input type="checkbox" id="v2-failed-select-all" aria-label="全选失败项">全选</label>
+     <button type="button" id="v2-failed-retry-all" class="cloud-btn-outline cloud-btn-sm" data-smm-task-guard disabled>批量重试</button>
      <button type="button" id="v2-failed-refresh" class="cloud-btn-outline cloud-btn-sm">刷新</button>
     </div>
-    <div id="cloud-ctrl-history" class="cloud-ctrl-group" hidden>
+    <div id="cloud-ctrl-history" class="cloud-ctrl-group">
      <select id="v2-history-status" aria-label="按批次状态筛选"><option value="">全部状态</option><option value="COMPLETED">已完成</option><option value="PARTIAL">部分完成</option><option value="CANCELLED">已取消</option><option value="FAILED">失败</option></select>
      <select id="v2-history-type" aria-label="按批次类型筛选"><option value="">全部类型</option><option value="full">完整备份</option><option value="incremental">增量备份</option><option value="selected">选中备份</option><option value="retry">失败重试</option></select>
      <span id="cloud-restore-output" class="cloud-restore-path quiet"></span>
@@ -163,33 +252,40 @@
 
   <!-- Main Workspace Views -->
   <div id="cloud-view-overview" class="cloud-view">
-   <div class="cloud-table-scroll"><table id="v2-mods-table" class="cloud-mods-table" aria-label="当前游戏 Mod 备份清单"><thead><tr><th scope="col"><input type="checkbox" id="v2-mod-select-all" aria-label="全选当前页"></th><th scope="col">Mod 名称</th><th scope="col">来源</th><th scope="col">本地大小</th><th scope="col">归档大小</th><th scope="col">云端状态</th><th scope="col">最近备份</th><th scope="col">操作</th></tr></thead><tbody id="v2-mods-body"></tbody></table></div>
-   <div class="cloud-pagination"><span id="v2-mod-page-info" class="quiet">正在加载…</span><button type="button" id="v2-mod-prev" disabled>上一页</button><button type="button" id="v2-mod-next" disabled>下一页</button></div>
+   <div class="cloud-sheet cloud-tab-sheet"><div class="cloud-table-scroll"><table id="v2-mods-table" class="cloud-mods-table" aria-label="当前游戏 Mod 备份清单"><thead><tr><th scope="col"><input type="checkbox" id="v2-mod-select-all" aria-label="全选当前页"></th><th scope="col">Mod 名称</th><th scope="col">来源</th><th scope="col">本地大小</th><th scope="col">归档大小</th><th scope="col">云端状态</th><th scope="col">最近备份</th><th scope="col">操作</th></tr></thead><tbody id="v2-mods-body"></tbody></table></div><div class="cloud-pagination"><span id="v2-mod-page-info" class="quiet">正在加载…</span><button type="button" id="v2-mod-prev" disabled>上一页</button><button type="button" id="v2-mod-next" disabled>下一页</button></div></div>
   </div>
   <div id="cloud-view-tasks" class="cloud-view" hidden>
-   <div id="v2-global-slot-banner" class="cloud-banner cloud-banner-warn" hidden></div>
-   <div class="cloud-batch-card">
-    <div id="v2-batch-summary" class="cloud-v2-summary">暂无备份批次</div>
-    <div id="v2-pipeline-strip" class="cloud-pipeline-strip" hidden></div>
+   <div id="v2-task-empty" class="cloud-empty-panel cloud-tab-sheet"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13h5l2 3h4l2-3h5"/><path d="M4 13l2-8h12l2 8v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg><span>当前没有正在执行的备份任务</span></div>
+   <div id="v2-task-live" hidden>
+    <div id="v2-global-slot-banner" class="cloud-banner cloud-banner-warn" hidden></div>
+    <div class="cloud-batch-card cloud-tab-sheet">
+     <div id="v2-batch-summary" class="cloud-v2-summary">暂无备份批次</div>
+     <div id="v2-pipeline-strip" class="cloud-pipeline-strip" hidden></div>
+    </div>
+    <div class="cloud-sheet"><div class="cloud-table-scroll"><table id="v2-task-table" class="cloud-tasks-table" aria-label="游戏批次 Mod 任务明细"><thead><tr><th scope="col">Mod 名称</th><th scope="col">状态 / 阶段</th><th scope="col">上传进度</th><th scope="col">操作</th></tr></thead><tbody id="v2-tasks-body"></tbody></table></div><div class="cloud-pagination"><span id="v2-task-page-info" class="quiet"></span><button type="button" id="v2-task-prev" disabled>上一页</button><button type="button" id="v2-task-next" disabled>下一页</button></div></div>
    </div>
-   <div class="cloud-table-scroll"><table id="v2-task-table" class="cloud-tasks-table" aria-label="游戏批次 Mod 任务明细"><thead><tr><th scope="col">Mod 名称</th><th scope="col">状态 / 阶段</th><th scope="col">上传进度</th><th scope="col">操作</th></tr></thead><tbody id="v2-tasks-body"></tbody></table></div>
-   <div class="cloud-pagination"><span id="v2-task-page-info" class="quiet"></span><button type="button" id="v2-task-prev" disabled>上一页</button><button type="button" id="v2-task-next" disabled>下一页</button></div>
   </div>
   <div id="cloud-view-failed" class="cloud-view" hidden>
-   <div class="cloud-table-scroll"><table class="cloud-failed-table" aria-label="当前游戏失败任务"><thead><tr><th scope="col">Mod 名称</th><th scope="col">失败阶段</th><th scope="col">错误码与原因</th><th scope="col">失败时间</th><th scope="col">复用能力</th><th scope="col">操作</th></tr></thead><tbody id="v2-failed-body"></tbody></table></div>
+   <div id="v2-failed-empty" class="cloud-empty-panel cloud-tab-sheet"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13h5l2 3h4l2-3h5"/><path d="M4 13l2-8h12l2 8v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg><span>当前没有失败的备份</span></div>
+   <div id="v2-failed-sheet" class="cloud-table-scroll cloud-tab-sheet" hidden><table class="cloud-failed-table" aria-label="当前游戏失败任务"><thead><tr><th scope="col"><input type="checkbox" id="v2-failed-head-check" aria-label="全选当前失败项"></th><th scope="col">Mod 名称</th><th scope="col">失败阶段</th><th scope="col">失败原因</th><th scope="col">失败时间</th><th scope="col">继续方式</th><th scope="col">操作</th></tr></thead><tbody id="v2-failed-body"></tbody></table></div>
   </div>
   <div id="cloud-view-history" class="cloud-view" hidden>
+   <div id="v2-history-batches" class="cloud-history-list cloud-tab-sheet"></div>
    <div id="v2-restore-feedback" class="cloud-banner" hidden></div>
-   <div id="v2-history-batches" class="cloud-history-list"></div>
    <div class="cloud-history-remote">
     <h3>云端清单记录</h3>
     <ul id="v2-history-list" class="cloud-v2-history"></ul>
    </div>
   </div>
+  <div id="cloud-selection-bar" hidden>
+   <b id="cloud-selection-count"></b>
+   <button type="button" id="cloud-selection-backup" data-smm-task-guard>备份所选</button>
+   <button type="button" id="cloud-selection-clear" class="ghost">取消全选</button>
+  </div>
  </section>
 <div id="collection-tools" class="collection-tools" hidden></div>
  <div class="workspace"><div class="viewport" id="viewport" tabindex="0" aria-label="Mod 资产宫格"><div id="collection-list" hidden></div><div id="grid"></div><div id="empty" hidden><span data-icon="search"></span><h2>没有匹配的资产</h2><p>调整搜索或筛选条件，或者切换游戏。</p><button id="reset-filter">清除筛选</button></div></div><aside id="inspector" hidden aria-label="Mod 详情侧栏"></aside></div>
- <footer class="statusbar"><span id="game-caption">本地数据库</span><span>封面与描述来自现有资产 · 不执行扫描或修复</span></footer>
+ <footer class="statusbar"><span id="game-caption">本地数据库</span><span class="statusbar-side"><span id="status-mode">封面与描述来自现有资产 · 不执行扫描或修复</span><span id="metadata-sync-status"></span></span></footer>
  </main></div>
 
 <dialog id="batch-share-dialog" class="organization-dialog" aria-label="批量注册 Mod"><form id="batch-share-form"><header><h2>批量注册 Mod</h2><button type="button" id="batch-share-close">关闭</button></header><p class="quiet">粘贴分享文字、Mod ID 或网页链接，自动提取并预览后注册。不下载、不部署。</p><div class="batch-share-meta"><p id="batch-share-game" class="quiet"></p><label class="batch-share-source-label">无链接 ID 默认来源<select id="batch-share-source"><option value="nexus" selected>Nexus Mods</option><option value="steam">Steam 创意工坊</option></select></label></div><div class="batch-share-grid"><section class="batch-share-paste"><h3>粘贴分享内容</h3><textarea id="batch-share-text" rows="16" spellcheck="false" placeholder="可粘贴完整 URL、纯数字 ID、（ID）名称、【ID】名称，或整段分享帖"></textarea></section><section class="batch-share-preview" aria-live="polite"><h3>识别预览</h3><p id="batch-share-counts" class="quiet">尚未解析</p><div id="batch-share-list"></div><p id="batch-share-status" class="quiet"></p></section></div><footer><button type="button" id="batch-share-cancel">取消</button><button type="button" id="batch-share-parse" class="batch-share-parse-btn">解析预览</button><button type="button" id="batch-share-confirm" class="primary" hidden>确认批量注册</button></footer></form></dialog>
@@ -211,7 +307,10 @@
 <dialog id="type-catalog-dialog" class="organization-dialog"><header><h2>当前游戏 · 类型目录</h2><button type="button" id="type-catalog-close">关闭</button></header><p class="quiet">目录来自原 mod_types.json；类型与用户标签独立。删除类型会解除本游戏的对应绑定。</p><div id="type-catalog-list"></div><div class="org-input-row"><input id="type-catalog-name" maxlength="100" placeholder="类型名称"><button type="button" id="type-catalog-add">新增类型</button></div><p id="type-catalog-status" role="status"></p></dialog><dialog id="editor" aria-labelledby="edit-title">
   <form id="edit-form">
     <header class="edit-header">
-      <h2 id="edit-title">编辑 Mod 信息</h2>
+      <div class="edit-heading">
+        <h2 id="edit-title">编辑 Mod 信息</h2>
+        <span id="edit-platform-badge" class="badge" hidden></span>
+      </div>
       <button id="edit-close" type="button" aria-label="关闭编辑" title="关闭编辑">×</button>
     </header>
     <div class="edit-scroll" id="edit-scroll">
@@ -237,7 +336,7 @@
         <section class="edit-section" aria-labelledby="edit-source-title">
           <h3 id="edit-source-title">来源信息</h3>
           <div class="edit-grid edit-source-grid">
-            <label class="edit-field" for="edit-platform">来源平台<select id="edit-platform" aria-describedby="edit-source-help"></select></label>
+            <label class="edit-field edit-platform-field" for="edit-platform" hidden>来源平台<select id="edit-platform" aria-describedby="edit-source-help"></select></label>
             <label class="edit-field" for="edit-source-url">来源链接<input id="edit-source-url" type="text" inputmode="url" maxlength="4000" spellcheck="false" aria-describedby="edit-source-help"></label>
           </div>
           <p class="edit-help" id="edit-source-help" hidden></p>
@@ -284,4 +383,13 @@
 <div id="game-menu" class="floating-menu game-menu" popover="auto" role="listbox" aria-label="选择游戏" tabindex="-1"></div>
 <div id="file-type-menu" class="floating-menu file-type-menu" popover="manual" role="listbox" aria-label="文件类型" tabindex="-1"></div>
 <dialog id="game-config-dialog" class="organization-dialog"><header><h2>游戏路径配置</h2><button id="game-config-close">关闭</button></header><p id="game-config-name" class="quiet"></p><div id="game-create-fields" hidden><label>游戏名称<input id="new-game-name" maxlength="200"></label><label>Steam AppID<input id="new-game-id" inputmode="numeric"></label><label>原有部署类型<select id="new-game-strategy"><option value="folder_copy">folder_copy</option><option value="palworld_pak">palworld_pak</option></select></label></div><div id="game-config-fields"></div><p id="game-config-status" role="status"></p><footer><button id="game-path-check">测试路径</button><button id="game-config-save" class="primary">保存配置</button></footer></dialog>
-<dialog id="app-settings-dialog" class="organization-dialog"><form id="app-settings-form"><header><h2>应用设置</h2><button type="button" id="app-settings-close">关闭</button></header><label>Mod 归档根目录<input id="settings-library" readonly></label><p class="quiet">沿用现有归档，不移动或复制文件。运行中不切换归档根目录；目录迁移不属于本设置操作。当前游戏路径请在游戏菜单中管理。</p><label>来源网络<select id="settings-proxy-mode"><option value="auto">自动使用系统代理</option><option value="direct">直接连接</option><option value="manual">手动代理</option></select></label><label>手动代理地址<input id="settings-proxy-url" placeholder="http://127.0.0.1:7890"></label><label>Steam 浏览器 Cookie<input id="settings-cookie" type="password" autocomplete="off" placeholder="留空保留已有凭据"></label><label style="display:flex;align-items:center"><input id="settings-clear-cookie" type="checkbox" style="width:auto">清除已保存的 Steam Cookie</label><p class="quiet" id="settings-credentials"></p><p id="settings-error" role="status"></p><footer><button id="settings-save" class="primary">保存设置</button></footer></form></dialog><dialog id="deregister-dialog" class="organization-dialog"><header><h2>从 SMM 注销 Mod</h2><button id="deregister-close">取消</button></header><div id="deregister-body"></div><p id="deregister-message" role="status"></p><footer><button id="deregister-confirm" class="danger">确认注销，保留文件</button></footer></dialog><script src="qrc:///qtwebchannel/qwebchannel.js"></script><script>/*SCRIPT*/</script></body></html>
+<dialog id="app-settings-dialog" class="organization-dialog"><form id="app-settings-form"><header><h2>设置</h2><button type="button" id="app-settings-close">关闭</button></header><nav class="settings-tabs" role="tablist"><button type="button" class="is-active" data-settings-tab="general">常规设置</button><button type="button" data-settings-tab="cloud">云端同步与数据</button><button type="button" data-settings-tab="paths">游戏与路径</button><button type="button" data-settings-tab="backup">备份配置</button><button type="button" data-settings-tab="developer">开发者选项</button></nav><div class="settings-panels"><section class="settings-card" data-settings-panel="general"><h3>网络与凭据</h3><label>来源网络<select id="settings-proxy-mode"><option value="auto">自动使用系统代理</option><option value="direct">直接连接</option><option value="manual">手动代理</option></select></label><label>手动代理地址<input id="settings-proxy-url" placeholder="http://127.0.0.1:7890"></label><label>Steam 浏览器 Cookie<input id="settings-cookie" type="password" autocomplete="off" placeholder="留空保留已有凭据"></label><label class="settings-check"><input id="settings-clear-cookie" type="checkbox">清除已保存的 Steam Cookie</label><p class="quiet" id="settings-credentials"></p></section><section class="settings-card" data-settings-panel="cloud" hidden><div class="settings-connect"><div><h3>Google Drive</h3><p id="settings-sync-account">未连接</p></div><div><h3>云端隔离目录</h3><p id="settings-sync-vault">SMM_Metadata_Vault</p></div></div><div class="settings-stat-grid"><article><h3>结构化元数据</h3><p id="settings-sync-structured">—</p></article><article><h3>封面与离线页 Blob</h3><p id="settings-sync-blob-count">—</p></article><article><h3>最近同步</h3><p id="settings-sync-last">—</p></article></div><div class="settings-progress" id="settings-sync-progress"><div class="settings-progress-head"><div class="settings-progress-track"><span id="settings-sync-bar"></span></div><button type="button" id="settings-sync-pause">暂停同步</button></div><p id="settings-sync-progress-text">队列空闲</p><p id="settings-sync-verify">尚未核对</p></div><div class="settings-sync-actions"><button type="button" id="settings-sync-verify-btn">验证云端完整性</button><button type="button" id="settings-sync-now">立即全量校准/同步</button><button type="button" id="settings-sync-pull">从云端拉取</button><button type="button" id="settings-sync-refresh">刷新日志</button></div><pre id="settings-sync-log" class="settings-log">同步日志会显示在这里。</pre><div class="settings-switches"><label class="settings-check"><input id="settings-sync-metadata" type="checkbox" checked>编辑元数据与部署顺序时自动增量上云</label><label class="settings-check"><input id="settings-sync-blobs" type="checkbox" checked>获取新 Mod 时自动上传封面与离线快照</label><label class="settings-check"><input id="settings-sync-tombstone" type="checkbox" checked>删除操作同步软删除标记（Tombstone）</label></div></section><section class="settings-card" data-settings-panel="paths" hidden><h3>归档与游戏路径</h3><label>Mod 归档根目录<input id="settings-library" readonly></label><p class="quiet">沿用现有归档，不移动或复制文件。运行中不切换归档根目录；目录迁移不属于本设置操作。当前游戏路径请在游戏菜单中管理。</p></section><section class="settings-card" data-settings-panel="backup" hidden><h3>重型备份</h3><p class="quiet">Mod 压缩包的上传、下载和恢复仍在「云端备份」页面完成。这里不放置元数据同步控件，避免和整包备份混在一起。</p></section><section class="settings-card" data-settings-panel="developer" hidden><h3>同步诊断</h3><p class="quiet" id="settings-sync-developer">连接状态会在打开本页时刷新。诊断只读取本机队列，不会发起新的上传。</p></section></div><p id="settings-error" role="status"></p><footer><button id="settings-save" class="primary">保存设置</button></footer></form></dialog><dialog id="smm-confirm-dialog" aria-labelledby="smm-confirm-title">
+  <header><h2 id="smm-confirm-title" data-smm-dialog-title>请确认</h2></header>
+  <p data-smm-dialog-body></p>
+  <footer>
+    <button type="button" data-smm-dialog-cancel>取消</button>
+    <button type="button" data-smm-dialog-confirm class="primary">确认</button>
+  </footer>
+</dialog>
+<div id="smm-toast-host" aria-live="polite"></div>
+<dialog id="deregister-dialog" class="organization-dialog"><header><h2>从 SMM 注销 Mod</h2></header><div id="deregister-body"></div><p id="deregister-message" role="status"></p><footer><button type="button" id="deregister-close">取消</button><button type="button" id="deregister-confirm">确认注销，保留文件</button></footer></dialog><script src="qrc:///qtwebchannel/qwebchannel.js"></script><script>/*SCRIPT*/</script></body></html>

@@ -9,7 +9,7 @@ function showOrganization(title, body, mode, target = null) {
   $('organization-title').textContent=title;
   $('organization-body').innerHTML=body;
   $('organization-message').textContent='';
-  $('organization-save').hidden=mode==='tags';
+  $('organization-save').hidden=mode==='tags'||mode==='mod-collections';
   $('organization-save').disabled=false;
   $('organization-save').textContent=mode==='delete'?'删除合集':mode==='members'?'添加成员':'保存';
   if (!$('organization').open) $('organization').showModal();
@@ -29,9 +29,11 @@ async function organizeCommand(action, values, context = orgContext()) {
     const result=await rpc(action,{...values,game:context.game,snapshot:context.snapshot},true);
     if(context.epoch!==S.epoch || context.game!==$('game').value) return null;
     if(result.cancelled){$('organization-message').textContent='已取消，未修改';return null;}
-    if(!await refreshCommandView()) return null;
+    if(window.AppStore) AppStore.noteWrite('library');
+    const refreshed=await refreshCommandView();
     $('results').hidden=false;
     $('results').textContent=result.changed===0?'内容已存在或已移除，无需重复操作':'已保存';
+    if(!refreshed && O===dialog) $('organization-message').textContent='已写入，列表刷新未完成';
     if(O && O===dialog) O.context=orgContext();
     return result;
   } catch(error) {
@@ -62,7 +64,8 @@ async function openTags() {
 }
 function drawTagManager(query='') {
   const tags=O.tags;
-  $('organization-body').innerHTML=`<p class="quiet">用户标签与 Mod 类型分别保存。添加和移除后立即保存。</p><h3>当前标签</h3><div class="tag-chips">${tags.tags.map(t=>`<button type="button" data-remove-tag="${escape(t)}" title="移除 ${escape(t)}">${escape(t)} <span>×</span></button>`).join('')||'<span class="quiet">尚无用户标签</span>'}</div><label>查找或新建标签<div class="org-input-row"><input id="tag-query" maxlength="80" placeholder="例如 Gameplay、Fix、Graphics" value="${escape(query)}"><button type="button" id="tag-add">添加标签</button></div></label><div id="tag-catalog" class="org-list"></div>`;
+  const chips=tags.tags.map(t=>`<button type="button" data-remove-tag="${escape(t)}" title="移除 ${escape(t)}">${escape(t)} <span>×</span></button>`).join('');
+  $('organization-body').innerHTML=`<p class="quiet">用户标签与 Mod 类型分别保存。添加和移除后立即保存。</p><h3>当前标签</h3><div class="tag-chips">${chips||''}</div><div class="org-field"><span class="org-field-label">创建新标签</span><div class="org-input-row"><input id="tag-query" maxlength="80" placeholder="例如 Gameplay、Fix、Graphics" value="${escape(query)}"><button type="button" id="tag-add">添加</button></div></div><div id="tag-catalog" class="org-list"></div>`;
   const drawCatalog=()=>{
     const query=$('tag-query').value.trim();
     $('tag-catalog').innerHTML=tags.available.filter(t=>t.toLocaleLowerCase().includes(query.toLocaleLowerCase())).map(t=>`<button type="button" data-add-tag="${escape(t)}" ${tags.tags.includes(t)?'disabled':''}>${icon('tags')}<span>${escape(t)}</span><small>${tags.tags.includes(t)?'已添加':'添加'}</small></button>`).join('')||'<p class="quiet">没有匹配标签，可用上方输入新建。</p>';
@@ -78,15 +81,78 @@ function drawTagManager(query='') {
   drawCatalog();
   $('tag-query').focus();
 }
+function highlightExistingTag(label) {
+  document.querySelectorAll('[data-remove-tag]').forEach(el => {
+    el.classList.toggle('is-duplicate', el.dataset.removeTag===label);
+  });
+}
+
 async function changeTag(action,label) {
   const target=O?.target, asset=S.assets.find(a=>a.internal_id===target);
   if(!asset || O.mode!=='tags')return;
+  label=String(label||'').trim();
+  if(action==='tag-add' && !label){
+    $('organization-message').textContent='请输入标签名称';
+    window.SMM?.Toast?.show('请输入标签名称','info',{key:'tag-add'});
+    $('tag-query')?.focus();
+    return;
+  }
+  if(action==='tag-add' && O.tags.tags.includes(label)){
+    $('organization-message').textContent='标签已存在';
+    highlightExistingTag(label);
+    window.SMM?.Toast?.show('标签已存在','info',{key:'tag-add'});
+    return;
+  }
   const result=await organizeCommand(action,{token:asset.token,internal_id:target,version:O.tags.version,label},O.context);
   if(result && O?.mode==='tags' && O.target===target && $('organization').open) {
     O.tags=result;
-    drawTagManager();
-    $('organization-message').textContent=result.changed===0?'已有该标签，无需重复添加':'已保存';
+    drawTagManager(action==='tag-add'?'':($('tag-query')?.value||''));
+    const duplicate=result.changed===0;
+    const text=duplicate?'标签已存在':(action==='tag-add'?'已添加标签':'已移除标签');
+    $('organization-message').textContent=text;
+    if(duplicate) highlightExistingTag(label);
+    window.SMM?.Toast?.show(text, duplicate?'info':'success', {key:'tag-add'});
   }
+}
+
+async function removeInspectorTag(label) {
+  if(!S.current || S.readOnly || S.busy || !label) return;
+  const asset=S.current, context=orgContext();
+  try {
+    const tags=await rpc('tags',{...context,token:asset.token,internal_id:asset.internal_id});
+    if(context.epoch!==S.epoch || S.current?.internal_id!==asset.internal_id) return;
+    const result=await organizeCommand('tag-remove',{token:asset.token,internal_id:asset.internal_id,version:tags.version,label},context);
+    if(result) window.SMM?.Toast?.show('已移除标签','info',{key:'tag-remove'});
+  } catch(error) {
+    $('results').hidden=false;
+    $('results').textContent='移除标签失败：'+error.message;
+  }
+}
+
+function openModCollections() {
+  const asset=S.current;
+  if(!asset || S.readOnly || !S.organizeCommands || S.busy) return;
+  const rows=S.collections.map(c=>{
+    const on=c.tokens.includes(asset.token);
+    return `<label class="collection-member-row"><input type="checkbox" data-collection-toggle="${escape(c.id)}" data-version="${escape(c.version)}" ${on?'checked':''}><span>${escape(c.name)}</span></label>`;
+  }).join('')||'<p class="quiet">当前游戏还没有合集。可在合集页新建。</p>';
+  showOrganization('加入 / 移出 Mod 合集', `<p class="quiet">${escape(asset.name)} · 勾选后立即保存，不改变部署。</p><div class="org-list" id="mod-collection-list">${rows}</div>`, 'mod-collections', asset.internal_id);
+  const list=$('mod-collection-list');
+  if(!list) return;
+  list.onchange=async event=>{
+    const box=event.target.closest('[data-collection-toggle]');
+    if(!box || !S.current) return;
+    const want=box.checked;
+    const result=await organizeCommand(want?'collection-add':'collection-remove',{
+      collection_id:box.dataset.collectionToggle,
+      version:box.dataset.version,
+      internal_ids:[S.current.internal_id],
+    }, O.context);
+    if(!result){ box.checked=!want; return; }
+    const next=S.collections.find(c=>c.id===box.dataset.collectionToggle);
+    if(next) box.dataset.version=next.version;
+    window.SMM?.Toast?.show(want?'已加入合集':'已移出合集','success',{key:'mod-collection'});
+  };
 }
 
 function renderCollectionTools() {
@@ -143,7 +209,7 @@ function openCollectionMembers(c) {
 }
 $('organization-form').onsubmit=async event=>{
   event.preventDefault();
-  if(!O || O.mode==='tags')return;
+  if(!O || O.mode==='tags' || O.mode==='mod-collections')return;
   if(O.mode==='batch')return saveBatchEditor();
   if(O.mode==='cover'){const chosen=$('collection-cover-member').value;if(!chosen){$('organization-message').textContent='请选择有封面的合集成员，或使用本地图片';return;}const result=await organizeCommand('collection-cover-member',{collection_id:O.target.id,version:O.target.version,internal_id:chosen},O.context);if(result)$('organization').close();return;}
   const state=O, c=state.target;

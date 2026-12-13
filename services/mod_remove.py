@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import shutil
+import logging
 from pathlib import Path
 from typing import Any
 
 from core.db_manager import DatabaseManager, get_db
 from services.deploy import ModDeployer
-from services.file_ops import ModFileManager
+from services.file_ops import ArchiveTreeLocked, ModFileManager, remove_directory_tree
+
+logger = logging.getLogger(__name__)
 
 
 class ModRemover:
@@ -64,12 +66,22 @@ class ModRemover:
                         "undeploy": und,
                     }
                 # Extra guard: folder name / metadata id must match
-                shutil.rmtree(resolved)
+                remove_directory_tree(resolved)
                 deleted_path = str(resolved)
-            except OSError as exc:
+            except ArchiveTreeLocked as exc:
                 return {
                     "success": False,
-                    "error": f"删除库文件失败：{exc}",
+                    "error": str(exc),
+                    "files_locked": True,
+                    "internal_id": frozen,
+                    "mod_id": frozen,
+                    "undeploy": und,
+                }
+            except OSError as exc:
+                logger.warning("library folder delete failed for %s: %s", frozen, exc)
+                return {
+                    "success": False,
+                    "error": "删除库文件失败：文件无法删除，请关闭占用后重试。",
                     "internal_id": frozen,
                     "mod_id": frozen,
                     "undeploy": und,

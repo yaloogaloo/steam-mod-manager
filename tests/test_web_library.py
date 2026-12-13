@@ -63,16 +63,15 @@ def test_actions_use_raw_deploy_state_not_display_fallback(tmp_path, status, pri
         assert actions['primary']['id'] == primary
         assert bool(actions['undeploy']) == undo
         assert not actions['primary']['enabled'] and '只读' in actions['primary']['reason']
-        ids=[a['id'] for a in actions['menu']]
-        assert len(ids)==len(set(ids))
-        assert {'content-add','content-rescan','asset-management','tags','cover'} <= set(ids)
-        assert not {'deploy','redeploy','undeploy','edit'} & set(ids)
+        ids=[a['id'] for a in actions['menu'] if a['id']!='separator']
+        assert ids==['open-folder','open-source','mod-collections','enabled-set','content-rescan','mod-deregister']
+        assert not {'deploy','redeploy','undeploy','edit','tags','cover'} & set(ids)
         if status=='failed':assert actions['primary']['label']=='重试部署'
-        assert all(a['icon'] and not a['enabled'] and a['reason'] for a in actions['menu'])
-        assert not {'deploy', 'redeploy', 'undeploy', 'edit'} & {a['id'] for a in actions['menu']}
-        assert 'URL 未通过校验' in actions['menu'][0]['reason']
-        if platform=='other':assert not {'import-offline','save-offline'} & set(ids)
-        else:assert actions['menu'][3]['id'] == ('import-offline' if platform=='nexus' else 'save-offline')
+        assert all(a['icon'] and not a['enabled'] and a['reason'] for a in actions['menu'] if a['id']!='separator')
+        source=next(a for a in actions['menu'] if a['id']=='open-source')
+        assert 'URL 未通过校验' in source['reason']
+        assert source['label']==('打开创意工坊网页' if platform=='steam' else '打开来源网页')
+        assert actions['menu'][-1]['id']=='mod-deregister' and actions['menu'][-1]['label']=='从 SMM 移除 Mod...'
     finally:
         assert bridge.shutdown()
         db.close()
@@ -155,7 +154,7 @@ def test_real_webchannel_render_selection_and_virtualization(bridge):
         assert evaluate("$('inspector').hidden")
         evaluate("toggleSelection(S.assets[0].token);inspect(S.assets[0]);")
         for _ in range(100):
-            if evaluate('!!S.details'):
+            if evaluate('S.details && S.details.preview===false'):
                 break
             QTest.qWait(20)
         assert evaluate('S.selected.size === 1 && !!S.details')
@@ -176,7 +175,7 @@ def test_real_webchannel_render_selection_and_virtualization(bridge):
         evaluate("globalThis.requestCount=serial;document.querySelector('#more-menu [role=menuitem]').click();")
         assert evaluate('serial===requestCount')
         evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));")
-        assert evaluate("document.activeElement.dataset.action==='open-folder'")
+        assert evaluate("document.activeElement.dataset.action==='open-source' || document.activeElement.dataset.action==='open-offline'")
         evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));")
         assert evaluate("!$('more-menu').matches(':popover-open') && !$('inspector').hidden && document.activeElement.id==='inspector-more'")
         # Feed real Qt input to the Chromium widget, including outside-click dismissal.

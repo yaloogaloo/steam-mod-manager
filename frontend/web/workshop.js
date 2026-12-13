@@ -25,7 +25,7 @@ const workshopItemMarkup=(items,game)=>items.slice(0,100).map(item=>`<div class=
 $('workshop-start').onclick=async()=>{
  if(W.busy||registrationBusy||!W.data?.enabled||!W.selected.size)return;
  const context={...registrationContext};const previousIds=new Set(S.assets.map(a=>String(a.internal_id||'')));W.busy=true;registrationBusy=true;renderWorkshop();$('workshop-status').textContent='原生同步正在执行。关闭此弹窗不会取消已提交任务。';$('registration-error').textContent='';
- try{const result=await rpc('workshop-sync',{...context,scan:W.data.scan,ids:[...W.selected]},true);if(context.game===$('game').value&&context.epoch===S.epoch){$('workshop-status').textContent=result.message;W.resultItems=result.items;W.resultGame=context.game;W.resultPage=0;renderWorkshopResults();S.pinnedNewIds=registrationNewIds(previousIds,result);await load();if(context.game===$('game').value){registrationContext={game:context.game,snapshot:S.snapshot,epoch:S.epoch};W.data=null;W.selected.clear();}}}
+ try{const result=await rpc('workshop-sync',{...context,scan:W.data.scan,ids:[...W.selected]},true);if(context.game===$('game').value&&context.epoch===S.epoch){$('workshop-status').textContent=result.message;W.resultItems=result.items;W.resultGame=context.game;W.resultPage=0;renderWorkshopResults();S.pinnedNewIds=registrationNewIds(previousIds,result);if(window.AppStore)AppStore.noteWrite('sync',{except:'acquire'});await load();if(context.game===$('game').value){registrationContext={game:context.game,snapshot:S.snapshot,epoch:S.epoch};W.data=null;W.selected.clear();}}}
  catch(error){$('workshop-status').textContent='同步失败：'+error.message;}
  finally{W.busy=false;registrationBusy=false;renderWorkshop();await refreshAcquisition();}
 };

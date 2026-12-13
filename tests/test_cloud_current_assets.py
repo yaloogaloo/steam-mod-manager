@@ -146,7 +146,7 @@ def test_anno_deploy_and_undeploy_after_physical_source_removal(worlds):
     target = install / 'mods' / 'AnnoCloudHarbour' / 'data' / 'config.xml'
     assert target.read_bytes() == b'<ModOp />'
     # Ownership must remain available even after the entire deploy cache is removed.
-    shutil.rmtree(assets.root / 'deploy')
+    shutil.rmtree(assets.root / 'deploy', ignore_errors=True)
     removed = deployer.undeploy_mod(identity)
     assert removed['success'], removed
     assert not target.exists()
@@ -352,3 +352,105 @@ def test_retiring_adopted_archive_preserves_legacy_receipt_reference(worlds, tmp
     assert updated['manifest']['asset']['id'] != old
     assert old in drive.bytes and receipt in drive.bytes
     assert entry(resources.db, identity)['cleanup_json'][old]['referenced']
+
+
+def test_deleted_source_deploys_from_cloud_without_info_or_temp_residue(worlds, tmp_path):
+    import tempfile
+    from pathlib import Path
+    from zipfile import ZipFile
+
+    from services.cloud_backup.archive_v2 import FORMAT, PAYLOAD_PREFIX, ZIP_MANIFEST
+    from services.cloud_backup.assets import json_bytes, stable_key
+    from services.cloud_backup.google_drive import hashes
+    from services.deploy import ModDeployer
+
+    resources, _ = worlds
+    drive = CurrentDrive()
+    original_download = drive.download
+    drive.downloads = 0
+
+    def counting_download(file_id, path, props, progress):
+        if file_id in drive.archive_ids:
+            drive.downloads += 1
+        return original_download(file_id, path, props, progress)
+
+    drive.download = counting_download
+    drive.archive_ids = set()
+    assets = service(resources, drive)
+    title = 'CloudHarbour'
+    identity, root, pk = make_mod(
+        resources, title, 'other', {'data/unit.dat': b'local'}, app=916440, listed=False,
+    )
+    install = resources.path('games/Anno1800')
+    install.mkdir(parents=True)
+    resources.db.update_game_deploy_config(
+        916440, name='Anno 1800', install_path=str(install), deploy_type='folder_copy',
+    )
+    assets.publish_managed(identity)
+    game = b'UNIT-FROM-CLOUD'
+    hidden = b'{"secret":"do-not-deploy"}'
+    members = [
+        {'path': 'data/unit.dat', 'size': len(game), 'sha256': sha256(game).hexdigest()},
+        {'path': '.info/metadata.json', 'size': len(hidden), 'sha256': sha256(hidden).hexdigest()},
+    ]
+    archive_path = tmp_path / 'cloud.zip'
+    with ZipFile(archive_path, 'w') as archive:
+        archive.writestr(PAYLOAD_PREFIX + 'data/unit.dat', game)
+        archive.writestr(PAYLOAD_PREFIX + '.info/metadata.json', hidden)
+        archive.writestr(ZIP_MANIFEST, json_bytes(members))
+    size, digest, digest_md5 = hashes(archive_path)
+    current = entry(resources.db, identity)['current_json']
+    asset = current['manifest']['asset']
+    file_id = asset['id']
+    asset.update(size=size, sha256=digest, md5=digest_md5)
+    sealed = asset['archive_manifest']
+    sealed.update(
+        members=members, member_count=len(members), archive_bytes=size,
+        archive_sha256=digest, layout='bundle', archive_format_version=FORMAT,
+    )
+    with resources.db._conn:
+        resources.db._conn.execute(
+            'UPDATE cloud_current_assets SET current_json=? WHERE internal_id=?',
+            (json.dumps(current, ensure_ascii=False), identity),
+        )
+    drive.bytes[file_id] = archive_path.read_bytes()
+    props = dict(drive.rows[file_id]['appProperties'])
+    props.update(sha256=digest, md5=digest_md5, size=str(size), asset=stable_key(
+        props['scope'], 'test-account', 'archive', current['manifest']['game_key'], identity, digest,
+    ))
+    drive.rows[file_id].update(size=str(size), sha256Checksum=digest, md5Checksum=digest_md5, appProperties=props)
+    drive.archive_ids.add(file_id)
+    shutil.rmtree(root)
+    assert not root.exists()
+    phases = []
+    deployer = ModDeployer(library_root=resources.path('mod'), db=resources.db)
+    deployer.progress = phases.append
+    second, second_root, _ = make_mod(
+        resources, 'CloudHarbourTwo', 'other', {'data/unit.dat': b'other'}, app=916440, listed=False,
+    )
+    assets.publish_managed(second)
+    drive.archive_ids.add(entry(resources.db, second)['current_json']['manifest']['asset']['id'])
+    shutil.rmtree(second_root)
+    installed = deployer.deploy_mods([identity, second])
+    assert [item['success'] for item in installed] == [True, True], installed
+    deployed = install / 'mods' / title / 'data' / 'unit.dat'
+    assert deployed.read_bytes() == game
+    assert not (install / 'mods' / title / '.info').exists()
+    assert (install / 'mods' / 'CloudHarbourTwo' / 'data' / 'unit.dat').read_bytes() == b'other'
+    assert list(Path(tempfile.gettempdir()).glob(f'smm_deploy_{pk}_*')) == []
+    assert drive.downloads == 2
+    assert '正在从云端下载归档...' in phases
+    assert '正在解压并校验...' in phases
+    assert '正在写入游戏目录...' in phases
+    assert '已清理临时文件并完成部署' in phases
+    for uid in (identity, second):
+        folder = Path(resources.db.db_path).parent / 'asset-deployment' / uid
+        if folder.exists():
+            shutil.rmtree(folder)
+    removed = deployer.undeploy_mod(identity)
+    assert removed['success'], removed
+    assert not deployed.exists()
+    assert drive.downloads == 2
+    removed_second = deployer.undeploy_mod(second)
+    assert removed_second['success'], removed_second
+    assert drive.downloads == 2

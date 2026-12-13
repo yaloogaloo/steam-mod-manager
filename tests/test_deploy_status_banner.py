@@ -128,7 +128,7 @@ def test_extract_unknown_suffix_has_concrete_reason(tmp_path: Path) -> None:
     bogus.write_bytes(b"nope")
     with pytest.raises(ValueError) as exc:
         extract_archive(bogus, dest_dir=tmp_path / "out")
-    assert UNSUPPORTED_FMT_MSG in str(exc.value)
+    assert "无法识别此归档或文件已损坏" in str(exc.value)
     assert ".abc" in str(exc.value)
 
 

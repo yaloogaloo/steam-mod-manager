@@ -65,6 +65,20 @@ class BatchError(RuntimeError):
         super().__init__(ERROR_REASONS[code])
 
 
+def task_needs_rearchive(task, *, archives_enabled):
+    """A failed row must be packed again when its sealed archive cannot be reused.
+
+    ``ARCHIVE_INVALID`` is the explicit failure. Any other failure whose archive
+    is missing or already invalid is the same "需重新归档" case shown in the
+    failure list. A sealed archive stays reusable.
+    """
+    if str(task["error_code"] or "") == "ARCHIVE_INVALID":
+        return True
+    if not archives_enabled:
+        return False
+    return str(task["archive_state"] or "") != "SEALED"
+
+
 _SCHEMA = """
 CREATE TABLE backup_batches (
     queued_seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -182,6 +196,19 @@ def _token(value):
     if not isinstance(value, str) or not value.strip() or len(value) > 192 or any(ord(c) < 32 for c in value):
         raise BatchError("INVALID_REQUEST")
     return value
+
+
+def _public_task_detail(text):
+    """One-line exception text safe to show in a failure drawer."""
+    raw = " ".join(str(text or "").split())
+    if not raw:
+        return ""
+    lowered = raw.casefold()
+    if "traceback" in lowered or "sqlite" in lowered or "no such table" in lowered:
+        return ""
+    if len(raw) > 240:
+        return raw[:240].rstrip() + "…"
+    return raw
 
 
 class BatchStore:
@@ -868,7 +895,10 @@ class BatchStore:
             "platform", "source_url", "external_id", "mod_version", "mod_files", "last_known_path"
         )])
 
-    _MOD_COLUMNS = "mod_id, app_id, internal_id, platform, source_url, external_id, mod_version, mod_files, last_known_path"
+    _MOD_COLUMNS = (
+        "mod_id, app_id, internal_id, platform, source_url, external_id, "
+        "mod_version, mod_files, last_known_path, cloud_backed_up_hash, local_archive_token"
+    )
 
     def create(self, account, app_id, request_id, mod_ids=None, *, mode=None):
         _token(account)
@@ -877,11 +907,11 @@ class BatchStore:
             raise BatchError("INVALID_GAME")
         if mode is None:
             mode = "selected" if mod_ids is not None else "full"
-        if mode not in ("full", "incremental", "selected"):
+        if mode not in ("full", "incremental", "selected", "update", "upload"):
             raise BatchError("INVALID_REQUEST")
         if mode == "selected" and mod_ids is None:
             raise BatchError("INVALID_REQUEST")
-        if mode in ("full", "incremental") and mod_ids is not None:
+        if mode in ("full", "incremental", "update", "upload") and mod_ids is not None:
             raise BatchError("INVALID_REQUEST")
         try:
             selected = None if mod_ids is None else list(mod_ids)
@@ -891,7 +921,10 @@ class BatchStore:
             if any(type(mid) is not int or not -2**63 <= mid < 2**63 for mid in selected):
                 raise BatchError("INVALID_REQUEST")
             selected = sorted(set(selected))
-        request_hash = _digest([app_id, "incremental"]) if mode == "incremental" else _digest([app_id, selected])
+        request_hash = (
+            _digest([app_id, mode]) if mode in ("incremental", "update", "upload")
+            else _digest([app_id, selected])
+        )
         with self.transaction(library=True) as conn:
             prior = conn.execute("""
                 SELECT batch_id, request_hash FROM backup_batches WHERE account_key = ? AND request_id = ?
@@ -918,7 +951,30 @@ class BatchStore:
             for row in rows:
                 uid, revision = self._mod(conn, row, app_id)
                 resolved_mods.append((row["mod_id"], uid, revision))
-            if mode == "incremental":
+            # 「上传」 and 「更新」 only pack Mods whose local source directory
+            # still exists. Selected and full keep their existing membership.
+            if mode in ("update", "upload"):
+                local_ids = set()
+                for row in rows:
+                    path = str(row["last_known_path"] or "")
+                    try:
+                        exists = bool(path) and Path(path).is_dir()
+                    except OSError:
+                        exists = False
+                    if exists:
+                        local_ids.add(int(row["mod_id"]))
+                resolved_mods = [
+                    item for item in resolved_mods if int(item[0]) in local_ids
+                ]
+                if not resolved_mods:
+                    raise BatchError("EMPTY_GAME")
+            # Selected mode is an explicit upload of every checked Mod.
+            # Do not drop backed_up, outdated, or unbacked rows.
+            # 「更新」 uses the same rule as incremental: unbacked, failed, and
+            # content that no longer matches the last cloud fingerprint.
+            if mode in ("incremental", "update"):
+                from .freshness import content_outdated
+
                 latest_rows = conn.execute("""
                     WITH ranked AS (
                         SELECT t.mod_uuid, t.task_state, t.source_revision,
@@ -934,10 +990,17 @@ class BatchStore:
                     for r in latest_rows
                     if r["task_state"] in ("COMPLETED", "SKIPPED")
                 }
+                tokens = {
+                    int(row["mod_id"]): (
+                        row["cloud_backed_up_hash"],
+                        row["local_archive_token"],
+                    )
+                    for row in rows
+                }
                 resolved_mods = [
                     (mid, uid, rev)
                     for mid, uid, rev in resolved_mods
-                    if up_to_date.get(uid) != rev
+                    if up_to_date.get(uid) != rev or content_outdated(*tokens.get(int(mid), ("", "")))
                 ]
                 if not resolved_mods:
                     raise BatchError("EMPTY_GAME")
@@ -961,6 +1024,24 @@ class BatchStore:
             self._event(conn, self._batch(conn, batch_id), None, "QUEUED")
             return batch_id
 
+    def latest_completed_receipt(self, account, mod_uuid):
+        """Newest sealed upload for one Mod: receipt id, Drive file, and hash."""
+        with closing(self._connect()) as conn:
+            row = conn.execute("""
+                SELECT t.version_ref, t.archive_drive_id, t.content_sha256, t.game_key, t.mod_uuid
+                FROM backup_tasks t
+                JOIN backup_batches b ON b.batch_id = t.batch_id
+                WHERE b.account_key = ? AND t.mod_uuid = ? AND t.task_state = 'COMPLETED'
+                  AND COALESCE(t.version_ref, '') <> ''
+                  AND COALESCE(t.archive_drive_id, '') <> ''
+                  AND COALESCE(t.content_sha256, '') <> ''
+                ORDER BY b.queued_seq DESC, t.task_id DESC
+                LIMIT 1
+            """, (account, mod_uuid)).fetchone()
+        if row is None:
+            return None
+        return {key: row[key] for key in row.keys()}
+
     @staticmethod
     def _event(conn, batch, old, state, *, task_id=None, code=""):
         conn.execute("""
@@ -977,7 +1058,8 @@ class BatchStore:
               time.time() if state in BATCH_FINAL else None, batch["batch_id"]))
         self._event(conn, batch, batch["state"], state, code=code)
 
-    def _set_task(self, conn, batch, task, state, code="", *, version=None, content_sha256=None, archive_drive_id=None):
+    def _set_task(self, conn, batch, task, state, code="", *, version=None, content_sha256=None,
+                  archive_drive_id=None, detail=""):
         if state in TASK_PHASES:
             phase = state
         elif state in ("COMPLETED", "SKIPPED"):
@@ -986,13 +1068,14 @@ class BatchStore:
             phase = "PENDING"
         else:
             phase = task["current_phase"]
+        reason = _public_task_detail(detail) or ERROR_REASONS.get(code, "")
         conn.execute("""
             UPDATE backup_tasks SET task_state=?, current_phase=?, run_epoch=?, updated_at=?,
                                     attempt_count=attempt_count+?, error_code=?, error_reason=?,
                                     version_ref=?, content_sha256=?, archive_drive_id=?
             WHERE task_id=?
         """, (state, phase, batch["run_epoch"], time.time(), int(state == "SCANNING"),
-              code, ERROR_REASONS.get(code, ""), version, content_sha256, archive_drive_id or "", task["task_id"]))
+              code, reason, version, content_sha256, archive_drive_id or "", task["task_id"]))
         conn.execute("UPDATE backup_batches SET revision=revision+1 WHERE batch_id=?", (batch["batch_id"],))
         self._event(conn, batch, task["task_state"], state, task_id=task["task_id"], code=code)
 
@@ -1094,30 +1177,83 @@ class BatchStore:
             """)
         return recovered
 
+    def failed_retry_targets(self, account, batch_id, task_ids=None):
+        """Failed rows a batch retry would accept, including ARCHIVE_INVALID."""
+        with self.transaction() as conn:
+            batch = self._batch(conn, batch_id, _token(account))
+            rows, _version = self._load_failed_retry(conn, batch, task_ids)
+            return [dict(row) for row in rows]
+
+    def _load_failed_retry(self, conn, batch, task_ids):
+        # QUEUED / RUNNING / PAUSING already have a worker or a queue slot.
+        # Extra failed rows join that queue; they are not a second batch.
+        if batch["state"] not in ("PARTIAL", "FAILED", "QUEUED", "RUNNING", "PAUSING"):
+            raise BatchError("INVALID_STATE")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version >= 2:
+            sql = """
+                SELECT t.*, COALESCE(a.archive_state, '') AS archive_state
+                FROM backup_tasks t
+                LEFT JOIN backup_archives a ON a.task_id = t.task_id
+                WHERE t.batch_id=? AND t.task_state='FAILED'
+            """
+        else:
+            sql = """
+                SELECT t.*, '' AS archive_state
+                FROM backup_tasks t
+                WHERE t.batch_id=? AND t.task_state='FAILED'
+            """
+        rows = list(conn.execute(sql, (batch["batch_id"],)).fetchall())
+        if task_ids is not None:
+            selected = {int(task_id) for task_id in task_ids}
+            if not selected or selected - {row["task_id"] for row in rows}:
+                raise BatchError("INVALID_REQUEST")
+            rows = [row for row in rows if row["task_id"] in selected]
+        else:
+            selected = None
+        rows = [row for row in rows if conn.execute("""
+            SELECT COUNT(*) FROM backup_task_events
+            WHERE batch_id=? AND task_id=? AND old_state='FAILED' AND new_state='PENDING'
+        """, (batch["batch_id"], row["task_id"])).fetchone()[0] < 2]
+        if not rows or (selected is not None and len(rows) != len(selected)):
+            raise BatchError("RETRY_EXHAUSTED")
+        return rows, version
+
     def resume(self, account, batch_id, *, retry_failed=False, task_ids=None):
         with self.transaction() as conn:
             batch = self._batch(conn, batch_id, _token(account))
-            valid = ("PARTIAL", "FAILED") if retry_failed else ("PAUSED", "BLOCKED")
-            if batch["state"] not in valid:
-                raise BatchError("INVALID_STATE")
-            rows = conn.execute("""
-                SELECT * FROM backup_tasks WHERE batch_id=? AND task_state=?
-            """, (batch_id, "FAILED" if retry_failed else "PAUSED")).fetchall()
-            if task_ids is not None:
-                selected = set(task_ids)
-                if not retry_failed or not selected or selected - {row["task_id"] for row in rows}:
-                    raise BatchError("INVALID_REQUEST")
-                rows = [row for row in rows if row["task_id"] in selected]
             if retry_failed:
-                rows = [row for row in rows if conn.execute("""
-                    SELECT COUNT(*) FROM backup_task_events
-                    WHERE batch_id=? AND task_id=? AND old_state='FAILED' AND new_state='PENDING'
-                """, (batch_id, row["task_id"])).fetchone()[0] < 2]
-                if not rows or (task_ids is not None and len(rows) != len(selected)):
-                    raise BatchError("RETRY_EXHAUSTED")
+                rows, version = self._load_failed_retry(conn, batch, task_ids)
+            else:
+                if batch["state"] not in ("PAUSED", "BLOCKED"):
+                    raise BatchError("INVALID_STATE")
+                rows = conn.execute("""
+                    SELECT * FROM backup_tasks WHERE batch_id=? AND task_state='PAUSED'
+                """, (batch_id,)).fetchall()
+                if task_ids is not None:
+                    raise BatchError("INVALID_REQUEST")
+                version = 0
             for task in rows:
+                if retry_failed and task_needs_rearchive(task, archives_enabled=version >= 2):
+                    conn.execute(
+                        "UPDATE backup_tasks SET checkpoint='' WHERE task_id=?",
+                        (task["task_id"],),
+                    )
+                    if version >= 2:
+                        conn.execute(
+                            "UPDATE backup_tasks SET confirmed_bytes=0 WHERE task_id=?",
+                            (task["task_id"],),
+                        )
+                        conn.execute(
+                            "UPDATE backup_archives SET archive_state='INVALID' "
+                            "WHERE task_id=? AND archive_state != 'INVALID'",
+                            (task["task_id"],),
+                        )
                 self._set_task(conn, batch, task, "PENDING")
-            self._set_batch(conn, batch, "QUEUED")
+            # A running worker is the owner of this batch. Flipping it back to
+            # QUEUED would drop its epoch and surface as "任务当前状态不允许此操作".
+            if not retry_failed or batch["state"] in ("PARTIAL", "FAILED"):
+                self._set_batch(conn, batch, "QUEUED")
 
     @staticmethod
     def _active_task(conn, batch):
@@ -1236,7 +1372,7 @@ class BatchStore:
             return True
 
     def _result(self, epoch, task_id, code="", *, verified_version=None, content_sha256=None,
-                archive_drive_id="", skip=False, require_commit=False):
+                archive_drive_id="", skip=False, require_commit=False, detail=""):
         with self.transaction(library=True) as conn:
             batch = self._owned(conn, epoch)
             task = self._active_task(conn, batch)
@@ -1278,7 +1414,8 @@ class BatchStore:
                         raise BatchError("VERSION_REQUIRED")
             self._set_task(conn, batch, task, state, code, version=version,
                            content_sha256=content_sha256 if version else None,
-                           archive_drive_id=resolved_archive_id if version else "")
+                           archive_drive_id=resolved_archive_id if version else "",
+                           detail=detail if state == "FAILED" else "")
             return state
 
     def _finish(self, epoch, manifest_ref=None):

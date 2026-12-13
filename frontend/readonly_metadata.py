@@ -122,4 +122,11 @@ def resolve_cover(db, asset):
         cache = Path(db.db_path).parent / 'cloud-covers' / digest
         if cache.is_file() and cache.stat().st_size == cover.get('size'):
             return cache
+    try:
+        from services.cloud_metadata_sync import materialize_product_cover
+        restored = materialize_product_cover(db, asset)
+        if restored is not None and restored.is_file() and restored.stat().st_size:
+            return restored
+    except Exception:
+        pass
     return None

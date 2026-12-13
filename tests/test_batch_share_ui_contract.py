@@ -12,7 +12,7 @@ def test_acquisition_page_has_batch_share_button_and_dialog():
     assert 'id="batch-share-dialog"' in html
     assert "确认批量注册" in html
     # Button sits beside 添加 Mod inside the same registration entry.
-    entry = html.split('class="registration-entry"', 1)[1].split("</section>", 1)[0]
+    entry = html.split('class="registration-entry', 1)[1].split("</section>", 1)[0]
     assert "acquisition-add" in entry and "batch-share-open" in entry
     assert entry.index("acquisition-add") < entry.index("batch-share-open")
 

@@ -155,6 +155,37 @@ def test_manifest_retry_keeps_verified_mod_and_remote_loss_is_an_error(worlds):
     assert restarted.history("account", done["game_key"])[0]["recoverability"] == "UNVERIFIED"
 
 
+def test_invalid_cache_is_rebuilt_for_a_jar_payload(worlds):
+    from io import BytesIO
+    from zipfile import ZipFile, ZipInfo
+    source, _ = worlds
+    jar = BytesIO()
+    with ZipFile(jar, "w") as archive:
+        entry = ZipInfo("com/megacrit/cardcrawl/mod.class")
+        entry.create_system = 0
+        entry.external_attr = (0o120777 << 16) | 0x400
+        archive.writestr(entry, b"cafebabe")
+    make_mod(source, "BaseMod", "steam", {"BaseMod.jar": jar.getvalue()}, app=646570, listed=False)
+    drive = ControlledDrive()
+    service = engine(source, drive)
+    batch_id = service.store.create("account", 646570, "sts")
+    batch = service.store.batch(batch_id)
+    task, = service.store.tasks(batch_id)
+    archive_id = service._local_archive_id(batch, task)
+    stale = service.work / f"{archive_id}.zip"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_bytes(b"")
+    (service.work / f"{archive_id}.json").write_text("{", encoding="utf-8")
+    done = service.run_next("account")
+    assert done["state"] == "COMPLETED"
+    uploaded = drive.bytes[drive.archive_puts[-1]]
+    assert uploaded.startswith(b"PK")
+    with ZipFile(BytesIO(uploaded)) as archive:
+        payload = archive.read("payload/BaseMod.jar")
+    assert payload == jar.getvalue()
+    assert not list(service.work.glob("*.zip"))
+
+
 def test_pause_cancel_and_corrupt_staging(worlds):
     source, _ = worlds
     make_mod(source, "Loose", "steam", {"file.txt": b"bytes"}, listed=False)
@@ -177,13 +208,11 @@ def test_pause_cancel_and_corrupt_staging(worlds):
     archive.write_bytes(b"corrupt")
     drive.on_upload = lambda *_: None
     service.store.resume("account", batch_id)
-    failed = service.run_next("account")
-    assert failed["state"] == "FAILED" and failed["manifest_state"] == "VERIFIED"
+    recovered = service.run_next("account")
+    assert recovered["state"] == "COMPLETED"
     assert not list(service.work.glob("*.zip"))
-    task, = service.store.tasks(batch_id)
-    assert task["error_code"] in {"VERIFY_FAILED", "ARCHIVE_INVALID"}
-    service.store.resume("account", batch_id, retry_failed=True, task_ids=[task["task_id"]])
-    assert service.run_next("account")["state"] == "COMPLETED"
+    uploaded = drive.bytes[drive.archive_puts[-1]]
+    assert uploaded.startswith(b"PK") and b"corrupt" not in uploaded[:16]
     another = service.store.create("account", 480, "cancel")
     service.store.request_stop("account", another, cancel=True)
     assert service.run_next("account") is None
@@ -369,6 +398,107 @@ def test_1000_mod_game_scale_and_retry_cost(worlds, tmp_path):
     out = Path(__file__).resolve().parents[1] / "_tmp" / "agent_runs" / "stage23_takeover" / "scale_1000_metrics.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+
+
+_REFUSED = "任务当前状态不允许此操作。"
+
+
+def _retry_selected(service, batch_id, task_ids):
+    try:
+        service.retry_failed("account", batch_id, task_ids=list(task_ids))
+    except BatchError as exc:
+        assert str(exc) != _REFUSED
+        raise
+
+
+def _fail_packs(monkeypatch, limit):
+    import services.cloud_backup.pipeline as pipeline
+    from services.cloud_backup.archive_v2 import ArchiveError
+
+    real = pipeline.build_archive
+    calls = {"n": 0}
+
+    def fail_first(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= limit:
+            raise ArchiveError("ARCHIVE_INVALID", "synthetic sealed cache is unusable")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "build_archive", fail_first)
+    return calls
+
+
+def _invalid_batch(source, drive, monkeypatch):
+    payloads = {}
+    for index in range(3):
+        name = f"piece-{index}.txt"
+        body = f"payload-{index}".encode()
+        payloads[name] = body
+        make_mod(source, f"Invalid {index}", "steam", {name: body}, listed=False)
+    service = engine(source, drive)
+    batch_id = service.store.create("account", 480, "rearchive-all")
+    calls = _fail_packs(monkeypatch, 3)
+    failed = service.run_next("account")
+    assert failed["state"] == "FAILED"
+    tasks = service.store.tasks(batch_id)
+    assert [row["error_code"] for row in tasks] == ["ARCHIVE_INVALID"] * 3
+    batch = service.store.batch(batch_id)
+    stale = []
+    for task in tasks:
+        archive_id = service._local_archive_id(batch, task)
+        zip_path = service.work / f"{archive_id}.zip"
+        zip_path.write_bytes(b"STALE")
+        (service.work / f"{archive_id}.json").write_text("{", encoding="utf-8")
+        stale.append(zip_path)
+    return service, batch_id, tasks, stale, payloads, calls
+
+
+def test_batch_retry_repacks_every_selected_invalid_archive(worlds, monkeypatch):
+    source, _ = worlds
+    drive = ControlledDrive()
+    service, batch_id, tasks, stale, payloads, calls = _invalid_batch(source, drive, monkeypatch)
+    ids = [row["task_id"] for row in tasks]
+    # The failure tab used to post one retry per selected row. After the first
+    # row the batch is already queued, and the rest must still be accepted.
+    _retry_selected(service, batch_id, [ids[0]])
+    assert service.store.batch(batch_id)["state"] == "QUEUED"
+    _retry_selected(service, batch_id, ids[1:])
+    assert service.store.batch(batch_id)["state"] == "QUEUED"
+    assert [row["task_state"] for row in service.store.tasks(batch_id)] == ["PENDING"] * 3
+    assert all(not path.exists() for path in stale)
+    done = service.run_next("account")
+    assert done["state"] == "COMPLETED"
+    assert calls["n"] == 6
+    assert len(drive.archive_puts) == 3
+    found = set()
+    for file_id in drive.archive_puts:
+        blob = drive.bytes[file_id]
+        assert blob.startswith(b"PK") and blob != b"STALE"
+        with ZipFile(BytesIO(blob)) as archive:
+            for info in archive.infolist():
+                data = archive.read(info)
+                for name, body in payloads.items():
+                    if data == body:
+                        found.add(name)
+    assert found == set(payloads)
+
+
+def test_batch_retry_appends_invalid_tasks_while_another_is_running(worlds, monkeypatch):
+    source, _ = worlds
+    drive = ControlledDrive()
+    service, batch_id, tasks, stale, _payloads, _calls = _invalid_batch(source, drive, monkeypatch)
+    ids = [row["task_id"] for row in tasks]
+    _retry_selected(service, batch_id, [ids[0]])
+    with service.scheduler.claim_next("account") as run:
+        active = run.next_task()
+        assert active["task_id"] == ids[0]
+        assert service.store.batch(batch_id)["state"] == "RUNNING"
+        _retry_selected(service, batch_id, ids[1:])
+        assert service.store.batch(batch_id)["state"] == "RUNNING"
+        states = {row["task_id"]: row["task_state"] for row in service.store.tasks(batch_id)}
+        assert states[ids[0]] == "SCANNING"
+        assert states[ids[1]] == "PENDING" and states[ids[2]] == "PENDING"
+    assert all(not path.exists() for path in stale)
 
 
 if __name__ == "__main__":

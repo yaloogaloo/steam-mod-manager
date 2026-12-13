@@ -51,7 +51,7 @@ def test_cloud_workspace_actual_render(worlds, viewport, tmp_path):
         assert evaluate(window, "$('cloud-usage').textContent.includes('/') && $('v2-storage-smm').textContent.trim() !== ''")
         assert evaluate(window, "$('v2-mods-table').querySelectorAll('thead th').length") == 8
         assert evaluate(window, "$('v2-task-table').querySelectorAll('thead th').length") == 4
-        assert evaluate(window, "!$('v2-hero-card').hidden && !$('cloud-ctrl-overview').hidden && $('cloud-ctrl-tasks').hidden")
+        assert evaluate(window, "!$('v2-hero-card').hidden && $('cloud-ctrl-overview').classList.contains('is-active') && getComputedStyle($('cloud-ctrl-tasks')).visibility==='hidden' && getComputedStyle($('cloud-ctrl-tasks')).display!=='none'")
         assert evaluate(window, "$('v2-pause').hidden && $('v2-resume').hidden && $('v2-cancel').hidden && $('v2-retry-failed').hidden")
         assert evaluate(window, "(() => { const el = $('cloud-view-overview').querySelector('.cloud-table-scroll'); return getComputedStyle(el).maxHeight === 'none' && el.scrollHeight <= el.clientHeight + 1; })()")
         dpr = evaluate(window, 'window.devicePixelRatio')
@@ -90,8 +90,8 @@ def test_cloud_workspace_actual_render(worlds, viewport, tmp_path):
         # Create a synthetic V2 batch so the Tasks tab renders live task rows
         batch_id = controller._v2_engine().store.create('fixture', 480, 'ui-render-req', mode='full')
         evaluate(window, "$('cloud-tab-tasks').click(); refreshCloud(true);")
-        assert evaluate(window, "!$('cloud-view-tasks').hidden && $('cloud-view-overview').hidden && !$('v2-hero-card').hidden && !$('cloud-ctrl-tasks').hidden && $('cloud-ctrl-overview').hidden")
-        wait_until(window, "$('v2-tasks-body').querySelector('progress') !== null")
+        assert evaluate(window, "!$('cloud-view-tasks').hidden && $('cloud-view-overview').hidden && !$('v2-hero-card').hidden && $('cloud-ctrl-tasks').classList.contains('is-active') && getComputedStyle($('cloud-ctrl-overview')).visibility==='hidden'")
+        wait_until(window, "$('v2-tasks-body').querySelector('progress') !== null && $('v2-task-live').hidden===false && $('v2-task-empty').hidden===true")
         assert evaluate(window, "$('v2-tasks-body').querySelectorAll('tr:not(.cloud-detail) td').length") == 4
         assert evaluate(window, "$('v2-tasks-tab-badge').textContent === '排队中'")
         assert evaluate(window, "!$('v2-pause').hidden && !$('v2-cancel').hidden && $('v2-resume').hidden")

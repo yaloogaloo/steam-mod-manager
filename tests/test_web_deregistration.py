@@ -131,13 +131,13 @@ def test_cleanup_shared_path_and_pending_recovery(tmp_path,monkeypatch):
             db._conn.execute('UPDATE mods SET cover_path=? WHERE mod_id=?',(str(files[0]),ids[2].mod_id));db._conn.commit()
             with pytest.raises(PermissionError,match='共享'):exclusive_archive(db,r,pk)
             db._conn.execute('UPDATE mods SET cover_path=? WHERE mod_id=?',('',ids[2].mod_id));db._conn.commit()
-            original=cleanup.shutil.rmtree
-            monkeypatch.setattr(cleanup.shutil,'rmtree',lambda *a,**kw:(_ for _ in ()).throw(OSError('occupied after commit')))
+            original=cleanup.remove_directory_tree
+            monkeypatch.setattr(cleanup,'remove_directory_tree',lambda *a,**kw:(_ for _ in ()).throw(OSError('occupied after commit')))
             with pytest.raises(RuntimeError,match='登记已注销'):service.remove_mod_registration(pk,cleanup_resources=r)
             assert db.get_mod_backup_row(pk) is None
             journals=list(r.path('mod/.smm-unregister').glob('*/operation.json'));assert len(journals)==1
             assert (journals[0].parent/'archive').exists()
-            monkeypatch.setattr(cleanup.shutil,'rmtree',original)
+            monkeypatch.setattr(cleanup,'remove_directory_tree',original)
             result=recover_pending(service,r,journals[0].parent.name)
             assert result['state']=='complete' and not (journals[0].parent/'archive').exists()
             assert recover_pending(service,r,journals[0].parent.name)['state']=='complete'
@@ -160,9 +160,40 @@ def test_cleanup_refuses_occupied_file_before_database_change(tmp_path):
     assert handle!=ctypes.c_void_p(-1).value
     try:
         with r.bind():
-            with pytest.raises(OSError,match='占用'):ModRegistrationRemovalService(db=db).remove_mod_registration(pk,cleanup_resources=r)
+            with pytest.raises(OSError,match='占用') as caught:
+                ModRegistrationRemovalService(db=db).remove_mod_registration(pk,cleanup_resources=r)
+            assert 'WinError' not in str(caught.value) and 'Traceback' not in str(caught.value)
             assert folder.is_dir() and db.get_mod_backup_row(pk)
     finally:kernel.CloseHandle(handle);db.close()
+
+
+def test_deregister_dialog_uses_footer_actions_and_player_copy():
+    root=Path(__file__).resolve().parents[1]
+    html=(root/'frontend/web/index.html').read_text(encoding='utf-8')
+    js=(root/'frontend/web/mod_operations.js').read_text(encoding='utf-8')
+    css=(root/'frontend/web/style.css').read_text(encoding='utf-8')
+    dialog=html.split('id="deregister-dialog"',1)[1].split('</dialog>',1)[0]
+    footer=dialog.split('<footer>',1)[1]
+    assert 'id="deregister-close"' not in dialog.split('<footer>',1)[0]
+    assert footer.index('id="deregister-close"')<footer.index('id="deregister-confirm"')
+    assert 'smm-btn-danger' in js and '#deregister-dialog .smm-btn-danger' in css
+    assert 'UUID' not in js and '侧车' not in js and 'CAS' not in js
+    assert '仅注销，保留本地文件' in js
+
+
+def test_cleanup_readonly_archive_deletes_after_clearing_bit(tmp_path):
+    import os, stat
+    from services.registration_removal import ModRegistrationRemovalService
+    app=QApplication.instance() or QApplication([])
+    r,ids=initialize(tmp_path/'readonly');db=r.db;pk=ids[1].mod_id
+    folder=Path(db.get_mod_backup_row(pk)['last_known_path'])
+    os.chmod(folder/'payload.txt', stat.S_IREAD)
+    try:
+        with r.bind():
+            result=ModRegistrationRemovalService(db=db).remove_mod_registration(pk,cleanup_resources=r)
+            assert result.success and result.filesystem_touched
+            assert not folder.exists() and db.get_mod_backup_row(pk) is None
+    finally:db.close()
 
 
 

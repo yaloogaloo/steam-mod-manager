@@ -11,6 +11,14 @@ from .library_adapter import LibraryAdapter
 from .web_window import WebLibraryWindow
 
 
+def _start_metadata_sync(db) -> None:
+    try:
+        from services.cloud_metadata_sync import start_metadata_runtime
+        start_metadata_runtime(db)
+    except Exception:
+        logging.getLogger(__name__).exception("cloud metadata sync did not start")
+
+
 def _execute(db, *, resources=None, writable=False):
     """One real application loop; dispose WebEngine while QApplication is alive."""
     from shiboken6 import delete, isValid
@@ -28,6 +36,11 @@ def _execute(db, *, resources=None, writable=False):
         window.show()
         return app.exec()
     finally:
+        try:
+            from services.cloud_metadata_sync import stop_metadata_runtime
+            stop_metadata_runtime()
+        except Exception:
+            pass
         if window is not None and isValid(window):
             while not window.bridge.shutdown():
                 app.processEvents()
@@ -56,6 +69,7 @@ def run_validation(root):
         db=DatabaseManager.open_existing(database,read_only=False)
         resources=BusinessResources(root,db,steam_api_url=os.environ.get('SMM_VALIDATION_STEAM_API',''))
         started=True
+        _start_metadata_sync(db)
         return _execute(db,resources=resources,writable=True)
     finally:
         # _execute closes only after every business thread has stopped.
@@ -79,6 +93,7 @@ def run(*, read_only=False):
         try:resources=ProductionResources(root,db,library)
         except Exception:
             db.close();raise
+        _start_metadata_sync(db)
         return _execute(db,resources=resources,writable=True)
     from .readonly_runtime import install_readonly_runtime
     from services.mutation_context import suspend_mutation_context, reset_mutation_context

@@ -87,7 +87,7 @@ async function openDeploymentInspector(iid,trigger){
   const context={asset:{...asset,size:null},data:null,game:$('game').value,epoch:S.epoch,view:workbenchView,trigger,read:++deploymentDetailRead,comparisonScroll:$('snapshot-comparison').scrollTop};
   deploymentDetail=context;
   if(workbenchView==='snapshots'){
-    $('snapshot-comparison').hidden=true;
+    $('snapshot-comparison').hidden=false;
     $('snapshot-detail-slot').hidden=false;
     $('snapshot-detail-slot').append($('deployment-inspector'));
   }else{
@@ -112,12 +112,20 @@ function rowsByOrder(order){
   return order.map(id=>map.get(id)).filter(Boolean);
 }
 
+function orderMoveTitle(canEdit, action){
+  if(canEdit) return action;
+  return deploymentData?.playerNote || '当前无法调整加载顺序';
+}
+
 function renderOrderRowButtons(row, i, rowsLength, canEdit, compact){
+  const upTitle=escape(orderMoveTitle(canEdit, '上移'));
+  const downTitle=escape(orderMoveTitle(canEdit, '下移'));
+  const edgeTitle=escape(orderMoveTitle(canEdit, '调整顺序'));
   if(compact){
-    return `<div class="order-buttons"><button type="button" data-order-up="${escape(row.internal_id)}" data-order-action="up" aria-label="上移" title="上移" ${!canEdit||i===0?'disabled':''}>↑</button><button type="button" data-order-down="${escape(row.internal_id)}" data-order-action="down" aria-label="下移" title="下移" ${!canEdit||i===rowsLength-1?'disabled':''}>↓</button><button type="button" class="order-more-btn" data-order-more="${escape(row.internal_id)}" data-order-action="more" aria-label="更多顺序操作" aria-haspopup="menu" aria-controls="order-more-menu" title="更多" ${canEdit?'':'disabled'}>⋯</button></div>`;
+    return `<div class="order-buttons"><button type="button" data-order-up="${escape(row.internal_id)}" data-order-action="up" aria-label="上移" title="${upTitle}" ${!canEdit||i===0?'disabled':''}>↑</button><button type="button" data-order-down="${escape(row.internal_id)}" data-order-action="down" aria-label="下移" title="${downTitle}" ${!canEdit||i===rowsLength-1?'disabled':''}>↓</button><button type="button" class="order-more-btn" data-order-more="${escape(row.internal_id)}" data-order-action="more" aria-label="更多顺序操作" aria-haspopup="menu" aria-controls="order-more-menu" title="${canEdit?'更多':edgeTitle}" ${canEdit?'':'disabled'}>⋯</button></div>`;
   }
   const disabled=!canEdit;
-  return `<div class="order-buttons"><button data-order-top="${escape(row.internal_id)}" data-order-action="top" aria-label="置顶" title="置顶" ${disabled||i===0?'disabled':''}>${icon('move-top')}</button><button data-order-up="${escape(row.internal_id)}" data-order-action="up" aria-label="上移" ${disabled||i===0?'disabled':''}>↑</button><button data-order-down="${escape(row.internal_id)}" data-order-action="down" aria-label="下移" ${disabled||i===rowsLength-1?'disabled':''}>↓</button><button data-order-bottom="${escape(row.internal_id)}" data-order-action="bottom" aria-label="置底" title="置底" ${disabled||i===rowsLength-1?'disabled':''}>${icon('move-bottom')}</button><button data-order-view="${escape(row.internal_id)}" data-order-action="view">详情</button></div>`;
+  return `<div class="order-buttons"><button data-order-top="${escape(row.internal_id)}" data-order-action="top" aria-label="置顶" title="${disabled?edgeTitle:'置顶'}" ${disabled||i===0?'disabled':''}>${icon('move-top')}</button><button data-order-up="${escape(row.internal_id)}" data-order-action="up" aria-label="上移" title="${upTitle}" ${disabled||i===0?'disabled':''}>↑</button><button data-order-down="${escape(row.internal_id)}" data-order-action="down" aria-label="下移" title="${downTitle}" ${disabled||i===rowsLength-1?'disabled':''}>↓</button><button data-order-bottom="${escape(row.internal_id)}" data-order-action="bottom" aria-label="置底" title="${disabled?edgeTitle:'置底'}" ${disabled||i===rowsLength-1?'disabled':''}>${icon('move-bottom')}</button><button data-order-view="${escape(row.internal_id)}" data-order-action="view">详情</button></div>`;
 }
 
 function renderOrderList(rows){
@@ -134,8 +142,9 @@ function renderOrderList(rows){
     const meta=compact
       ? `${escape(row.platform||'')}${row.warning?` · <span class="order-warning">${escape(row.warning)}</span>`:''}`
       : `${escape(row.platform)} · 已部署${row.warning?`<span class="order-warning"> · ${escape(row.warning)}</span>`:''}`;
-    const canEdit=!!data.enabled;
-    return `<article class="deployment-row" data-order-id="${escape(row.internal_id)}" role="listitem" data-order-index="${i}"><button type="button" class="drag-handle" draggable="${canEdit?'true':'false'}" aria-label="拖动调整顺序" data-order-action="drag" ${canEdit?'':'disabled'}>⠿</button><span class="order-number">${i+1}</span><div class="order-cover" data-cover="${escape(row.token)}">${asset?coverMarkup(asset):''}</div><div class="order-name" title="${escape(row.name)}"><strong>${escape(row.name)}</strong><small>${meta}</small></div>${renderOrderRowButtons(row,i,rows.length,canEdit,compact)}</article>`;
+    const canEdit=!!data.enabled && !!data.backend;
+    const dragTitle=escape(canEdit?'拖动调整顺序':(data.playerNote||'当前无法调整加载顺序'));
+    return `<article class="deployment-row" data-order-id="${escape(row.internal_id)}" role="listitem" data-order-index="${i}"><button type="button" class="drag-handle" draggable="${canEdit?'true':'false'}" aria-label="拖动调整顺序" title="${dragTitle}" data-order-action="drag" ${canEdit?'':'disabled'}>⠿</button><span class="order-number">${i+1}</span><div class="order-cover" data-cover="${escape(row.token)}">${asset?coverMarkup(asset):''}</div><div class="order-name" title="${escape(row.name)}"><strong>${escape(row.name)}</strong><small>${meta}</small></div>${renderOrderRowButtons(row,i,rows.length,canEdit,compact)}</article>`;
   }).join('')||'<p class="quiet">当前游戏没有已部署 Mod。</p>';
   clearOrderDropIndicator();
   $('deployment-list').scrollTop=scroll;
@@ -232,6 +241,39 @@ async function softRefreshOrderVersion({render=true,diagnose=false}={}){
   }catch(_){ /* keep optimistic UI */ }
 }
 
+const ORDER_HELP_LEAD='拖动把手，或使用上移、下移。只调整当前游戏已部署 Mod 的顺序。';
+const ORDER_BY_FILENAME='当前游戏按文件名/游戏内置规则加载，无需手动排序';
+
+function orderUsesBuiltinRules(data){
+  return !data?.backend && !(data?.reason||'').includes('其它');
+}
+
+function orderPlayerNote(data){
+  if(!data) return '';
+  if(orderUsesBuiltinRules(data)) return ORDER_BY_FILENAME;
+  if(!data.backend || !data.enabled) return data.reason || '当前无法调整加载顺序';
+  const lines=[];
+  if(data.order_path) lines.push('排序文件：'+data.order_path);
+  if(data.projection_path) lines.push('游戏投影：'+data.projection_path);
+  return lines.join('\n') || '已接入加载顺序，调整后自动保存';
+}
+
+function applyOrderCapability(data){
+  if(!data) return;
+  const note=orderPlayerNote(data);
+  data.playerNote=note;
+  const builtin=orderUsesBuiltinRules(data);
+  const lead=$('deployment-help-lead');
+  if(lead) lead.textContent=data.enabled ? ORDER_HELP_LEAD : (note.split('\n')[0] || ORDER_HELP_LEAD);
+  const head=document.querySelector('#deployment-help-panel h3');
+  if(head) head.textContent=builtin ? '无需手动排序' : (data.enabled ? '按游戏规则即时保存' : '当前无法调整顺序');
+  const technical=[];
+  if(data.backend && data.order_path) technical.push('排序文件：'+data.order_path);
+  if(data.backend && data.projection_path) technical.push('游戏投影：'+data.projection_path);
+  if($('deployment-paths')) $('deployment-paths').textContent=technical.length ? technical.join('\n') : note;
+  if($('deployment-paths-inline')) $('deployment-paths-inline').textContent=builtin ? '' : technical.join('\n');
+}
+
 async function refreshDeployment(force=false, {diagnose=true}={}){
   if(workbenchView==='snapshots')return refreshSnapshots();
   const read=++orderRead,game=$('game').value,epoch=S.epoch;
@@ -247,13 +289,15 @@ async function refreshDeployment(force=false, {diagnose=true}={}){
       deploymentData=data;
       if(force) orderPending=null;
     }
-    $('summary').textContent=`${data.rows.length} 个已部署 Mod · ${data.backend?(data.enabled?'加载顺序':'排序受限'):'不支持加载顺序'}`;
+    applyOrderCapability(deploymentData);
+    const note=deploymentData.playerNote||'';
+    const modeLabel=!deploymentData.backend
+      ? ((deploymentData.reason||'').includes('其它')?'请选择具体游戏':'无需手动排序')
+      : (deploymentData.enabled?'加载顺序':'排序受限');
+    $('summary').textContent=`${deploymentData.rows.length} 个已部署 Mod · ${modeLabel}`;
     document.querySelector('.breadcrumb').innerHTML='工作台 <span>/</span> 部署工作台';
-    $('deployment-caption').textContent=data.enabled?'仅显示已部署 Mod · 调整顺序后自动保存':data.reason||'仅显示已部署 Mod';
-    $('deployment-caption').title=$('deployment-caption').textContent;
-    const pathsText=`排序：${data.order_path||'未准入'}\n投影：${data.projection_path||'未准入'}`;
-    if($('deployment-paths'))$('deployment-paths').textContent=pathsText;
-    if($('deployment-paths-inline'))$('deployment-paths-inline').textContent=pathsText;
+    $('deployment-caption').textContent=deploymentData.enabled?'仅显示已部署 Mod · 调整顺序后自动保存':(note.split('\n')[0]||'仅显示已部署 Mod');
+    $('deployment-caption').title=note||$('deployment-caption').textContent;
     if(data.projection_error) orderFeedback(data.projection_error);
     $('order-retry').hidden=!data.retry_projection;
     $('order-retry').disabled=!data.enabled;

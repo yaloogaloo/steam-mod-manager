@@ -1,6 +1,7 @@
 {
-  "css": ["style.css", "cloud_backup.css"],
+  "css": ["tokens.css", "style.css", "cloud_backup.css"],
   "js": [
+    "store.js",
     "app.js",
     "organization.js",
     "acquisition.js",
@@ -18,7 +19,7 @@
     "asset_management.js",
     "advanced_editor.js",
     "batch_management.js",
-    "custom_features.js",
+    "smm_dialog.js",
     "cloud_backup.js"
   ]
 }

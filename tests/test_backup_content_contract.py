@@ -117,7 +117,7 @@ def test_backup_content_contract_allows_only_metadata_cover_offline(
     assert sync_after_metadata_change(pk, folder, "import")
     drain_backup_queue(timeout=5.0)
 
-    dest = backup_root(pk)
+    dest = backup_root(created.internal_id)
     assert (dest / BACKUP_METADATA_NAME).is_file()
     assert list(dest.glob("cover.*"))
     assert (dest / "offline" / "index.html").is_file()
@@ -134,7 +134,7 @@ def test_backup_content_contract_rejects_forbidden_if_planted(
     root = tmp_path / "data"
     root.mkdir()
     monkeypatch.setattr("services.metadata_backup.data_dir", lambda: root)
-    dest = backup_root("960099")
+    dest = root / "mod_backup" / "96009999-0000-4000-8000-000000000099"
     dest.mkdir(parents=True)
     (dest / BACKUP_METADATA_NAME).write_text("{}", encoding="utf-8")
     (dest / "evil.pak").write_bytes(b"bad")

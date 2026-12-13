@@ -79,11 +79,14 @@ def test_v2_ui_game_batch_queue_retry_history_restore_and_restart(worlds):
         assert v2['tasks'] == []
         assert len(v2['failed_tasks']) == 1
         assert v2['failed_tasks'][0]['error_code'] == 'REMOTE_VERIFY_FAILED'
+        assert v2['failed_tasks'][0]['error_reason'] == 'synthetic ui failure'
         assert v2['failed_tasks'][0]['failed_stage'] == 'UPLOADING'
         assert v2['failed_tasks'][0]['batch_id'] == b480['batch_id']
         assert v2['game']['failed_count'] == 1
         assert v2['game']['backed_up_count'] == 2
-        assert v2['game']['backed_up_count'] + v2['game']['pending_count'] == v2['game']['local_total']
+        assert v2['game']['pending_count'] == sum(m['cloud_state'] == 'pending' for m in v2['game_mods'])
+        pure_failed = sum(m['cloud_state'] == 'failed' for m in v2['game_mods'])
+        assert v2['game']['backed_up_count'] + v2['game']['pending_count'] + pure_failed == v2['game']['local_total']
 
         failed_id = v2['failed_tasks'][0]['task_id']
         puts_before_retry = len(drive.archive_puts)

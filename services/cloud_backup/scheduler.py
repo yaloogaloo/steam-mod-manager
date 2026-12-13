@@ -125,10 +125,10 @@ class Run:
             self._invoke(self.store._checkpoint, block_code=code, retry_after=retry_after)
             self._fence.close()
 
-    def fail_task(self, task_id, code):
+    def fail_task(self, task_id, code, detail=""):
         if code not in TASK_ERROR_CODES:
             raise BatchError("INVALID_REQUEST")
-        return self._invoke(self.store._result, task_id, code)
+        return self._invoke(self.store._result, task_id, code, detail=detail)
 
     def record_verified_task(self, task_id, version_ref, content_sha256):
         """Accept an already verified v2 version from the worker boundary."""

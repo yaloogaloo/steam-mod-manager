@@ -1,7 +1,9 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 from types import SimpleNamespace
 from uuid import uuid4
@@ -126,27 +128,29 @@ def test_verified_single_github_zip_reuses_bytes_and_checks_coverage(root):
     ['leaf', 'leaf/child.txt'],
     ['same', 'SAME'],
 ])
-def test_bad_zip_paths_never_seal(root, names):
+def test_bad_zip_paths_stay_inside_the_payload_blob(root, names):
     source = root / 'source'
     source.mkdir()
     zip_file(source / 'bad.zip', names)
-    with pytest.raises(engine.ArchiveError) as error:
-        build(root, modem(source, ['bad.zip']))
-    assert error.value.code == 'ARCHIVE_INVALID'
-    assert not list((root / 'stage').iterdir())
+    sealed = build(root, modem(source, ['bad.zip']))
+    assert sealed.manifest['layout'] == 'original-zip'
+    restored = restore(root, sealed)
+    assert (restored / 'bad.zip').is_file()
+    assert digest(restored / 'bad.zip') == digest(source / 'bad.zip')
     assert not (root / 'outside.txt').exists()
+    assert not any(path.name == 'outside.txt' for path in restored.rglob('*'))
 
 
 def test_invalid_zip_contents_do_not_get_direct_reuse(root):
     source = root / 'source'
     source.mkdir()
     write(source / 'broken.zip', b'not a zip')
-    with pytest.raises(engine.ArchiveError) as error:
-        build(root, modem(source, ['broken.zip']))
-    assert error.value.code == 'ARCHIVE_INVALID'
+    sealed = build(root, modem(source, ['broken.zip']))
+    assert sealed.manifest['layout'] == 'bundle'
+    assert digest(restore(root, sealed) / 'broken.zip') == digest(source / 'broken.zip')
 
 
-def test_encrypted_or_symlink_zip_record_is_not_archived(root):
+def test_symlink_zip_record_is_stored_as_opaque_payload(root):
     source = root / 'source'
     source.mkdir()
     with ZipFile(source / 'symlink.zip', 'w') as archive:
@@ -154,9 +158,42 @@ def test_encrypted_or_symlink_zip_record_is_not_archived(root):
         entry.create_system = 3
         entry.external_attr = 0o120777 << 16
         archive.writestr(entry, 'target')
-    with pytest.raises(engine.ArchiveError) as error:
-        build(root, modem(source, ['symlink.zip']))
-    assert error.value.code == 'ARCHIVE_INVALID'
+    sealed = build(root, modem(source, ['symlink.zip']))
+    assert sealed.manifest['layout'] == 'original-zip'
+    assert digest(sealed.path) == digest(source / 'symlink.zip')
+
+
+def _sts_jar():
+    buffer = io.BytesIO()
+    with ZipFile(buffer, 'w') as archive:
+        code = ZipInfo('com/megacrit/cardcrawl/mod.class')
+        code.create_system = 0
+        code.external_attr = (0o120777 << 16) | 0x400
+        code.compress_type = ZIP_STORED
+        archive.writestr(code, b'cafebabe')
+        manifest = ZipInfo('META-INF/MANIFEST.MF')
+        manifest.create_system = 0
+        manifest.external_attr = 0x81B40400
+        archive.writestr(manifest, b'Manifest-Version: 1.0\n')
+    return buffer.getvalue()
+
+
+def test_sts_jar_odd_external_attr_packs_as_a_regular_member(root):
+    source = root / 'source'
+    source.mkdir()
+    payload = _sts_jar()
+    write(source / 'BaseMod.jar', payload)
+    sealed = build(root, modem(source))
+    assert sealed.manifest['layout'] == 'bundle'
+    with ZipFile(sealed.path) as archive:
+        infos = archive.infolist()
+        assert any(info.filename == 'payload/BaseMod.jar' for info in infos)
+        for info in infos:
+            assert info.create_system == 3
+            assert stat.S_IFMT(info.external_attr >> 16) == stat.S_IFREG
+            assert (info.external_attr & 0x400) == 0
+            assert not info.flag_bits & 1
+    assert (restore(root, sealed) / 'BaseMod.jar').read_bytes() == payload
 
 
 def test_archive_reuse_and_local_corruption_detection(root):

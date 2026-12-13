@@ -65,7 +65,7 @@ def verify(window, resources, ids):
     js("$('game').value='1142710';load()")
     wait("!$('refresh').disabled&&S.assets.length===2")
     js('inspect(S.assets.find(a=>a.internal_id===' + json.dumps(ids[1].internal_id) + '))')
-    wait('S.details&&S.details.internal_id===' + json.dumps(ids[1].internal_id))
+    wait('S.details&&S.details.preview===false&&S.details.internal_id===' + json.dumps(ids[1].internal_id))
     assert js("!$('manage-types') && !$('editor').open")
     assert js("!document.querySelector('.inspector-scroll').innerText.includes('资产状态')")
     assert js("!document.querySelector('.inspector-identity .deployed') && !document.querySelector('.inspector-properties')")
@@ -93,7 +93,7 @@ def verify(window, resources, ids):
     opened = json.loads(js("JSON.stringify($('inspector-type-menu').getBoundingClientRect().toJSON())"))
     assert opened['left'] >= 0 and opened['top'] >= 0 and opened['bottom'] <= js('innerHeight') + 1 and opened['right'] <= js('innerWidth') + 1
     assert opened['width'] <= 220 and opened['width'] < js("document.querySelector('#inspector').getBoundingClientRect().width")
-    assert js("!$('inspector-type-menu').closest('.inspector-scroll') && getComputedStyle($('inspector-type-menu')).backgroundColor==='rgb(36, 48, 51)' && getComputedStyle($('inspector-type-menu').querySelector('[aria-selected=true] svg')).color==='rgb(112, 201, 178)'")
+    assert js("!$('inspector-type-menu').closest('.inspector-scroll') && getComputedStyle($('inspector-type-menu')).backgroundColor==='rgb(36, 48, 51)' && getComputedStyle($('inspector-type-menu').querySelector('[aria-selected=true] svg')).color==='rgb(111, 191, 168)'")
     evidence = Path(__file__).resolve().parents[1] / '_tmp' / 'agent_runs' / 'inspector-mod-type'
     evidence.mkdir(parents=True, exist_ok=True)
     window.grab().save(str(evidence / 'type-menu.png'))
@@ -197,7 +197,7 @@ def verify(window, resources, ids):
     wait("$('detail').open")
     js("$('detail-return').click();document.querySelector('[data-command=edit]').click()")
     wait("$('editor').open")
-    js("$('edit-cancel').click();$('inspector-more').click();document.querySelector('[data-action=tags]').click()")
+    js("$('edit-cancel').click();document.querySelector('[data-inspector-tags]').click()")
     wait("$('organization').open&&!!$('tag-query')")
     label = '超长用户标签_' * 8
     js("$('tag-query').value=" + json.dumps(label) + ";$('tag-add').click()")
@@ -209,7 +209,7 @@ def verify(window, resources, ids):
     QTest.qWait(150)
     window.grab().save(str(resources.path('long-user-tag.png')))
     assert js("document.querySelector('.inspector-scroll').scrollWidth<=document.querySelector('.inspector-scroll').clientWidth+1")
-    js("$('inspector-more').click();document.querySelector('[data-action=tags]').click()")
+    js("document.querySelector('[data-inspector-tags]').click()")
     wait("$('organization').open&&!!$('tag-query')")
     js("[...document.querySelectorAll('[data-remove-tag]')].find(e=>e.dataset.removeTag===" + json.dumps(label) + ').click()')
     wait('!S.busy&&!O.tags.tags.includes(' + json.dumps(label) + ')')
@@ -221,7 +221,7 @@ def verify(window, resources, ids):
     wait("!$('refresh').disabled&&S.assets.length===1")
     assert js("[...$('type').options].map(o=>o.textContent).join('|')") == '全部类型|未设置类型|另一游戏类型'
     js('inspect(S.assets.find(a=>a.internal_id===' + json.dumps(ids[2].internal_id) + '))')
-    wait('S.details&&S.details.internal_id===' + json.dumps(ids[2].internal_id))
+    wait('S.details&&S.details.preview===false&&S.details.internal_id===' + json.dumps(ids[2].internal_id))
     assert db.get_category_tags(ids[2].mod_id) == ['另一游戏标签']
     js("$('inspector-type-action').click()")
     wait("$('inspector-type-menu').matches(':popover-open')")
@@ -236,8 +236,8 @@ def verify(window, resources, ids):
     js("$('game').value='1142710';load()")
     wait("!$('refresh').disabled&&S.assets.length===2")
     js('inspect(S.assets.find(a=>a.internal_id===' + json.dumps(ids[0].internal_id) + '))')
-    wait('S.details&&S.details.internal_id===' + json.dumps(ids[0].internal_id))
-    assert js("document.querySelector('.inspector-identity .deployed').textContent==='已部署' && !document.querySelector('.inspector-user-tags') && document.querySelector('.inspector-type-name').textContent==='内容'")
+    wait('S.details&&S.details.preview===false&&S.details.internal_id===' + json.dumps(ids[0].internal_id))
+    assert js("document.querySelector('.inspector-identity .deployed').textContent==='已部署' && !document.querySelector('.inspector-tag') && !!document.querySelector('[data-inspector-tags]') && document.querySelector('.inspector-type-name').textContent==='内容'")
     assert js("!document.querySelector('.inspector-scroll').innerText.includes('无标签')")
     assert not console
     return {'passed': True, 'commands': commands, 'cancel_writes': 0, 'cancel_focus': cancel_focus,

@@ -1,4 +1,13 @@
 'use strict';
+document.documentElement.dataset.focusSource = 'pointer';
+document.addEventListener('pointerdown', () => {
+  document.documentElement.dataset.focusSource = 'pointer';
+}, true);
+document.addEventListener('keydown', event => {
+  if (event.key === 'Tab' || event.key === 'Enter' || event.key === ' ' || event.key.startsWith('Arrow')) {
+    document.documentElement.dataset.focusSource = 'key';
+  }
+}, true);
 const paths = {
   filter: 'M4 6h16 M7 12h10 M10 18h4',
   grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
@@ -30,6 +39,8 @@ const paths = {
   'circle-alert': 'M12 8v5 M12 17h.01 M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
   'chevron-down': 'M6 9l6 6 6-6',
   star: 'M12 3.25l2.7 5.47 6.04.88-4.37 4.26 1.03 6.02L12 17.04l-5.4 2.84 1.03-6.02L3.26 9.6l6.04-.88z',
+  camera: 'M4 8h3l2-2h6l2 2h3v11H4z M12 16.5a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4',
+  'eye-off': 'M3 3l18 18 M10.5 6.3A9 9 0 0 1 21 12 M6.2 6.8A9 9 0 0 0 3 12c1.6 3.2 5 6 9 6 1.3 0 2.5-.3 3.6-.8',
   check: 'M5 12l4 4 10-10',
   swap: 'M9 6L4 12l5 6 M15 6l5 6-5 6'
 };
@@ -118,6 +129,10 @@ window.addEventListener('smm-bridge-disconnected', () => {
 function receiveBridgeResponse(raw) {
   let message;
   try { message = JSON.parse(raw); } catch { return; }
+  if (message && message.event === 'game-header' && typeof applyGameHeader === 'function') {
+    applyGameHeader(message);
+    return;
+  }
   const pending = requests.get(message?.request);
   if (!pending) return;
   if (typeof message.progress === 'string') {
@@ -317,6 +332,7 @@ async function load() {
   syncGamePicker();
   sanitizeLibraryStatusFilter();
   S.detailCache.clear();
+  AppStore.adopt($('game').value);
   const epoch = ++S.epoch;
   const previousCollection = $('collection').value;
   const previousAssets = S.assets;
@@ -326,7 +342,7 @@ async function load() {
   let userScrolled = false;
   const noteScroll = () => { userScrolled = true; };
   $('viewport').addEventListener('scroll', noteScroll);
-  $('refresh').disabled = true;
+  for (const id of ['refresh', 'workspace-refresh']) { const node = $(id); if (node) node.disabled = true; }
   $('results').hidden = false;
   $('results').textContent = '正在读取数据库快照…';
   for (const asset of S.coverQueue) S.coverPending.delete(asset.token);
@@ -338,6 +354,7 @@ async function load() {
     if (epoch !== S.epoch) return false;
     S.snapshot = result.snapshot;
     S.assets = result.assets;
+    AppStore.takeStale('library');
     S.customGames = result.custom_games || [];
     S.collections = result.collections;
     const previousType=$('type').value;
@@ -349,7 +366,7 @@ async function load() {
     $('all-count').textContent = S.assets.length;
     $('fav-count').textContent = S.assets.filter(a => a.favorite).length;
     $('collection-count').textContent = S.collections.length;
-    if (S.space !== 'custom') $('summary').textContent = `${S.assets.length.toLocaleString()} 个 Mod · ${S.assets.filter(a=>a.deployed).length.toLocaleString()} 已部署 · ${S.assets.filter(a=>a.favorite).length} 已收藏`;
+    if (S.space === 'library' || S.space === 'deployment') $('summary').textContent = `${S.assets.length.toLocaleString()} 个 Mod · ${S.assets.filter(a=>a.deployed).length.toLocaleString()} 已部署 · ${S.assets.filter(a=>a.favorite).length} 已收藏`;
     const gameOpt = $('game').selectedOptions[0];
     if (gameOpt?.value === '__other__') $('game-caption').textContent = '其它 · 聚合小众游戏（非 Steam AppID）';
     else $('game-caption').textContent = (gameOpt?.text || '') + ' · AppID ' + $('game').value;
@@ -371,7 +388,7 @@ async function load() {
     return false;
   } finally {
     $('viewport').removeEventListener('scroll', noteScroll);
-    if (epoch === S.epoch) $('refresh').disabled = false;
+    if (epoch === S.epoch) for (const id of ['refresh', 'workspace-refresh']) { const node = $(id); if (node) node.disabled = false; }
     if (S.space==='acquire' && typeof refreshAcquisition==='function') refreshAcquisition();
     if (S.space==='deployment' && typeof refreshDeployment==='function') refreshDeployment();
   }
@@ -384,7 +401,12 @@ function sanitizeLibraryStatusFilter() {
   if (!LIBRARY_STATUS_FILTERS.has($('status').value)) $('status').value = 'all';
 }
 
+function syncClearSearch() {
+  const button = $('clear-search');
+  if (button) button.hidden = !$('search').value;
+}
 function filter() {
+  syncClearSearch();
   const keptIds = S.selectionIds;
   S.selectionIds = null;
   sanitizeLibraryStatusFilter();
@@ -426,14 +448,15 @@ function filter() {
 function selectionUI() {
   $('selection-tools').hidden = !S.selected.size;
   $('selected-count').textContent = `${S.selected.size} 项已勾选`;
-  $('batch-edit').disabled=$('batch-type').disabled=S.readOnly||S.busy;
+  $('batch-edit').disabled=$('batch-type').disabled=$('batch-deregister').disabled=S.readOnly||S.busy;
+  $('batch-deploy').disabled=S.readOnly||S.busy||!S.deployCommands;
   if (typeof renderCollectionTools==='function' && S.browse==='collections') renderCollectionTools();
 }
 
 function reflow(anchor = null) {
   const viewport = $('viewport');
   const width = viewport.clientWidth - 8;
-  const min = S.compact ? 166 : 186;
+  const min = S.compact ? 166 : 250;
   const gap = 12;
   S.columns = Math.max(1, Math.floor((width + gap) / (min + gap)));
   S.width = Math.floor((width - (S.columns - 1) * gap) / S.columns);
@@ -458,9 +481,52 @@ function restoreAnchor(anchor) {
   renderGrid();
 }
 
+function mergeLibraryAssets(assets){
+  const previous=S.assets||[];
+  const byInternal=new Map(previous.map(asset=>[String(asset.internal_id||''), asset]));
+  let changed=previous.length!==assets.length;
+  const next=[];
+  for(const asset of assets){
+    const old=byInternal.get(String(asset.internal_id||''));
+    if(!old){next.push(asset);changed=true;continue;}
+    if(old.sync_status!==asset.sync_status||old.cloud_status!==asset.cloud_status||old.cloud_backed!==asset.cloud_backed){
+      old.sync_status=asset.sync_status;
+      old.cloud_status=asset.cloud_status;
+      old.cloud_backed=asset.cloud_backed;
+      changed=true;
+    }
+    next.push(old);
+  }
+  S.assets=next;
+  if(changed&&typeof filter==='function')filter();
+}
+function openArchiveFailure(internalId) {
+  const id = String(internalId || '').trim().toLowerCase();
+  if (!id || typeof openCloud !== 'function') return;
+  cloudView.tab = 'failed';
+  cloudView.focusFailed = id;
+  openCloud();
+}
+function libraryAlert(a) {
+  if (a.sync_status === 'synced') return '';
+  const id = escape(a.internal_id || '');
+  if (a.cloud_status === 'ARCHIVE_FAILED' || a.cloud_status === 'SYNC_FAILED') {
+    return `<button type="button" class="card-alert" data-library-alert data-archive-failed="${id}" title="云端归档备份失败，点击前往查看" aria-label="云端归档备份失败，点击前往查看"></button>`;
+  }
+  if (a.cloud_status === 'METADATA_FAILED') {
+    return '<span class="card-alert is-metadata" data-library-alert title="结构化元数据同步失败" aria-label="结构化元数据同步失败"></span>';
+  }
+  return '';
+}
+function libraryPendingBadge(a) {
+  if (a.sync_status === 'synced') return '';
+  if (a.sync_status==='pending') return '<span class="badge" title="本轮创意工坊同步尚未写入这项">待同步</span>';
+  if (a.cloud_status === 'UPDATE_PENDING') return '<span class="badge" title="有更新待上传">待同步</span>';
+  return '';
+}
 function cardMeta(a) {
   const label = a.meta_kind === 'game' ? (a.game_name || a.platform) : a.platform;
-  return `<span class="platform">${escape(label)}</span>${a.type_id!=null&&a.type&&a.type!=='类型未知'?`<span class="type-label" title="${escape(a.type)}">${escape(a.type)}</span>`:''}${a.deployed?'<span class="badge deployed">已部署</span>':''}${a.content_status==='content_missing'?'<span class="badge content-missing">内容缺失</span>':''}${['UPDATE_PENDING','SYNC_FAILED','METADATA_PENDING'].includes(a.cloud_status)?'<span class="badge" title="'+escape(({UPDATE_PENDING:'有更新待上传',SYNC_FAILED:'云端同步失败',METADATA_PENDING:'元数据待同步'})[a.cloud_status])+'">待同步</span>':''}`;
+  return `<span class="platform">${escape(label)}</span>${(a.is_cloud_backed||a.cloud_backed)?'<span class="cloud-backed" title="将从云端拉取部署">云端</span>':''}${a.type_id!=null&&a.type&&a.type!=='类型未知'?`<span class="type-label" title="${escape(a.type)}">${escape(a.type)}</span>`:''}${a.deployed?'<span class="badge deployed">已部署</span>':''}${a.content_status==='content_missing'?'<span class="badge content-missing">内容缺失</span>':''}${libraryPendingBadge(a)}`;
 }
 function syncCard(el, a) {
   el.dataset.token = a.token;
@@ -476,6 +542,11 @@ function syncCard(el, a) {
   const meta = el.querySelector('.card-meta');
   const nextMeta = cardMeta(a);
   if (meta && meta.innerHTML !== nextMeta) meta.innerHTML = nextMeta;
+  const nextAlert = libraryAlert(a);
+  const alert = el.querySelector('[data-library-alert]');
+  if (!nextAlert) alert?.remove();
+  else if (!alert) el.querySelector('.cover')?.insertAdjacentHTML('afterbegin', nextAlert);
+  else if (alert.outerHTML !== nextAlert) alert.outerHTML = nextAlert;
   const star = el.querySelector('[data-favorite]');
   if (star) {
     const label = a.favorite ? '取消收藏' : '收藏';
@@ -524,7 +595,7 @@ function renderGrid() {
     if (!el) {
       el = document.createElement('article');
       el.tabIndex = 0;
-      el.innerHTML = `<div class="cover"><div data-cover="${a.token}" style="width:100%;height:100%;display:grid;place-items:center">${coverMarkup(a)}</div><button class="cover-star ${a.favorite?'is-favorite':''}" data-favorite="${a.token}" title="${a.favorite?'取消收藏':'收藏'}" aria-label="${a.favorite?'取消收藏':'收藏'}" aria-pressed="${a.favorite}" ${S.readOnly||S.busy?'disabled':''}>${icon('star')}</button><input class="check" type="checkbox" ${S.selected.has(a.token)?'checked':''} aria-label="勾选 ${escape(a.name)}"></div><div class="card-body"><h3 class="card-title" title="${escape(a.name)}">${escape(a.name)}</h3><div class="card-meta">${cardMeta(a)}</div></div>`;
+      el.innerHTML = `<div class="cover">${libraryAlert(a)}<div data-cover="${a.token}" style="width:100%;height:100%;display:grid;place-items:center">${coverMarkup(a)}</div><button class="cover-star ${a.favorite?'is-favorite':''}" data-favorite="${a.token}" title="${a.favorite?'取消收藏':'收藏'}" aria-label="${a.favorite?'取消收藏':'收藏'}" aria-pressed="${a.favorite}" ${S.readOnly||S.busy?'disabled':''}>${icon('star')}</button><input class="check" type="checkbox" ${S.selected.has(a.token)?'checked':''} aria-label="勾选 ${escape(a.name)}"></div><div class="card-body"><h3 class="card-title" title="${escape(a.name)}">${escape(a.name)}</h3><div class="card-meta">${cardMeta(a)}</div></div>`;
     }
     used.add(el);
     syncCard(el, a);
@@ -766,12 +837,20 @@ function inspectorReading(a, d, prefix, viewOnly) {
   return `${head}<div class="description inspector-summary" id="${prefix}inspector-description"${filesOpen ? ' hidden' : ''}></div>${fileBlock}`;
 }
 
+function inspectorTagRow(d, prefix, locked) {
+  const tags = Array.isArray(d?.tags) ? d.tags : [];
+  const chips = tags.map(tag => `<span class="inspector-tag-chip"><span class="inspector-tag">${escape(tag)}</span><button type="button" class="inspector-tag-remove" data-inspector-tag-remove="${escape(tag)}" aria-label="移除标签 ${escape(tag)}" ${locked?'disabled':''}>×</button></span>`).join('');
+  return `<div class="inspector-user-tags${tags.length?'':' is-empty'}" aria-label="标签"><span class="inspector-tag-label">标签</span>${icon('tags')}<div class="inspector-tag-values">${chips}</div><button type="button" id="${prefix}inspector-tags" class="inspector-tag-add" data-inspector-tags aria-label="管理标签" title="管理标签" ${locked?'disabled':''}>+</button></div>`;
+}
+
 function inspectorContent(a, d, prefix = '', viewOnly = false) {
   const deployBadge = d?.actions?.state === 'deployed' ? '<span class="badge deployed">已部署</span>' : '';
+  const locked = viewOnly || S.readOnly || S.busy || !d;
   const sourceBits = a.meta_kind === 'game'
     ? `<span title="所属游戏">${escape(a.game_name || a.platform || '未命名游戏')}</span>${a.source_platform?`<span title="来源平台">${escape(a.source_platform)}</span>`:''}`
     : `<span>${escape(a.platform||'来源未知')}</span>`;
-  return `<div class="inspector-scroll"><div class="inspector-overview"><div class="inspector-cover-wrap"><div id="${prefix}inspector-image">${coverMarkup(a,'inspector-cover')}</div></div><div class="inspector-identity"><h2 class="inspector-name">${escape(a.name)}</h2><p class="inspector-source">${sourceBits}${a.size==null?'':`<span class="inspector-size">${size(a.size)}</span>`}</p>${deployBadge}</div></div><div class="inspector-type-property"><span>Mod 类型</span><button id="${prefix}inspector-type-action" class="inspector-type-value" title="${a.type_id==null?'设置 Mod 类型':escape(a.type)}" aria-label="Mod 类型：${a.type_id==null?'未设置，设置类型':escape(a.type)}" aria-haspopup="listbox" aria-controls="inspector-type-menu" aria-expanded="false" ${viewOnly||S.readOnly||S.busy||!d?'disabled':''}><span class="inspector-type-name">${a.type_id==null?'未设置':escape(a.type)}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button></div>${d?.tags?.length?`<div class="inspector-user-tags" aria-label="用户标签">${icon('tags')}<div class="inspector-tag-values">${d.tags.map(tag=>`<span class="inspector-tag">${escape(tag)}</span>`).join('')}</div></div>`:''}<dl class="facts inspector-workspace"><dt>Workspace ID</dt><dd>${escape(a.workspace_id||'未知')}</dd></dl>${inspectorReading(a, d, prefix, viewOnly)}</div>`;
+  const coverChange = `<button type="button" class="inspector-cover-change" data-inspector-cover aria-label="更换封面" title="更换封面" ${locked?'disabled':''}>${icon('camera')}</button>`;
+  return `<div class="inspector-scroll"><div class="inspector-overview"><div class="inspector-cover-wrap"><div id="${prefix}inspector-image">${coverMarkup(a,'inspector-cover')}</div>${coverChange}</div><div class="inspector-identity"><div class="inspector-name-row"><h2 class="inspector-name">${escape(a.name)}</h2><button type="button" class="inspector-favorite${a.favorite?' is-favorite':''}" data-favorite="${escape(a.token)}" title="${a.favorite?'取消收藏':'收藏'}" aria-label="${a.favorite?'取消收藏':'收藏'}" aria-pressed="${!!a.favorite}" ${locked?'disabled':''}>${icon('star')}</button></div><p class="inspector-source">${sourceBits}${a.size==null?'':`<small class="inspector-size">${size(a.size)}</small>`}</p>${deployBadge}</div></div><div class="inspector-type-property"><span>Mod 类型</span><button id="${prefix}inspector-type-action" class="inspector-type-value" title="${a.type_id==null?'设置 Mod 类型':escape(a.type)}" aria-label="Mod 类型：${a.type_id==null?'未设置，设置类型':escape(a.type)}" aria-haspopup="listbox" aria-controls="inspector-type-menu" aria-expanded="false" ${locked?'disabled':''}><span class="inspector-type-name">${a.type_id==null?'未设置':escape(a.type)}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button></div>${inspectorTagRow(d, prefix, locked)}<dl class="facts inspector-workspace"><dt>工作区 ID</dt><dd>${escape(a.workspace_id||'未知')}</dd></dl>${inspectorReading(a, d, prefix, viewOnly)}</div>`;
 }
 
 // Type commands still go through the existing setters. Those setters also
@@ -911,7 +990,7 @@ function drawInspector(a, d) {
   const policy = d?.actions;
   const primary = policy?.primary || {id: 'unconfirmed', label: '确认状态中', icon: 'circle-alert', reason: '正在读取权威部署状态；只读预览不可执行写入'};
   const edit = policy?.edit || {id: 'edit', label: '编辑', icon: 'pencil', reason: '只读预览：编辑信息会写入 SQLite'};
-  const command = (action, main = false) => `<button class="inspector-command ${main?'primary':''}" data-command="${action.id}" ${action.enabled && !S.busy ? "" : "disabled"} title="${escape(action.reason)}" aria-label="${escape(action.label+'，'+action.reason)}">${icon(action.icon)}<span>${escape(action.label)}</span></button>`;
+  const command = (action, main = false) => `<button class="inspector-command ${main?'is-lead':''}" data-command="${action.id}" ${action.enabled && !S.busy ? "" : "disabled"} title="${escape(action.reason)}" aria-label="${escape(action.label+'，'+action.reason)}">${icon(action.icon)}<span>${escape(action.label)}</span></button>`;
   $('inspector').innerHTML = `<div class="inspector-top"><span>资产详情</span><button id="open-detail" class="inspector-detail-link" ${d?'':'disabled'}>${icon('book-open')}完整详情</button><button id="close-inspector" class="icon-button" aria-label="关闭详情侧栏">${icon('close')}</button></div>${inspectorContent(a, d)}<div class="inspector-footer"><div class="inspector-command-row">${command(primary,true)}${policy?.undeploy?command(policy.undeploy):''}${command(edit)}<button id="inspector-more" class="inspector-more" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false" ${policy?'':'disabled'}>${icon('more-horizontal')}</button></div></div>`;
   renderInspectorDescription('inspector-description', d);
   $('close-inspector').onclick = closeInspector;
@@ -922,6 +1001,19 @@ function drawInspector(a, d) {
     if (['deploy','redeploy','undeploy'].includes(button.dataset.command)) button.onclick=()=>runCommand(button.dataset.command,{});
   }
   if($('inspector-type-action'))$('inspector-type-action').onclick=openInspectorTypePicker;
+  const favoriteButton = document.querySelector('#inspector [data-favorite]');
+  if (favoriteButton) favoriteButton.onclick = event => {
+    event.stopPropagation();
+    if (favoriteButton.disabled || !a) return;
+    runCommand('favorite-set', {value: !a.favorite}, {asset:a, snapshot:S.snapshot, game:$('game').value, epoch:S.epoch});
+  };
+  const coverButton = document.querySelector('#inspector [data-inspector-cover]');
+  if (coverButton) coverButton.onclick = () => { if (!coverButton.disabled) runInspectorOperation('cover'); };
+  const tagButton = document.querySelector('#inspector [data-inspector-tags]');
+  if (tagButton) tagButton.onclick = () => { if (!tagButton.disabled) openTags(); };
+  document.querySelectorAll('#inspector [data-inspector-tag-remove]').forEach(button => {
+    button.onclick = () => { if (!button.disabled) removeInspectorTag(button.dataset.inspectorTagRemove); };
+  });
   if($('inspector-file-toggle'))$('inspector-file-toggle').onclick=()=>{
     rememberFileNoteDraft();
     const openFiles = S.inspectorPane !== 'files';
@@ -1005,30 +1097,149 @@ function focusMenuItem(menu, index) {
   if (item.dataset.reason) $('more-menu-reason').textContent = item.dataset.reason;
 }
 
+function moreMenuMarkup(actions) {
+  return actions.map(action => {
+    if (action.id === 'separator') return '<div class="menu-separator" role="separator"></div>';
+    const companion = action.companion?.enabled
+      ? `<button type="button" class="menu-companion" data-action="${escape(action.companion.id)}" data-reason="${escape(action.companion.reason||'')}">${escape(action.companion.label||'原网页')}</button>`
+      : '';
+    const entry = `<button role="menuitem" tabindex="-1" aria-disabled="${!action.enabled}" class="${action.id==='mod-deregister'?'danger-menu-item':''}" data-action="${escape(action.id)}" data-reason="${escape(action.reason)}" title="${escape(action.reason)}">${icon(action.icon)}<span>${escape(action.label)}</span><span class="menu-disabled-mark">${action.enabled?'':'不可用'}</span></button>`;
+    return companion ? `<div class="menu-row">${entry}${companion}</div>` : entry;
+  }).join('');
+}
+
+async function dispatchMoreAction(action) {
+  if (action === 'mod-deregister') return openDeregistration();
+  if (action === 'mod-collections') return openModCollections();
+  if (action === 'enabled-set') return toggleInspectorEnabled();
+  if (action === 'content-rescan') {
+    const ok = await window.SMM?.Dialog?.confirm({
+      title: '重新注册',
+      message: '重新识别这个 Mod 已登记的内容。不会新建另一条 Mod，也不会改变工作区 ID。',
+      confirmText: '重新识别',
+    });
+    if (ok) registrationAssetAction('content-rescan');
+    return;
+  }
+  if (['open-source','open-offline','import-offline','save-offline','cover','refresh-metadata'].includes(action)) return runInspectorOperation(action);
+  if (['content-add','open-folder','cloud-replace-zip','cloud-publish-current','cloud-sync-workspace'].includes(action)) {
+    return registrationAssetAction(action==='open-folder'?'content-open':action);
+  }
+  if (action === 'tags') return openTags();
+  if (action === 'asset-management') return openAssetManagement();
+}
+
 function openMoreMenu() {
   const menu = $('more-menu');
   if (menu.matches(':popover-open')) return closeMoreMenu();
   const actions = S.details?.actions?.menu;
   if (!actions) return;
-  $('more-menu-items').innerHTML = actions.map(action => `<button role="menuitem" tabindex="-1" aria-disabled="${!action.enabled}" class="${action.id==='mod-deregister'?'danger-menu-item':''}" data-action="${action.id}" data-reason="${escape(action.reason)}" title="${escape(action.reason)}">${icon(action.icon)}<span>${escape(action.label)}</span><span class="menu-disabled-mark">${action.enabled?'':'不可用'}</span></button>`).join('');
+  $('more-menu-items').innerHTML = moreMenuMarkup(actions);
   // Disabled items stay focusable for reading reasons and keyboard navigation.
   // Only explicitly admitted actions have handlers; the bridge checks permission again.
   $('more-menu-items').onclick = event => {
-    const item = event.target.closest('[role="menuitem"]');
-    if (item) { event.preventDefault(); if(item.dataset.action==='mod-deregister'&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();openDeregistration();} else if(item.dataset.action==='asset-management'&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();openAssetManagement();} else if(['open-source','open-offline','import-offline','save-offline','cover','refresh-metadata'].includes(item.dataset.action)&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();runInspectorOperation(item.dataset.action);} else if(['content-add','content-rescan','open-folder','cloud-replace-zip','cloud-publish-current','cloud-sync-workspace'].includes(item.dataset.action)&&item.getAttribute('aria-disabled')==='false'){closeMoreMenu();registrationAssetAction(item.dataset.action==='open-folder'?'content-open':item.dataset.action);} else if(item.dataset.action==='tags' && item.getAttribute('aria-disabled')==='false') { closeMoreMenu(); openTags(); } else $('more-menu-reason').textContent = item.dataset.reason; }
+    const companion = event.target.closest('.menu-companion');
+    const item = companion || event.target.closest('[role="menuitem"]');
+    if (!item) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (item.getAttribute('aria-disabled')==='true' || item.closest('[aria-disabled="true"]') && !companion) {
+      $('more-menu-reason').textContent = item.dataset.reason || '';
+      return;
+    }
+    if (!item.dataset.action) {
+      $('more-menu-reason').textContent = item.dataset.reason || '';
+      return;
+    }
+    const id = item.dataset.action;
+    closeMoreMenu();
+    dispatchMoreAction(id);
   };
-  $('more-menu-reason').textContent = actions[0].reason;
+  const first = actions.find(action => action.id !== 'separator');
+  $('more-menu-reason').textContent = first?.reason || '';
   document.querySelector('#more-menu .menu-caption').textContent=S.readOnly?'更多操作 · 只读预览':'更多操作';
   menu.showPopover();
   positionMenu(menu, $('inspector-more'), true);
   focusMenuItem(menu, 0);
 }
 
+async function toggleInspectorEnabled() {
+  if (S.readOnly || S.busy || !S.current) return;
+  const asset = S.current;
+  const context = {game:$('game').value, snapshot:S.snapshot, token:asset.token, internal_id:asset.internal_id};
+  const epoch = S.epoch;
+  S.busy = true;
+  try {
+    const data = await rpc('asset-management', context);
+    if (epoch !== S.epoch || S.current?.internal_id !== asset.internal_id) return;
+    await rpc('enabled-set', {...context, version:data.version, value:!data.enabled}, true);
+    if (epoch !== S.epoch) return;
+    const text = data.enabled ? '已禁用，游戏将按原规则跳过这个 Mod' : '已恢复启用';
+    window.SMM?.Toast?.show(text, 'info', {key:'enabled-set'});
+    $('results').hidden = false;
+    $('results').textContent = text;
+    await refreshCommandView();
+  } catch (error) {
+    if (epoch === S.epoch) {
+      $('results').hidden = false;
+      $('results').textContent = '切换启用状态失败：' + error.message;
+    }
+  } finally {
+    S.busy = false;
+    syncFavoriteControls();
+  }
+}
+
+function gameLetter(name) {
+  const text = String(name || '').trim();
+  return text ? text[0].toUpperCase() : '游';
+}
+function gameCoverHtml(name, url, size) {
+  const large = size === 'lg';
+  if (url) return `<img class="game-thumb${large ? ' lg' : ''}" alt="" src="${url}">`;
+  return `<span class="game-monogram${large ? ' lg' : ''}" aria-hidden="true">${escape(gameLetter(name))}</span>`;
+}
+function paintAcqLetter(name) {
+  const cover = $('acq-game-cover');
+  const fallback = $('acq-game-fallback');
+  if (cover && !cover.getAttribute('src')) cover.hidden = true;
+  if (!fallback || (cover && !cover.hidden && cover.getAttribute('src'))) return;
+  fallback.hidden = false;
+  fallback.innerHTML = `<span class="game-monogram acq">${escape(gameLetter(name))}</span>`;
+}
+function paintSharedGameCover() {
+  if (!$('game')) return;
+  const selected = $('game').selectedOptions[0];
+  const game = AppStore.gameById($('game').value);
+  const name = game.name || selected?.text || '';
+  const url = game.cover_url || '';
+  const picker = $('game-picker-cover');
+  if (picker) picker.innerHTML = gameCoverHtml(name, url, 'sm');
+  const cloud = $('cloud-game-cover');
+  if (cloud) cloud.innerHTML = gameCoverHtml(name, url, 'lg');
+  const mark = $('deployment-game-mark');
+  if (mark) mark.innerHTML = gameCoverHtml(name, url, 'sm');
+  const acq = $('acq-game-cover');
+  if (url && acq) {
+    if (acq.getAttribute('src') !== url) acq.src = url;
+    acq.hidden = false;
+    acq.alt = name || '游戏封面';
+    if ($('acq-game-fallback')) $('acq-game-fallback').hidden = true;
+  } else {
+    paintAcqLetter(name);
+  }
+}
 function syncGamePicker() {
   const option = $('game').selectedOptions[0];
   $('game-picker-label').textContent = option?.text || '暂无游戏';
   $('game-picker').title = option?.text || '暂无游戏';
   $('game-picker').disabled = false;
+  const known = AppStore.gameById(option?.value);
+  if (option && known.key === String(option.value) && !known.name) {
+    const existing = AppStore.games.find(game => game.key === String(option.value));
+    if (existing) existing.name = option.text;
+  }
+  paintSharedGameCover();
 }
 
 function closeGameMenu(restoreFocus = true) {
@@ -1040,7 +1251,10 @@ function closeGameMenu(restoreFocus = true) {
 function openGameMenu() {
   const menu = $('game-menu');
   if (menu.matches(':popover-open')) return closeGameMenu();
-  menu.innerHTML = '<div class="game-search"><input id="game-search" placeholder="搜索游戏或 AppID" aria-label="搜索游戏"></div><div class="game-options" id="game-options">'+[...$('game').options].map(option => `<button role="option" tabindex="-1" data-game="${escape(option.value)}" aria-selected="${option.selected}">${icon('game')}<span>${escape(option.text)}</span>${option.selected?icon('check'):'<span class="option-check-space"></span>'}</button>`).join('')+'</div><div class="game-menu-footer"><button type="button" data-manage-game>'+icon('pencil')+'管理当前游戏</button>'+(!S.readOnly?'<button type="button" data-add-game><span>＋</span>添加游戏</button>':'')+'</div>';
+  menu.innerHTML = '<div class="game-search"><input id="game-search" placeholder="搜索游戏或 AppID" aria-label="搜索游戏"></div><div class="game-options" id="game-options">'+[...$('game').options].map(option => {
+    const game = AppStore.gameById(option.value);
+    return `<button role="option" tabindex="-1" data-game="${escape(option.value)}" aria-selected="${option.selected}">${gameCoverHtml(game.name || option.text, game.cover_url, 'sm')}<span>${escape(option.text)}</span>${option.selected?icon('check'):'<span class="option-check-space"></span>'}</button>`;
+  }).join('')+'</div><div class="game-menu-footer"><button type="button" data-manage-game>'+icon('pencil')+'管理当前游戏</button>'+(!S.readOnly?'<button type="button" data-add-game><span>＋</span>添加游戏</button>':'')+'</div>';
   $('game-search').oninput=()=>{const q=$('game-search').value.toLocaleLowerCase();for(const b of $('game-options').children)b.hidden=!(b.textContent+b.dataset.game).toLocaleLowerCase().includes(q);};
   menu.onclick = event => {
     if(event.target.closest('[data-add-game]'))return openCreateGame();
@@ -1171,10 +1385,10 @@ function drawDetail() {
     ['本地大小', size(a.size)],
     ['部署登记', deploymentLabel(a)],
     ['收藏', a.favorite ? '已收藏' : '未收藏'],
-    ['Workspace ID', a.workspace_id || '未知']
+    ['工作区 ID', a.workspace_id || '未知']
   ];
-  let content = tab === 'description' ? `<h3>完整描述</h3><div class="description">${d.html||'<p>暂无描述。现有本地来源未提供内容。</p>'}</div><p class="quiet section-line">描述来源：${escape(d.source)} · ${d.description.length.toLocaleString()} 字符 · 嵌入图片和外部资源不自动加载</p>` : tab === 'metadata' ? `<h3>身份与元数据</h3><dl class="metadata">${[['Mod 名称',a.name],['Internal UUID',d.internal_id],['Workspace ID',d.workspace_id],['SQLite PK',String(d.mod_pk)],['来源 URL',d.source_url||'未知'],['描述来源',d.source],['用户备注',d.notes||'暂无备注']].map(([k,v])=>`<dt>${escape(k)}</dt><dd>${escape(v)}</dd>`).join('')}</dl>` : `<h3>文件与本地资源</h3><p class="quiet">显示现有记录，不执行目录扫描或部署操作。</p><h3>管理目录</h3><div class="resources">${escape(d.path||'未知')}</div><h3>文件记录</h3><div class="resources">${escape(formatFiles(d.files))}</div>`;
-  $('detail-content').innerHTML = `<header class="detail-header"><div id="detail-image" data-token="${a.token}">${coverMarkup(a,'detail-cover')}</div><div class="detail-heading"><span class="eyebrow">ASSET DETAILS · ${escape($('game').selectedOptions[0]?.text)}</span><h2>${escape(a.name)}</h2><div class="badges">${stateBadge(a)}<span class="badge">${escape(a.platform)}</span><span class="badge">${escape(a.type)}</span></div></div><button class="icon-button" id="detail-close" aria-label="关闭完整详情">${icon('close')}</button></header><nav class="detail-tabs">${[['description','描述'],['metadata','身份与元数据'],['resources','文件与资源']].map(([key,label])=>`<button class="tab ${key===tab?'active':''}" data-detail-tab="${key}">${label}</button>`).join('')}</nav><div class="detail-scroll"><div class="detail-columns"><article class="detail-reading">${content}</article><aside class="detail-facts"><h3>资产摘要</h3><dl class="facts">${facts.map(([k,v])=>`<dt>${escape(k)}</dt><dd>${escape(v)}</dd>`).join('')}</dl><p class="quiet section-line">${S.readOnly?'安全只读<br>当前不提供业务写入或外部打开。':'隔离可写验收<br>已开放操作可在 Inspector 执行。'}</p></aside></div></div><footer class="detail-footer"><span>返回后保留查看对象、勾选集合与浏览位置</span><button id="detail-return">返回资产库</button></footer>`;
+  let content = tab === 'description' ? `<h3>完整描述</h3><div class="description">${d.html||'<p>暂无描述。现有本地来源未提供内容。</p>'}</div><p class="quiet section-line">描述来源：${escape(d.source)} · ${d.description.length.toLocaleString()} 字符 · 嵌入图片和外部资源不自动加载</p>` : tab === 'metadata' ? `<h3>身份与元数据</h3><dl class="metadata">${[['Mod 名称',a.name],['内部标识',d.internal_id],['工作区 ID',d.workspace_id],['数据库主键',String(d.mod_pk)],['来源 URL',d.source_url||'未知'],['描述来源',d.source],['用户备注',d.notes||'暂无备注']].map(([k,v])=>`<dt>${escape(k)}</dt><dd>${escape(v)}</dd>`).join('')}</dl>` : `<h3>文件与本地资源</h3><p class="quiet">显示现有记录，不执行目录扫描或部署操作。</p><h3>管理目录</h3><div class="resources">${escape(d.path||'未知')}</div><h3>文件记录</h3><div class="resources">${escape(formatFiles(d.files))}</div>`;
+  $('detail-content').innerHTML = `<header class="detail-header"><div id="detail-image" data-token="${a.token}">${coverMarkup(a,'detail-cover')}</div><div class="detail-heading"><span class="eyebrow"></span><h2>${escape(a.name)}</h2><div class="badges">${stateBadge(a)}<span class="badge">${escape(a.platform)}</span><span class="badge">${escape(a.type)}</span></div></div><button class="icon-button" id="detail-close" aria-label="关闭完整详情">${icon('close')}</button></header><nav class="detail-tabs">${[['description','描述'],['metadata','身份与元数据'],['resources','文件与资源']].map(([key,label])=>`<button class="tab smm-tab ${key===tab?'active':''}" data-detail-tab="${key}">${label}</button>`).join('')}</nav><div class="detail-scroll"><div class="detail-columns"><article class="detail-reading">${content}</article><aside class="detail-facts"><h3>资产摘要</h3><dl class="facts">${facts.map(([k,v])=>`<dt>${escape(k)}</dt><dd>${escape(v)}</dd>`).join('')}</dl><p class="quiet section-line">${S.readOnly?'安全只读<br>当前不提供业务写入或外部打开。':'隔离可写验收<br>已开放操作可在 Inspector 执行。'}</p></aside></div></div><footer class="detail-footer"><span>返回后保留查看对象、勾选集合与浏览位置</span><button id="detail-return">返回资产库</button></footer>`;
   $('detail-close').onclick = () => $('detail').close();
   $('detail-return').onclick = () => $('detail').close();
   document.querySelectorAll('[data-detail-tab]').forEach(el => el.onclick = () => {
@@ -1210,6 +1424,13 @@ $('grid').addEventListener('click', e => {
   if (!card) return;
   const a = S.rows.find(a => a.token === card.dataset.token);
   if(e.target.closest('[data-favorite]')){e.stopPropagation();runCommand('favorite-set',{value:!a.favorite},{asset:a,snapshot:S.snapshot,game:$('game').value,epoch:S.epoch});return;}
+  const archiveFailed = e.target.closest('[data-archive-failed]');
+  if (archiveFailed) {
+    e.preventDefault();
+    e.stopPropagation();
+    openArchiveFailure(archiveFailed.dataset.archiveFailed);
+    return;
+  }
   if (e.target.matches('.check')) {
     toggleSelection(a.token);
     S.selectionAnchor=a.token;
@@ -1227,14 +1448,14 @@ $('grid').addEventListener('click', e => {
 });
 $('grid').addEventListener('dblclick', e => {
   const card = e.target.closest('.card');
-  if(e.target.closest('[data-favorite],.check'))return;
+  if(e.target.closest('[data-favorite],.check,[data-archive-failed]'))return;
   if (card?.dataset.token === S.current?.token && S.details) openDetail();
 });
 $('grid').addEventListener('keydown', e => {
   const card = e.target.closest('.card');
   if (!card) return;
   const index = S.rows.findIndex(a => a.token === card.dataset.token);
-  if(e.target.closest('[data-favorite],.check'))return;
+  if(e.target.closest('[data-favorite],.check,[data-archive-failed]'))return;
   if (e.key === ' ') {
     e.preventDefault();
     toggleSelection(card.dataset.token);
@@ -1308,6 +1529,19 @@ $('clear-selection').onclick = () => {
   selectionUI();
   renderGrid();
 };
+$('batch-deploy').onclick = () => deploySelection();
+async function deploySelection() {
+  if (S.readOnly || S.busy || !S.deployCommands || !S.selected.size) return;
+  const assets = S.assets.filter(a => S.selected.has(a.token) && !a.deployed);
+  if (!assets.length) {
+    window.SMM?.Toast?.show('所选 Mod 都已部署', 'info', {key: 'batch-deploy'});
+    return;
+  }
+  for (const asset of assets) {
+    const ok = await runCommand('deploy', {}, {asset, snapshot: S.snapshot, game: $('game').value, epoch: S.epoch});
+    if (!ok) break;
+  }
+}
 let debounce;
 $('search').oninput = () => {
   clearTimeout(debounce);
@@ -1341,6 +1575,7 @@ for (const id of ['standard', 'compact']) $(id).onclick = () => {
   reflow(anchor);
 };
 $('refresh').onclick = load;
+AppStore.subscribe(() => paintSharedGameCover());
 function resolveInitialGame(games, session) {
   const savedKey = String(session?.game_key || '');
   const savedUuid = String(session?.game_uuid || '');
@@ -1361,6 +1596,7 @@ $('game').onchange = () => {
   $('status').value = 'all';
   $('type').value = '';
   ++S.detailEpoch;
+  AppStore.adopt($('game').value);
   if (bridge?.remember_session) bridge.remember_session($('game').value, S.space || 'library');
   load();
 };
@@ -1377,8 +1613,9 @@ new QWebChannel(qt.webChannelTransport, async channel => {
     S.registrationPreferences=result.registrationPreferences||{};
     S.deployCommands = result.deployCommands;
     S.organizeCommands = result.organizeCommands;
-    if (!S.readOnly) { document.querySelector('.mode').textContent='正常模式';document.querySelector('.rail-note').textContent=S.organizeCommands?'已开放标签、合集、部署、收藏与用户信息编辑。':S.deployCommands?'已开放部署、收藏与用户信息编辑。':'收藏与用户信息编辑已接通。其他业务仍待迁移。'; if(S.deployCommands)document.querySelector('.readonly-note').textContent='本地资源 · 按业务权限执行';$('connection-status').textContent='本地数据库 · 已连接';document.querySelector('.statusbar span:last-child').textContent=S.deployCommands?'本地数据 · 部署与编辑可执行':'本地数据 · 收藏与用户信息编辑可执行'; }
+    if (!S.readOnly) { document.querySelector('.mode').textContent='正常模式';document.querySelector('.rail-note').textContent=S.organizeCommands?'已开放标签、合集、部署、收藏与用户信息编辑。':S.deployCommands?'已开放部署、收藏与用户信息编辑。':'收藏与用户信息编辑已接通。其他业务仍待迁移。'; $('connection-status').textContent='本地数据库 · 已连接';$('status-mode').textContent=S.deployCommands?'本地数据 · 部署与编辑可执行':'本地数据 · 收藏与用户信息编辑可执行'; refreshMetadataStatus(); setInterval(refreshMetadataStatus, 4000); }
     $('game').replaceChildren(...result.games.map(g => new Option(g.name, g.key)));
+    AppStore.setGames(result.games);
     syncGamePicker();
     if (result.games.length) {
       const initialGame = resolveInitialGame(result.games, result.session);
@@ -1388,6 +1625,7 @@ new QWebChannel(qt.webChannelTransport, async channel => {
         $('game').value = initialGame.key;
         syncGamePicker();
         S.space = initialSpace;
+        AppStore.adopt($('game').value);
         await load();
         showSpace(initialSpace);
       } finally {
@@ -1523,15 +1761,29 @@ $('edit-form').onsubmit = async event => {
     }
   }
 };
-function syncFavoriteControls(){for(const b of document.querySelectorAll('[data-favorite]'))b.disabled=S.readOnly||S.busy;if($('batch-edit'))$('batch-edit').disabled=$('batch-type').disabled=S.readOnly||S.busy;}
+function syncFavoriteControls(){for(const b of document.querySelectorAll('[data-favorite]'))b.disabled=S.readOnly||S.busy;if($('batch-edit'))selectionUI();}
 async function runCommand(action, values, target = {asset:S.current,snapshot:S.snapshot,game:$('game').value,epoch:S.epoch}) {
   if (S.readOnly || S.busy || !target.asset) return false;
   S.busy = true;
   if (S.current && S.details) drawInspector(S.current, S.details);
   $('results').hidden = false; $('results').textContent = ({deploy:'正在部署…',redeploy:'正在重新部署…',undeploy:'正在取消部署…'})[action] || '正在保存…';
   try {
-    const result = await rpc(action, {...values,token:target.asset.token,internal_id:target.asset.internal_id,game:target.game,snapshot:target.snapshot}, true);
+    const result = await rpc(action, {...values,token:target.asset.token,internal_id:target.asset.internal_id,game:target.game,snapshot:target.snapshot}, true, {timeout: action === 'metadata-save' ? 3000 : undefined, onProgress: phase => {
+      if (target.epoch === S.epoch && target.game === $('game').value) {
+        $('results').hidden = false;
+        $('results').textContent = phase;
+      }
+    }});
     if (result.internal_id !== target.asset.internal_id || result.game !== target.game) throw new Error('响应身份不匹配');
+    AppStore.noteWrite(['deploy', 'redeploy', 'undeploy'].includes(action) ? 'deploy' : 'library');
+    if (action === 'metadata-save') {
+      applySavedMetadata(target, values.fields);
+      if (target.epoch === S.epoch && target.game === $('game').value) {
+        $('results').hidden = false;
+        $('results').textContent = result.message || 'Mod 信息已保存';
+      }
+      return true;
+    }
     if (target.epoch === S.epoch && target.game === $('game').value) {
       if (!await refreshCommandView()) {
         if (action === 'metadata-save' && target.game === $('game').value) {
@@ -1547,6 +1799,17 @@ async function runCommand(action, values, target = {asset:S.current,snapshot:S.s
     if (target.epoch === S.epoch && target.game === $('game').value) { if (['deploy','redeploy','undeploy'].includes(action) && !await refreshCommandView()) return false; $('results').hidden=false;$('results').textContent=(['deploy','redeploy','undeploy'].includes(action)?'操作失败：':'保存失败：')+error.message; if (action === 'metadata-save' && $('editor').open) showEditorError(error.message); }
     return false;
   } finally { S.busy=false;syncFavoriteControls(); if(S.current && S.details)drawInspector(S.current,S.details); }
+}
+
+function applySavedMetadata(target, fields) {
+  const asset = S.assets.find(item => item.internal_id === target.asset.internal_id);
+  if (asset && fields.display_name) asset.name = fields.display_name;
+  if (S.current?.internal_id === target.asset.internal_id) {
+    if (fields.display_name) S.current.name = fields.display_name;
+    if (S.details?.editable) Object.assign(S.details.editable, fields);
+  }
+  renderGrid();
+  if (S.current && S.details) drawInspector(S.current, S.details);
 }
 
 async function refreshCommandView() {

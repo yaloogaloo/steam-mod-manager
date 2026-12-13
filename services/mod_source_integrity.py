@@ -148,6 +148,8 @@ def _resolve_managed_path(
     from services.cloud_backup.current_index import has_current
 
     token = str(mod_id)
+    if managed_path is not None and Path(managed_path).is_dir():
+        return Path(managed_path)
     if has_current(database, token, by_pk=token.isdecimal()):
         provider = getattr(database, 'cloud_assets', None)
         if provider is not None:

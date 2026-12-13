@@ -52,6 +52,23 @@ def install_cover(bridge,resources,identities,cid):
     return resources.path(f'data/collection_covers/{cid}.png')
 
 
+def test_new_tag_is_stored_and_joins_the_candidate_pool(organization):
+    bridge, resources, identities = organization
+    args, snapshot = context(bridge)
+    asset = next(a for a in snapshot['assets'] if a['internal_id'] == identities[0].internal_id)
+    args.update(token=asset['token'], internal_id=asset['internal_id'])
+    state = bridge.execute('tags', args)
+    added = bridge.execute_command('tag-add', {**args, 'version': state['version'], 'label': '即时标签'})
+    assert added['changed'] == 1
+    assert '即时标签' in added['tags']
+    assert '即时标签' in added['available']
+    assert '即时标签' in resources.db.get_category_tags(identities[0].mod_id)
+    again = bridge.execute_command('tag-add', {**args, 'version': added['version'], 'label': '即时标签'})
+    assert again['changed'] == 0
+    assert resources.db.get_category_tags(identities[0].mod_id).count('即时标签') == 1
+    bridge.execute_command('tag-remove', {**args, 'version': again['version'], 'label': '即时标签'})
+
+
 def test_tags_real_dal_duplicate_validation_and_failure(organization):
     bridge,resources,identities=organization
     before=protected_state(resources)

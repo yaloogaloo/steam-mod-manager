@@ -18,7 +18,7 @@ from services.mutation_context import assert_mutation_allowed
 from .archive_v2 import build_archive, restore_archive
 from .assets import DIGEST, MOD_FIELDS, LocalMod, _plain_files, inventory, json_bytes, portable_entry, public_url, stable_key
 from .cloud_auth import CloudError
-from .current_index import entry
+from .current_index import ensure, entry
 from .current_repository import CurrentRepository
 from .google_drive import hashes
 from .repository_v2 import SCHEMA
@@ -32,6 +32,7 @@ def _file_stamp(path):
 class CurrentAssets:
     def __init__(self, db, library, root, vault, open_account):
         self.db = db
+        ensure(db)
         self.library = Path(library)
         self.root = Path(root)
         self.vault = vault
@@ -488,6 +489,62 @@ class CurrentAssets:
             self.deploy_observations[target] = observed
             return target
 
+    def stream_deploy_source(self, identity, mod_id, on_stage=None):
+        """Download one cloud archive into a system temp dir and delete it afterwards.
+
+        The yielded folder contains game payload only. ``.info`` members are
+        verified and then left out, so a deploy copy cannot write them.
+        """
+        from tempfile import mkdtemp
+
+        from .archive_v2 import restore_scratch
+
+        note = on_stage or (lambda _text: None)
+
+        @contextmanager
+        def _open():
+            note("正在从云端下载归档...")
+            workspace = Path(mkdtemp(prefix=f"smm_deploy_{mod_id}_"))
+            try:
+                with self.lock:
+                    indexed = entry(self.db, identity)
+                    if not indexed or not indexed["current_json"]:
+                        raise CloudError("该 Mod 没有可部署的云端归档。")
+                    current = indexed["current_json"]
+                    ref = current["manifest"]["asset"]
+                    if not str(ref.get("id") or "").strip() or not DIGEST.fullmatch(str(ref.get("sha256") or "")):
+                        raise CloudError("云端归档缺少有效的文件标识。")
+                    partial = workspace / "archive.zip.part"
+                    with self.repository(current["binding"]) as remote:
+                        remote.fetch_current_blob(
+                            current["manifest"]["game_key"], identity, ref, partial,
+                        )
+                    if hashes(partial)[:2] != (ref["size"], ref["sha256"]):
+                        raise CloudError("下载的云端归档 SHA-256 校验失败。")
+                    archive = workspace / "archive.zip"
+                    partial.replace(archive)
+                    note("正在解压并校验...")
+                    row, _ = self._identity(identity)
+                    name = Path(row["last_known_path"]).name if row["last_known_path"] else identity
+                    target = workspace / "payload" / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if ref["format"] == "managed":
+                        restore_scratch(
+                            archive, ref["archive_manifest"], target,
+                            expected_sha256=ref["sha256"], omit_metadata=True,
+                        )
+                    elif ref["format"] == "original-zip":
+                        target.mkdir(parents=True)
+                        shutil.copyfile(archive, target / Path(ref["name"]).name)
+                    else:
+                        raise CloudError("资产归档格式未知。")
+                note("正在写入游戏目录...")
+                yield target
+            finally:
+                shutil.rmtree(workspace, ignore_errors=True)
+
+        return _open()
+
     def _workspace(self, identity):
         if canonical_uuid(identity) != identity:
             raise ValueError('无效的 Mod UUID。')
@@ -674,6 +731,8 @@ class CurrentAssets:
             yield folder
 
     def sync_backlog(self, *, limit=8):
+        if not ensure(self.db):
+            return
         with self.db._lock:
             pending = self.db._conn.execute("""
                 SELECT internal_id, status FROM cloud_current_assets

@@ -18,6 +18,29 @@ UPLOAD = 'https://www.googleapis.com/upload/drive/v3'
 FOLDER = 'application/vnd.google-apps.folder'
 FIELDS = 'id,name,mimeType,size,sha256Checksum,md5Checksum,parents,appProperties,trashed,createdTime'
 CHUNK = 4 * 1024 * 1024
+PROGRESS_SLICE = 256 * 1024
+
+
+class _ReportingBody:
+    """Yield an upload chunk in slices and report bytes as they are handed off."""
+
+    def __init__(self, payload: bytes, base: int, progress) -> None:
+        self._payload = payload
+        self._base = int(base)
+        self._progress = progress
+
+    def __len__(self) -> int:
+        return len(self._payload)
+
+    def __iter__(self):
+        payload = self._payload
+        step = PROGRESS_SLICE
+        sent = 0
+        for start in range(0, len(payload), step):
+            piece = payload[start:start + step]
+            sent += len(piece)
+            self._progress(self._base + sent)
+            yield piece
 
 
 class RetryUpload(CloudError):
@@ -77,12 +100,13 @@ def _literal(text):
 
 
 class Drive:
-    def __init__(self, session, *, cancelled=lambda: False, namespace='production'):
+    def __init__(self, session, *, cancelled=lambda: False, namespace='production', timeout=(5, 18)):
         self.session = session
         self.cancelled = cancelled
         self.namespace = namespace
         self.folders = {}
         self.respect_retry_after = False
+        self.timeout = timeout
 
     def abort(self):
         try:
@@ -99,7 +123,8 @@ class Drive:
         for attempt in range(3 if retry else 1):
             check_cancel(self.cancelled)
             try:
-                response = self.session.request(method, url, timeout=(5, 18), allow_redirects=False, **kwargs)
+                response = self.session.request(
+                    method, url, timeout=kwargs.pop('timeout', self.timeout), allow_redirects=False, **kwargs)
             except ProxyError:
                 check_cancel(self.cancelled)
                 raise RetryUpload('Python Runtime 无法通过当前代理连接 Google Drive。',
@@ -343,7 +368,8 @@ class Drive:
                 block = stream.read(min(CHUNK, size - offset))
                 if not block:
                     raise CloudError('上传期间本地资产发生变化。')
-                with self.request('PUT', url, retry=False, allowed=(308, 404, 410), data=block, headers={
+                with self.request('PUT', url, retry=False, allowed=(308, 404, 410),
+                                  data=_ReportingBody(block, offset, progress), headers={
                     'Content-Type': metadata['mimeType'],
                     'Content-Range': f'bytes {offset}-{offset + len(block) - 1}/{size}',
                 }) as response:

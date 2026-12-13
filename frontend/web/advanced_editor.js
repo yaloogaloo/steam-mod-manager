@@ -26,6 +26,11 @@ function loadAdvancedEditor() {
   const platforms = [...new Set([platform, ...allowed])];
   $('edit-platform').replaceChildren(...platforms.map(value => new Option(labels[value] || value || '未设置', value)));
   $('edit-platform').value = platform;
+  const badge = $('edit-platform-badge');
+  if (badge) {
+    badge.textContent = labels[platform] || platform || '';
+    badge.hidden = !badge.textContent;
+  }
   $('edit-source-url').value = advanced.source_url || '';
   $('edit-custom-path').value = advanced.custom_deploy_path || '';
   $('edit-game-version-label').hidden = !advanced.witcher3;

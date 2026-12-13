@@ -154,6 +154,18 @@ public partial class MainWindow : Window
         }
     }
 
+    void ApplyHostBrowserPolicy()
+    {
+        var settings = WebView.CoreWebView2.Settings;
+        settings.AreDefaultContextMenusEnabled = false;
+        settings.IsGeneralAutofillEnabled = false;
+        settings.AreBrowserAcceleratorKeysEnabled = false;
+        settings.IsStatusBarEnabled = false;
+        settings.AreDevToolsEnabled = _options.Probe;
+        settings.IsZoomControlEnabled = false;
+        settings.AreHostObjectsAllowed = false;
+    }
+
     async Task StartHostAsync()
     {
         NativeDialogs.StubPath = _options.HostStub;
@@ -199,7 +211,15 @@ public partial class MainWindow : Window
         HostLog.Write("webview2-runtime", runtimeVersion);
 
         HostLog.Write("corewebview2", "create-begin");
-        var env = await CoreWebView2Environment.CreateAsync(null, userData);
+        // Occlusion throttling paints a light frame when the system browser
+        // takes focus after「打开创意工坊网页」.
+        var options = new CoreWebView2EnvironmentOptions("--disable-features=CalculateNativeWinOcclusion");
+        var env = await CoreWebView2Environment.CreateAsync(null, userData, options);
+        WebView.CoreWebView2InitializationCompleted += (_, args) =>
+        {
+            if (args.IsSuccess)
+                ApplyHostBrowserPolicy();
+        };
         await WebView.EnsureCoreWebView2Async(env);
         HostLog.Write("corewebview2", "create-ok", new Dictionary<string, object?>
         {
@@ -208,10 +228,7 @@ public partial class MainWindow : Window
         });
         WebView.AllowExternalDrop = true;
         WebView.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 23, 30, 34);
-        WebView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
-        WebView.CoreWebView2.Settings.AreDevToolsEnabled = _options.Probe;
-        WebView.CoreWebView2.Settings.IsZoomControlEnabled = false;
-        WebView.CoreWebView2.Settings.AreHostObjectsAllowed = false;
+        ApplyHostBrowserPolicy();
         await WebView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(FrontendDiagScript);
         WebView.CoreWebView2.ProcessFailed += (_, args) =>
         {
@@ -234,6 +251,15 @@ public partial class MainWindow : Window
             HostLog.Write("nav-start", args.Uri);
             if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri))
                 _hosts.Add(uri.Scheme + "://" + uri.Host);
+            // A cancelled external navigation, or about:blank after the app
+            // document is up, paints a light frame over the library. Keep the
+            // current smm.local document instead.
+            if (string.Equals(args.Uri, "about:blank", StringComparison.OrdinalIgnoreCase) && _pageReady)
+            {
+                args.Cancel = true;
+                HostLog.Write("nav-cancel", args.Uri);
+                return;
+            }
             if (IsAllowedNavigation(args.Uri))
                 return;
             args.Cancel = true;
@@ -784,11 +810,6 @@ public partial class MainWindow : Window
             cardTitle: box('.card-title'),
             inspector: box('#inspector'),
             inspectorFacts: box('.inspector-scroll'),
-            custom: box('#custom-space'),
-            archiveLog: box('#archive-log'),
-            archiveProgress: box('#archive-progress'),
-            archiveTable: box('.archive-table-wrap'),
-            customSettings: box('.custom-panel'),
             deployment: box('#deployment-space'),
             acquisition: box('#acquisition-space'),
             settings: box('#app-settings-dialog'),
@@ -1032,8 +1053,6 @@ public partial class MainWindow : Window
             await EvalVoid("document.getElementById('acquisition-nav').click()");
             await Capture("acquire", "S.space==='acquire' && document.querySelector('h1')?.textContent==='获取与同步' && (document.getElementById('summary')?.textContent||'').includes('统一注册')");
             snapshot["heading"] = JsonElementToObject(await EvalObject(HeadingScript));
-            await EvalVoid("document.getElementById('custom-nav').click()");
-            await Capture("custom", "S.space==='custom' && document.querySelector('h1')?.textContent==='自定义功能'");
             await EvalVoid("document.getElementById('library-nav').click();document.getElementById('app-settings').click()");
             await Capture("settings", "!!document.getElementById('app-settings-dialog')?.open");
             await EvalVoid("document.getElementById('app-settings-dialog')?.close();openGameMenu();");
@@ -1385,7 +1404,7 @@ public partial class MainWindow : Window
           toggleSelection(asset.token);
           const started = Date.now();
           const pending = runCommand('deploy', {}, {asset, snapshot:S.snapshot, game:$('game').value, epoch:S.epoch});
-          document.getElementById('custom-nav').click();
+          document.getElementById('acquisition-nav').click();
           let result = null;
           let error = '';
           try { result = await pending; }
@@ -1608,7 +1627,7 @@ public partial class MainWindow : Window
           document.getElementById('search').value = '';
           document.getElementById('search').dispatchEvent(new Event('input'));
           await wait(80); frames.push(shot('searchClear'));
-          for (const id of ['deployment-nav','acquisition-nav','custom-nav','library-nav']) {
+          for (const id of ['deployment-nav','acquisition-nav','library-nav']) {
             document.getElementById(id).click(); await wait(160);
             frames.push(shot(id));
           }
@@ -3657,24 +3676,6 @@ public partial class MainWindow : Window
               snapshot: S.snapshot, game: $('game').value, epoch: S.epoch
             });
             let archive = {skipped: true};
-            if (window.__p4.tool) {
-              document.getElementById('custom-nav').click(); await wait(200);
-              await rpc('archive-save', {
-                game: $('game').value, source_dir: window.__p4.archiveSource, output_dir: window.__p4.archiveOut,
-                tool_path: window.__p4.tool, format: '7z', level: 1, open_output: false
-              }, true);
-              await rpc('archive-start', {
-                game: $('game').value, source_dir: window.__p4.archiveSource, output_dir: window.__p4.archiveOut,
-                tool_path: window.__p4.tool, format: '7z', level: 1, open_output: false
-              }, true);
-              for (let i = 0; i < 80; i++) {
-                archive = await rpc('archive-state', {game: $('game').value, page: 0});
-                if (!archive.running) break;
-                await wait(250);
-              }
-              document.getElementById('library-nav').click(); await wait(150);
-              document.getElementById('custom-nav').click(); await wait(150);
-            }
             const favorite = (S.assets || []).find(a => a.internal_id === first.internal_id);
             window.__smmScenario = {
               ok: names[0] === 'P4 Imported Mod' && !!(afterDeploy && afterDeploy.deployed) && !!redeployed,

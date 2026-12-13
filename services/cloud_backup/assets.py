@@ -311,7 +311,9 @@ def _pack_directory(mod, target, cancelled):
                 continue
             digest = hashlib.sha256()
             before = item.stat()
-            member = ZipInfo(rel)
+            member = ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
+            member.create_system = 3
+            member.external_attr = (stat.S_IFREG | 0o644) << 16
             with item.open('rb') as source, archive.open(member, 'w', force_zip64=True) as stream:
                 while block := source.read(CHUNK):
                     check_cancel(cancelled)

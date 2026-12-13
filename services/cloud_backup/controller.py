@@ -16,6 +16,7 @@ from services.business_resources import checked_resource_path
 from services.mutation_context import assert_mutation_allowed
 
 from .assets import Asset, inventory, prepare_mod, stable_key
+from .freshness import content_outdated
 from .cloud_auth import (CloudAuthRequired, CloudCancelled, CloudDependencyError, CloudError,
                          CredentialVault, RestoreConflict, authorize)
 from .google_drive import check_cancel
@@ -26,6 +27,39 @@ from .repository import Repository
 from .session import open_drive
 
 log = logging.getLogger(__name__)
+
+
+def public_failure(exc):
+    """User-facing cloud message. SQLite text stays in the log."""
+    import sqlite3
+    if isinstance(exc, sqlite3.Error):
+        return '云端备份索引暂时不可用，请重试。'
+    text = str(exc).strip()
+    lowered = text.casefold()
+    if 'no such table' in lowered or 'sqlite' in lowered or 'traceback' in lowered:
+        return '云端备份索引暂时不可用，请重试。'
+    if isinstance(exc, CloudError):
+        return text or '云端操作失败，请重试。'
+    return '云端备份状态暂时无法读取。'
+
+
+def _retry_task_ids(args):
+    """Selected failure-list rows. None retries every failed row in the batch."""
+    from .batch_store import BatchError
+
+    if 'task_ids' not in args and 'task_id' not in args:
+        return None
+    raw = args['task_ids'] if 'task_ids' in args else [args.get('task_id')]
+    if isinstance(raw, (str, int)):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise BatchError('INVALID_REQUEST')
+    try:
+        return [int(item) for item in raw]
+    except (TypeError, ValueError) as exc:
+        raise BatchError('INVALID_REQUEST') from exc
+
+
 PAGE = 60
 MOD_PAGE = 50
 SIZE_CONFIRM = 1024 ** 3
@@ -56,10 +90,12 @@ class Controller:
         self.work = resources.path('_tmp/cloud-backup')
         self.vault = CredentialVault(self.data)
         from .current_assets import CurrentAssets
+        from .current_index import ensure as ensure_current_schema
         self.current_assets = CurrentAssets(
             self.db, self.library, resources.path('_tmp/cloud-assets'),
             self.vault, self._current_account,
         )
+        ensure_current_schema(self.db)
         self.queue = Queue(self.data)
         self.launch_browser = launch_browser or self._system_browser
         self.lock = RLock()
@@ -87,6 +123,7 @@ class Controller:
         self.library_revision = 0
         self.client_configured = False
         self.v2_enabled = True if v2_enabled is None else bool(v2_enabled)
+        self._ensure_batch_schema()
         self._v2_drive_factory = v2_drive_factory
         self._v2_engine_inst = None
         self._v2_reconciled = False
@@ -104,6 +141,16 @@ class Controller:
             self.client_configured = bool(self.vault.load().get('client'))
         except CloudError as exc:
             self.message = str(exc)
+
+    def _ensure_batch_schema(self):
+        """Open the v2 scheduler database so its batch tables exist before the first query."""
+        if not self._v2_active():
+            return
+        try:
+            from .batch_store import BatchStore
+            BatchStore(self.data, self.db.db_path)
+        except Exception:
+            log.exception('SMM cloud batch schema was not created')
 
     def _current_account(self, expected):
         ctx = assert_mutation_allowed(self.data, self.db.db_path)
@@ -293,8 +340,13 @@ class Controller:
                 if not raw_mods:
                     state['local_count'] = v2['global_mod_total']
             except Exception as exc:
-                log.exception('SMM cloud v2 state query error: %s', exc)
-                raise
+                log.exception('SMM cloud v2 state query error')
+                state['v2'] = {
+                    'enabled': True,
+                    'error': public_failure(exc),
+                    'games': [],
+                    'global_mod_total': state.get('local_count', 0),
+                }
         return state
 
     def _v2_active(self):
@@ -315,6 +367,8 @@ class Controller:
                 engine.store.reconcile_startup_batches()
                 self._v2_reconciled = True
             self._v2_engine_inst = engine
+            self.db.game_backup_engine = engine
+            self.db.cloud_backup_account = self.account or ""
         return self._v2_engine_inst
 
     def _v2_account(self, args=None):
@@ -436,12 +490,11 @@ class Controller:
                 engine.store.resume(acct, str(args['batch_id']))
                 self._v2_start_worker()
                 return
-            if operation == 'v2-retry-task':
-                engine.store.resume(acct, str(args['batch_id']), retry_failed=True, task_ids=[int(args['task_id'])])
-                self._v2_start_worker()
-                return
-            if operation == 'v2-retry-failed':
-                engine.store.resume(acct, str(args['batch_id']), retry_failed=True)
+            if operation in ('v2-retry-task', 'v2-retry-failed'):
+                task_ids = _retry_task_ids(args)
+                if operation == 'v2-retry-task' and not task_ids:
+                    raise BatchError('INVALID_REQUEST')
+                engine.retry_failed(acct, str(args['batch_id']), task_ids=task_ids)
                 self._v2_start_worker()
                 return
         except BatchError as exc:
@@ -541,8 +594,8 @@ class Controller:
                 if self.closing.is_set():
                     break
             except Exception as exc:
-                self._set_v2_error(str(exc) or exc.__class__.__name__, op_game_key)
-                log.exception('SMM cloud v2 worker error (op=%s, game=%s): %s', op or 'run_next', op_game_key or '-', exc)
+                self._set_v2_error(public_failure(exc), op_game_key)
+                log.exception('SMM cloud v2 worker error (op=%s, game=%s)', op or 'run_next', op_game_key or '-')
             self._v2_wake.wait(1)
             self._v2_wake.clear()
 
@@ -656,7 +709,9 @@ class Controller:
                         internal_id,
                         COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(title), ''), internal_id) AS resolved_name,
                         COALESCE(platform, '') AS platform,
-                        COALESCE(mod_files, '{}') AS mod_files
+                        COALESCE(mod_files, '{}') AS mod_files,
+                        COALESCE(cloud_backed_up_hash, '') AS cloud_backed_up_hash,
+                        COALESCE(local_archive_token, '') AS local_archive_token
                     FROM mods
                     WHERE COALESCE(app_id, -1) = ?
                     ORDER BY mod_id
@@ -726,7 +781,9 @@ class Controller:
         )
 
         backed_up_count = 0
-        failed_count = 0
+        pending_count = 0
+        outdated_count = 0
+        failed_sources = []
         last_backup_at = None
         all_game_mods = []
         from datetime import datetime
@@ -752,19 +809,28 @@ class Controller:
                 )
             )
             has_committed = has_committed or current_published
-            is_failed = current.get('status') == 'SYNC_FAILED' if current else bool(st and st.get('task_state') == 'FAILED')
-            if has_committed:
-                backed_up_count += 1
-            if is_failed:
-                failed_count += 1
+            # Latest backup task is the only failure membership. A stale
+            # cloud_current_assets SYNC_FAILED row is not a current backup failure.
+            is_failed = bool(st and st.get('task_state') == 'FAILED')
+            stale = content_outdated(r['cloud_backed_up_hash'], r['local_archive_token'])
             if is_failed and has_committed:
                 cloud_state = 'backed_up_update_failed'
             elif is_failed:
                 cloud_state = 'failed'
+            elif has_committed and stale:
+                cloud_state = 'outdated'
             elif has_committed:
                 cloud_state = 'backed_up'
             else:
                 cloud_state = 'pending'
+            if cloud_state in ('backed_up', 'backed_up_update_failed'):
+                backed_up_count += 1
+            elif cloud_state == 'outdated':
+                outdated_count += 1
+            elif cloud_state == 'pending':
+                pending_count += 1
+            if is_failed and st is not None:
+                failed_sources.append(st)
             mod_last_backup = (datetime.fromisoformat(current['synced_at']).timestamp()
                                if current_published and current.get('synced_at')
                                else st.get('last_backup_at') if st else None)
@@ -802,6 +868,8 @@ class Controller:
             filtered_mods = [m for m in filtered_mods if m['cloud_state'] in ('failed', 'backed_up_update_failed')]
         elif mod_status == 'pending':
             filtered_mods = [m for m in filtered_mods if m['cloud_state'] == 'pending']
+        elif mod_status == 'outdated':
+            filtered_mods = [m for m in filtered_mods if m['cloud_state'] == 'outdated']
         if mod_source:
             filtered_mods = [m for m in filtered_mods if m['source_type'] == mod_source]
         if mod_search:
@@ -818,7 +886,7 @@ class Controller:
         game_mods = filtered_mods[mod_page * MOD_PAGE:(mod_page + 1) * MOD_PAGE]
 
         local_total = len(mod_rows)
-        pending_count = max(0, local_total - backed_up_count)
+        failed_count = len(failed_sources)
         game_info = None
         if selected_app_id is not None:
             game_info = {
@@ -828,6 +896,7 @@ class Controller:
                 'local_total': local_total,
                 'backed_up_count': backed_up_count,
                 'pending_count': pending_count,
+                'outdated_count': outdated_count,
                 'failed_count': failed_count,
                 'coverage_pct': round((backed_up_count / local_total) * 100.0, 1) if local_total else 0.0,
                 'cloud_bytes': storage_stats['game_cloud_bytes'],
@@ -850,28 +919,44 @@ class Controller:
         current_task = None
         speed_bps = 0.0
         cur = snap['current_task']
+        moving = False
         if active_batch and cur:
             self._enrich_task(cur, mod_names)
             current_task = cur
-            if active_batch['state'] in ('RUNNING', 'PAUSING') and cur.get('task_state') in _ACTIVE_PHASES:
-                now = time.monotonic()
-                prev = self._v2_speed
-                cbytes = int(cur.get('confirmed_bytes') or 0)
-                if prev['task_id'] == cur['task_id'] and now > prev['ts'] and cbytes >= prev['bytes']:
-                    if cbytes > prev['bytes']:
-                        prev['bps'] = (cbytes - prev['bytes']) / (now - prev['ts'])
-                        prev['bytes'] = cbytes
-                        prev['ts'] = now
-                    speed_bps = prev['bps']
-                else:
-                    self._v2_speed = {'task_id': cur['task_id'], 'bytes': cbytes, 'ts': now, 'bps': 0.0}
-                if speed_bps > 0 and active_batch.get('total_bytes', 0) > active_batch.get('uploaded_bytes', 0):
-                    rem = active_batch['total_bytes'] - active_batch['uploaded_bytes']
-                    active_batch['eta_seconds'] = round(rem / speed_bps, 1)
+            moving = (
+                active_batch.get('state') == 'RUNNING'
+                and not active_batch.get('stop_action')
+                and cur.get('task_state') in _ACTIVE_PHASES
+            )
+        if not moving:
+            self._v2_speed = {'task_id': None, 'bytes': 0, 'ts': 0.0, 'bps': 0.0}
+            if active_batch is not None and active_batch.get('state') != 'RUNNING':
+                active_batch['eta_seconds'] = None
+        else:
+            now = time.monotonic()
+            prev = self._v2_speed
+            cbytes = int(cur.get('confirmed_bytes') or 0)
+            if prev['task_id'] == cur['task_id'] and now > prev['ts'] and cbytes >= prev['bytes']:
+                if cbytes > prev['bytes']:
+                    prev['bps'] = (cbytes - prev['bytes']) / (now - prev['ts'])
+                    prev['bytes'] = cbytes
+                    prev['ts'] = now
+                speed_bps = prev['bps']
+            else:
+                self._v2_speed = {'task_id': cur['task_id'], 'bytes': cbytes, 'ts': now, 'bps': 0.0}
+            remaining = max(0, int(active_batch.get('total_bytes') or 0) - int(active_batch.get('uploaded_bytes') or 0))
+            if speed_bps > 0 and remaining > 0:
+                active_batch['eta_seconds'] = round(remaining / speed_bps, 1)
+            else:
+                active_batch['eta_seconds'] = None
 
-        raw_failed = engine.store.failed_tasks_for_game(acct, selected_game_key, limit=100) if selected_game_key else []
         failed_tasks = []
-        for ft in raw_failed:
+        for st in sorted(
+            failed_sources,
+            key=lambda item: (float(item.get('updated_at') or 0), int(item.get('task_id') or 0)),
+            reverse=True,
+        ):
+            ft = dict(st)
             self._enrich_task(ft, mod_names)
             phase = ft.get('current_phase') or ''
             failed_tasks.append({
@@ -1372,7 +1457,9 @@ class Controller:
             else:
                 asset = Asset(**payload)
                 self._check_upload_path(asset)
-                repository.publish(asset)
+                from services.cloud_metadata_sync import metadata_yields_to_backup
+                with metadata_yields_to_backup():
+                    repository.publish(asset)
                 if asset.kind in ('metadata', 'database'):
                     self._refresh_remote(repository)
                 if asset.staged and asset.key not in self.queue.staged_paths():

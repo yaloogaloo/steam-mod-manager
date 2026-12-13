@@ -1,0 +1,11 @@
+/* Shared UI tokens. style.css and cloud_backup.css consume these names. */
+:root {
+    --radius-control: 6px;
+    --radius-card: 8px;
+    --radius-badge: 4px;
+    --radius-modal: 12px;
+    --smm-control-height: 32px;
+    --tab-underline: 2px solid transparent;
+    --tab-underline-active: 2px solid var(--accent);
+    --focus-ring: 2px solid var(--accent);
+}

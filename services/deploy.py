@@ -1177,9 +1177,28 @@ class ModDeployer:
         self._db = db
         self.resources = resources
         self.files = ModFileManager(self.library_root)
+        self.progress = None
 
     def _database(self) -> DatabaseManager:
         return self._db if self._db is not None else get_db()
+
+    def _note(self, text: str) -> None:
+        callback = self.progress
+        if callback is None:
+            return
+        try:
+            callback(str(text))
+        except Exception:
+            logger.debug("deploy progress callback failed", exc_info=True)
+
+    def deploy_mods(self, identities: list[str]) -> list[dict[str, Any]]:
+        """Deploy each Mod only after the previous cloud workspace has been deleted."""
+        results: list[dict[str, Any]] = []
+        for identity in identities:
+            results.append(self.deploy_mod(identity))
+            if not results[-1].get("success"):
+                break
+        return results
 
     def _published_asset(self, identity):
         from services.cloud_backup.current_index import has_current
@@ -1200,6 +1219,7 @@ class ModDeployer:
         prepare_archives: bool = True,
         for_undeploy: bool = False,
         inspect_only: bool = False,
+        source_override: Path | None = None,
     ) -> tuple[DeployContext | None, dict[str, Any] | None, Path | None]:
         from services.deploy_path_lifecycle import (
             GAME_CONFIG_PATH_MISSING,
@@ -1243,15 +1263,27 @@ class ModDeployer:
         )
         provider = self._published_asset(frozen)
         ownership_root = provider.deployment_manifest_dir(frozen, hint, ensure=not inspect_only) if provider else None
-        source = (
-            ownership_root if for_undeploy or inspect_only else provider.deployment_source(frozen)
-        ) if provider else resolve_deploy_managed_path(
-            frozen,
-            db=db,
-            library_root=self.library_root,
-            file_manager=self.files,
-            explicit=hint or None,
-        )
+        if source_override is not None and not for_undeploy and not inspect_only:
+            source = Path(source_override)
+        elif provider and (for_undeploy or inspect_only):
+            source = ownership_root
+        elif provider:
+            local = resolve_deploy_managed_path(
+                frozen,
+                db=db,
+                library_root=self.library_root,
+                file_manager=self.files,
+                explicit=hint or None,
+            )
+            source = local if local is not None and local.is_dir() else None
+        else:
+            source = resolve_deploy_managed_path(
+                frozen,
+                db=db,
+                library_root=self.library_root,
+                file_manager=self.files,
+                explicit=hint or None,
+            )
         logger.info(
             "%s source resolve output=%s",
             log_prefix,
@@ -1622,6 +1654,7 @@ class ModDeployer:
                 workspace_id=workspace_id,
                 extract_overlay_roots=extract_overlays,
                 ownership_root=ownership_root,
+                db=self._db,
             ),
             None,
             cleanup,
@@ -2155,6 +2188,7 @@ class ModDeployer:
         _deploy_stack: frozenset[str] | None = None,
         _skip_target_ownership_check: bool = False,
         _target_lock_stack: Any = None,
+        _prepared_source: Path | None = None,
     ) -> dict[str, Any]:
         """Internal deploy implementation (caller holds deploy lock)."""
         db = self._database()
@@ -2202,12 +2236,13 @@ class ModDeployer:
 
         cap = deployment_capability(pk, db=db)
         workshop_miss_ok = bool(cap.allowed and cap.source_kind == "workshop")
+        cloud_miss_ok = bool(cap.allowed and cap.source_kind == "cloud")
 
         # content_status gates (Phase 8) — separate from deployment_status
         blocked = deploy_block_reason_for_content_status(
             content_status_for_mod(pk, db=db)
         )
-        if blocked and not workshop_miss_ok:
+        if blocked and not workshop_miss_ok and not cloud_miss_ok:
             logger.warning(
                 "%s result=fail stage=early_gate reason=content_status "
                 "error=%s",
@@ -2237,19 +2272,85 @@ class ModDeployer:
             hint or "",
             self.library_root,
         )
-        try:
-            provider = self._published_asset(frozen)
-            source_for_gate = provider.deployment_source(frozen) if provider else resolve_deploy_managed_path(
-                frozen, db=db, library_root=self.library_root, file_manager=self.files, explicit=hint or None,
+        if _prepared_source is not None:
+            source_for_gate = Path(_prepared_source)
+        else:
+            try:
+                local_source = resolve_deploy_managed_path(
+                    frozen, db=db, library_root=self.library_root, file_manager=self.files, explicit=hint or None,
+                )
+            except (RuntimeError, OSError) as exc:
+                return {'success': False, 'error': str(exc), 'error_code': 'cloud_asset_unavailable', **ids}
+            from services.file_ops import is_missing_mod_content
+
+            local_ready = (
+                local_source is not None
+                and local_source.is_dir()
+                and not is_missing_mod_content(local_source, mod_id=pk, db=db)
             )
-        except (RuntimeError, OSError) as exc:
-            return {'success': False, 'error': str(exc), 'error_code': 'cloud_asset_unavailable', **ids}
+            from services.cloud_backup.current_index import archive_file_id
+
+            if not local_ready and (archive_file_id(db, frozen) or cloud_miss_ok):
+                from services.cloud_backup.cloud_auth import CloudError
+
+                if archive_file_id(db, frozen):
+                    try:
+                        cloud_provider = self._published_asset(frozen)
+                    except RuntimeError as exc:
+                        return {'success': False, 'error': str(exc), 'error_code': 'cloud_asset_unavailable', **ids}
+                    if cloud_provider is not None:
+                        try:
+                            with cloud_provider.stream_deploy_source(frozen, pk, on_stage=self._note) as staged:
+                                result = self._deploy_mod_body(
+                                    entity,
+                                    _deploy_stack=_deploy_stack,
+                                    _skip_target_ownership_check=_skip_target_ownership_check,
+                                    _target_lock_stack=_target_lock_stack,
+                                    _prepared_source=staged,
+                                )
+                        except CloudError as exc:
+                            self._mark_failed(pk, internal_id=frozen, error=str(exc))
+                            return {'success': False, 'error': str(exc), 'error_code': 'cloud_asset_unavailable', **ids}
+                        if result.get('success'):
+                            self._note('已清理临时文件并完成部署')
+                        return result
+                engine = getattr(db, "game_backup_engine", None)
+                account = str(getattr(db, "cloud_backup_account", "") or "")
+                if engine is not None and account:
+                    from core.cloud_game_identity import canonical_uuid
+
+                    uid = canonical_uuid(frozen)
+                    title = str(getattr(entity, "title", "") or pk)
+                    try:
+                        with engine.open_completed_archive(account, pk, uid, title) as staged:
+                            result = self._deploy_mod_body(
+                                entity,
+                                _deploy_stack=_deploy_stack,
+                                _skip_target_ownership_check=_skip_target_ownership_check,
+                                _target_lock_stack=_target_lock_stack,
+                                _prepared_source=staged,
+                            )
+                    except CloudError as exc:
+                        self._mark_failed(pk, internal_id=frozen, error=str(exc))
+                        return {'success': False, 'error': str(exc), 'error_code': 'cloud_asset_unavailable', **ids}
+                    if result.get('success'):
+                        self._note('已清理临时文件并完成部署')
+                    return result
+                hint_text = cap.reason or "本地源文件已清理，点击将从云端拉取归档部署"
+                self._mark_failed(pk, internal_id=frozen, error=hint_text)
+                return {'success': False, 'error': hint_text, 'error_code': 'cloud_asset_unavailable', **ids}
+            source_for_gate = local_source if local_ready else None
+        has_cloud = _prepared_source is not None
+        if not has_cloud:
+            from services.cloud_backup.current_index import archive_file_id
+
+            has_cloud = bool(archive_file_id(db, frozen))
         logger.info(
             "%s source resolve output=%s",
             log_prefix,
             source_for_gate,
         )
-        if source_for_gate is None and not workshop_miss_ok:
+        if source_for_gate is None and not workshop_miss_ok and not cloud_miss_ok:
             from services.deploy_path_lifecycle import source_mod_path_failure
 
             logger.warning(
@@ -2273,7 +2374,7 @@ class ModDeployer:
             return out
         if (
             source_for_gate is not None
-            and provider is None
+            and not has_cloud
             and is_mod_folder_absent(pk, source_for_gate)
             and not workshop_miss_ok
         ):
@@ -2309,7 +2410,7 @@ class ModDeployer:
                     pk,
                     managed_path=source_for_gate,
                     db=db,
-                    auto_reconcile=provider is None,
+                    auto_reconcile=not has_cloud,
                 )
         except DeploySourceError as exc:
             if exc.code == "no_deployable_source":
@@ -2422,7 +2523,10 @@ class ModDeployer:
 
         with deploy_stage("resolve", internal_id=frozen, mod_pk=pk):
             ctx, early, cleanup = self._resolve_context(
-                frozen, require_target_exists=True, prepare_archives=True
+                frozen,
+                require_target_exists=True,
+                prepare_archives=True,
+                source_override=source_for_gate,
             )
         sess = current_deploy_timing()
         if sess is not None:
@@ -3505,6 +3609,15 @@ class ModDeployer:
                             deploy_time=result.deploy_time,
                             deploy_error="",
                             app_id=ctx.app_id,
+                            deployed_files=[
+                                {
+                                    "relative": str(entry.relative or entry.source_relative or "").replace("\\", "/"),
+                                    "target": str(entry.target or ""),
+                                    "root_kind": str(entry.root_kind or ""),
+                                }
+                                for entry in result.manifest.files
+                                if str(entry.target or "").strip()
+                            ],
                         )
                 except Exception as exc:  # noqa: BLE001
                     logger.error(
@@ -4335,6 +4448,27 @@ class ModDeployer:
 
         manifest_root = ctx.manifest_folder()
         manifest = load_manifest(manifest_root, expected_mod_id=pk)
+        if manifest is None:
+            stored = db.deployed_files(pk)
+            if stored:
+                from services.deploy_rules.manifest import DeployManifest, ManifestFileEntry
+
+                manifest = DeployManifest(
+                    mod_id=pk,
+                    deploy_time="",
+                    deploy_type=str(ctx.deploy_type or ""),
+                    internal_id=frozen,
+                    files=[
+                        ManifestFileEntry(
+                            source="",
+                            target=str(item.get("target") or ""),
+                            relative=str(item.get("relative") or ""),
+                            root_kind=str(item.get("root_kind") or ""),
+                        )
+                        for item in stored
+                        if str(item.get("target") or "").strip()
+                    ],
+                )
 
         if str(ctx.custom_deploy_path or "").strip():
             strategy = CustomPathStrategy()

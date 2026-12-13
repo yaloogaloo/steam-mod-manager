@@ -6,7 +6,8 @@ from pathlib import Path
 from secrets import token_urlsafe
 from PySide6.QtCore import QObject,Slot,Qt
 
-ACTIONS={'workshop-sync','workshop-sync-all'}
+ACTIONS={'workshop-sync','workshop-sync-all','workshop-sync-pause','workshop-sync-cancel','workshop-sync-resume','workshop-sync-item'}
+CONTROL_ACTIONS={'workshop-sync-pause','workshop-sync-cancel','workshop-sync-resume','workshop-sync-item'}
 
 
 def source_root(bridge,game):
@@ -95,7 +96,7 @@ def scan(bridge,args):
 
 
 def start(bridge,request_id,args):
-    if args.get('_full_sync'):return start_all(bridge,request_id,args)
+    if args.get('_full_sync') or args.get('resume'):return start_all(bridge,request_id,args)
     from ui.sync_thread import SyncWorker
     from services.sync import SyncOptions
     bridge._command_game(args);bridge.adapter._write()
@@ -139,7 +140,18 @@ class _Job(QObject):
         self.job={'id':request_id,'game':str(args['game']),'game_name':bridge.adapter.db.get_game(int(args['game'])).name,'action':'workshop-sync','name':f'Workshop · {len(ids)} 个项目','state':'running','message':'按原生同步流程注册与归档','items':[]}
 
     @Slot(int,str)
-    def progress(self,percent,message):self.job.update(percent=percent,message=message)
+    def progress(self,percent,message):
+        payload={'percent':percent,'message':message}
+        service=getattr(self.worker,'_service',None)
+        if service is not None:
+            if hasattr(service, 'export_queue_view'):
+                stats, items, completed = service.export_queue_view()
+            else:
+                stats, items, completed = dict(getattr(service,'queue_stats',{}) or {}), list(getattr(service,'queue_items',[]) or []), list(getattr(service,'completed_items',[]) or [])
+            payload['queue']=stats
+            payload['queue_items']=items
+            payload['completed_items']=completed
+        self.job.update(payload)
 
     @Slot(object)
     def result(self,value):self.value=value
@@ -171,39 +183,100 @@ class _Job(QObject):
             self.job.update(state='failed',message=self.error)
             payload={'request':self.request_id,'error':self.error}
         else:
-            if not self.ids:
-                self.ids=list(dict.fromkeys(str(m.published_file_id) for m in self.value.success+self.value.updated+self.value.skipped+self.value.baselined+[m for m,e in self.value.failed if m is not None]))
-            failed={str(meta.published_file_id):error for meta,error in self.value.failed if meta is not None}
-            failed.update(dict(self.value.registration_failed))
-            assets={a.workspace_id:a for a in bridge.adapter.assets(int(self.args['game'])) if a.platform.lower()=='steam'}
-            updated={str(m.published_file_id) for m in self.value.updated}
-            skipped={str(m.published_file_id) for m in self.value.skipped+self.value.baselined}
-            items=[]
-            with bridge.resources.bind():
-                from services.local_file_index import has_local_mod_payload
-                from services.cloud_backup.current_index import has_current
-                provider = getattr(bridge.adapter.db, 'cloud_assets', None)
-                for wid in self.ids:
-                    asset=assets.get(wid);error=failed.get(wid)
-                    if not error and asset and provider and has_current(bridge.adapter.db, asset.internal_id):
-                        try:
-                            path = bridge.resources.validate(source_root(bridge, self.args['game']) / wid)
-                            pending = provider.notice_workshop(asset.internal_id, path)
-                            message = '有更新待上传' if pending else '实际内容未变化'
-                        except (OSError, RuntimeError, ValueError) as exc:
-                            pending = False
-                            message = 'Steam 同步完成，云端内容指纹待核实：' + str(exc)
-                        items.append({'id':wid,'name':asset.name,'state':'updated' if pending else 'skipped',
-                                      'message':message,
-                                      'internal_id':asset.internal_id})
-                        continue
-                    if not error and (not asset or not has_local_mod_payload(bridge.resources.validate(asset.managed_path),mod_id=asset.mod_pk,db=bridge.adapter.db)):
-                        error='未形成已持久化的 Mod 身份与真实本体'
-                    items.append({'id':wid,'name':asset.name if asset else 'Workshop '+wid,'state':'failed' if error else 'updated' if wid in updated else 'skipped' if wid in skipped else 'success','message':error or '身份与实际归档已重新读取确认','internal_id':asset.internal_id if asset and not error else None})
-            failures=sum(i['state']=='failed' for i in items)
-            self.job.update(items=items,state='failed' if failures and failures==len(items) else 'partial' if failures else 'success',message=f'新增 {sum(i["state"]=="success" for i in items)} · 更新 {sum(i["state"]=="updated" for i in items)} · 跳过 {sum(i["state"]=="skipped" for i in items)} · 失败 {failures}',percent=100)
+            summary = str(getattr(self.value, "perf_summary", "") or "")
+            updated = {str(meta.published_file_id) for meta in self.value.updated}
+            service = getattr(getattr(self, 'worker', None), '_service', None)
+            queued = {
+                str(row.get('id') or ''): row
+                for row in (getattr(service, 'queue_items', None) or [])
+            }
+            items = []
+            for meta in list(self.value.updated) + list(self.value.success):
+                wid = str(meta.published_file_id)
+                source = queued.get(wid) or {}
+                changed = wid in updated
+                items.append({
+                    'id': wid,
+                    'workshop_id': wid,
+                    'name': meta.title or source.get('name') or wid,
+                    'title': meta.title or source.get('name') or wid,
+                    'state': 'updated' if changed else 'success',
+                    'action_type': 'UPDATED' if changed else 'ADDED',
+                    'message': '已用新文件覆盖归档' if changed else '已新增归档',
+                    'cover_url': source.get('preview_url') or getattr(meta, 'preview_url', '') or '',
+                    'cover_path': source.get('cover') or '',
+                    'size_bytes': int(source.get('bytes') or 0),
+                    'finished_at': source.get('finished_at') or '',
+                    'internal_id': source.get('internal_id') or getattr(meta, 'internal_id', None),
+                })
+            for meta, error in self.value.failed:
+                if meta is None:
+                    continue
+                wid = str(meta.published_file_id)
+                items.append({
+                    'id': wid,
+                    'name': meta.title or f'Workshop {wid}',
+                    'state': 'failed',
+                    'message': str(error),
+                    'internal_id': None,
+                })
+            failures = sum(item['state'] == 'failed' for item in items)
+            fast = int(getattr(self.value, 'fast_skip_count', 0) or 0)
+            message = summary or (
+                f'快速跳过 {fast} 项 · 新增 {sum(item["state"]=="success" for item in items)}'
+                f' · 更新 {sum(item["state"]=="updated" for item in items)} · 失败 {failures}'
+            )
+            self.job.update(
+                items=items,
+                state='failed' if failures and failures == len(items) and items else 'partial' if failures else 'success',
+                message=message,
+                percent=100,
+            )
             payload={'request':self.request_id,'result':dict(self.job)}
         return payload
+
+
+def live_service(bridge):
+    for worker in list(getattr(bridge, '_jobs', {}).values()):
+        service = getattr(worker, '_service', None)
+        if service is not None:
+            return service
+    return None
+
+
+def control(bridge, args):
+    action = str(args.get('_action') or '')
+    service = live_service(bridge)
+    if action == 'workshop-sync-pause':
+        if service is None:
+            raise RuntimeError('没有正在执行的同步')
+        service.pause()
+        options = getattr(service, '_active_options', None)
+        if options is not None:
+            service._write_checkpoint(options, 'paused')
+        return {'success': True, 'message': '已暂停同步，可以切换到其他页面'}
+    if action == 'workshop-sync-cancel':
+        if service is None:
+            raise RuntimeError('没有正在执行的同步')
+        service.cancel()
+        options = getattr(service, '_active_options', None)
+        if options is not None:
+            service._write_checkpoint(options, 'interrupted')
+        return {'success': True, 'message': '已取消同步，未完成项可稍后继续'}
+    if action == 'workshop-sync-item':
+        if service is None:
+            raise RuntimeError('没有正在执行的同步')
+        service.pause_item(str(args.get('id') or ''), bool(args.get('paused', True)))
+        return {'success': True, 'message': '已更新单项队列'}
+    if action == 'workshop-sync-resume':
+        if service is not None:
+            service.resume_run()
+            options = getattr(service, '_active_options', None)
+            if options is not None:
+                service._write_checkpoint(options, 'running')
+            return {'success': True, 'message': '已继续同步'}
+        return None
+    raise PermissionError('不支持的同步控制')
 
 
 def start_all(bridge,request_id,args):
@@ -220,8 +293,15 @@ def start_all(bridge,request_id,args):
             bridge._command_game(args)
             if source_root(bridge,game)!=root:raise RuntimeError('Workshop 配置已变化')
     settings=QSettings('SteamModManager','WorkshopLibrary')
+    selected = None
+    if args.get('resume'):
+        from services.sync import resume_pending_ids
+        checkpoint = bridge.adapter.db.workshop_sync_checkpoint(int(game))
+        selected = resume_pending_ids(checkpoint)
+        if not selected:
+            raise RuntimeError('没有可继续的同步任务')
     options=SyncOptions(full_sync=True,app_id=int(game),recursive_scan=False,download_covers=True,
-        archive_pages=False,overwrite_files=False,skip_existing=True,
+        archive_pages=False,overwrite_files=False,skip_existing=True,selected_ids=selected,
         proxy_url=resolve_proxy().url,steam_cookie=settings.value('network/steam_cookie','',str))
     worker=SyncWorker(root,r.path('mod'),options,parent=bridge,resources=r,preflight=preflight)
     controller=_Job(bridge,request_id,args,[],worker)
